@@ -1,0 +1,1733 @@
+import { audioEngine } from '../services/audio-engine';
+import { VaultSearchMatch } from '../services/vault-db';
+import {
+  AgentStepTrace,
+  CoreMood,
+  GfxMode,
+  OrbitalArtifact,
+  OrbitalNodeId,
+  PodZone,
+  SessionRecord,
+  SystemState,
+  ThinkingLevel,
+  TurnMetrics,
+  TurnRecord,
+  WiretapPacket
+} from '../types/protocol';
+import { escapeHtml, renderArtifactSafe } from '../utils/safe-markdown';
+import { KineticProfile, kineticText } from './kinetic-text';
+
+export interface ReadoutCallbacks {
+  onReExecTurn: (turn: TurnRecord) => void;
+  onPurgeTurn: (turnId: string) => void;
+  onSelectSession: (sessionId: string) => void;
+  onNewSession: () => void;
+  onExportSession: () => void;
+  onOpenKernelDrawer: () => void;
+  onOpenWiretapDrawer: () => void;
+  onPodStateChange: (
+    openNodeId: OrbitalNodeId | null,
+    dockSide: 'left' | 'right',
+    zone: PodZone,
+    source: 'manual' | 'director'
+  ) => void;
+  onTurnProjected?: (turn: TurnRecord) => void;
+  onCognitionStageBeat?: (stageLabel: string, stageCount: number) => void;
+  onThoughtMicroStream?: (snippet: string) => void;
+  onArtifactStaged?: (artifacts: OrbitalArtifact[]) => void;
+  onInlineArtifactExtracted?: (artifact: OrbitalArtifact) => void;
+  onReturnToCoreView?: () => void;
+  onSwitchThinkDepth?: (level: ThinkingLevel) => void;
+  onChallengeThought?: (stageTitle: string, excerpt: string) => void;
+  onOverrideMood?: (mood: CoreMood) => void;
+  onExecQuickTool?: (toolAction: string) => void;
+  onRefactorArtifact?: (artifact: OrbitalArtifact) => void;
+  onQuickPrompt?: (promptText: string) => void;
+  onInjectTurnContext?: (turn: TurnRecord) => void;
+  onToggleGfx?: () => void;
+  onToggleVocal?: () => void;
+  onToggleSfx?: () => void;
+  onToggleDirectorMode?: () => void;
+  onSearchVaultQuery?: (query: string) => Promise<VaultSearchMatch[]>;
+  onJumpToSessionMatch?: (sessionId: string, seq: number) => void;
+}
+
+export interface LiveTurnHandle {
+  feedAnswerStream: (fullAnswerText: string, isFinal: boolean) => void;
+  finalize: (fullHtml: string, metrics: TurnMetrics, aborted?: boolean) => void;
+  removeIfEmpty: () => void;
+}
+
+interface SynapseNode {
+  x: number;
+  y: number;
+  energy: number;
+}
+
+interface SynapsePulse {
+  from: number;
+  to: number;
+  t: number;
+  speed: number;
+}
+
+interface LiveThoughtBlockDom {
+  idx: number;
+  lastStageLabel: string;
+  bodyEl: HTMLElement;
+}
+
+const POD_HEADERS: Record<OrbitalNodeId, string> = {
+  COGNITION: 'NODE 01 // COGNITION',
+  AGENT_OPS: 'NODE 02 // AGENT_OPS',
+  ARTIFACT_BAY: 'NODE 03 // ARTIFACT_BAY',
+  MEMORY: 'NODE 04 // MEMORY_VAULT',
+  TELEMETRY: 'NODE 05 // TELEMETRY'
+};
+
+function formatSecBadge(ms: number): string {
+  return `+${(Math.max(0, ms) / 1000).toFixed(2)}s`;
+}
+
+function computeShannonEntropy(str: string): number {
+  if (!str.length) return 0;
+  const counts = new Map<number, number>();
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    counts.set(code, (counts.get(code) ?? 0) + 1);
+  }
+  let entropy = 0;
+  const len = str.length;
+  for (const c of counts.values()) {
+    const p = c / len;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+
+export class ReadoutView {
+  private podEl: HTMLElement;
+  private podNodeTagEl: HTMLElement;
+  private podNodeBadgeEl: HTMLElement;
+  private podPanes: Map<OrbitalNodeId, HTMLElement> = new Map();
+
+  // Cognition Pane
+  private cognitionBadgeEl: HTMLElement;
+  private stopwatchEl: HTMLElement;
+  private cognitionEl: HTMLElement;
+  private sigMetaEl: HTMLElement;
+  private sigDumpEl: HTMLElement;
+  private laserWipeEl: HTMLElement;
+  private scopeCanvas: HTMLCanvasElement;
+  private scopeCtx: CanvasRenderingContext2D | null;
+  private synapseCanvas: HTMLCanvasElement;
+  private synapseCtx: CanvasRenderingContext2D | null;
+  private scopeElapsed = 0;
+  private scopeImpulse = 0;
+  private synNodes: SynapseNode[] = [];
+  private synEdges: Array<[number, number]> = [];
+  private synPulses: SynapsePulse[] = [];
+
+  // Agent Ops Pane
+  private agentMoodLabelEl: HTMLElement;
+  private agentFocusLabelEl: HTMLElement;
+  private agentStepsListEl: HTMLElement;
+  private currentAgentSteps: AgentStepTrace[] = [];
+
+  // Artifact Bay Pane
+  private artifactTabsEl: HTMLElement;
+  private artifactMetaEl: HTMLElement;
+  private artifactViewerEl: HTMLElement;
+  private artifactEmptyDeckEl: HTMLElement;
+  private artifactModeBtn: HTMLButtonElement;
+  private artifactRawMode = false;
+  private currentArtifacts: OrbitalArtifact[] = [];
+  private selectedArtifactId: string | null = null;
+  private inlineExtractedOffsets = new Set<number>();
+
+  // Memory Pane
+  private podSessionSelectEl: HTMLSelectElement;
+  private podMemorySearchEl: HTMLInputElement;
+  private podMemoryLiveLogEl: HTMLElement;
+  private podMemoryTurnsEl: HTMLElement;
+  private seqTitleEl: HTMLElement;
+  private seqMetaEl: HTMLElement;
+  private podScrollEl: HTMLElement;
+  private directiveEl: HTMLElement;
+  private mediaStripEl: HTMLElement;
+  private responseEl: HTMLElement;
+  private memorySearchTimer: number | null = null;
+
+  // Telemetry Pane
+  private podTelHttpEl: HTMLElement;
+  private podTelTtfbEl: HTMLElement;
+  private podTelTokensEl: HTMLElement;
+  private podTelGlEl: HTMLElement;
+  private podSystemCardEl: HTMLElement;
+  private podWiretapPreviewEl: HTMLElement;
+  private podInlineWiretapJsonEl: HTMLElement;
+  private podWiretapPackets: WiretapPacket[] = [];
+  private podSelectedWireId: number | null = null;
+  private podGfxBtn: HTMLButtonElement;
+  private podVocalBtn: HTMLButtonElement;
+  private podSfxBtn: HTMLButtonElement;
+  private podDirectorModeBtn: HTMLButtonElement;
+
+  // Cognition Controls
+  private cogViewModeBtn: HTMLButtonElement;
+  private cogRawViewMode = false;
+  private lastThoughtSnapshot = '';
+
+  // Timeline Rail
+  private timelineNodesEl: HTMLElement;
+  private standbyBtn: HTMLButtonElement;
+
+  private turns: TurnRecord[] = [];
+  private activeTurnId: string | null = null;
+  private openNodeId: OrbitalNodeId | null = null;
+  private activePodZone: PodZone = 'right-upper';
+  private cognitionAutoScroll = true;
+  private objectUrls: string[] = [];
+
+  // Live 60 CPS Thought Stream State
+  private cogStartTime: number | null = null;
+  private cogLiveActive = false;
+  private blockTimestamps = new Map<number, string>();
+  private liveThoughtBlocks: LiveThoughtBlockDom[] = [];
+  private stageBeatEmitted = new Set<number>();
+  private lastSystemCardHtml = '';
+
+  private callbacks: ReadoutCallbacks;
+
+  constructor(callbacks: ReadoutCallbacks) {
+    this.callbacks = callbacks;
+
+    this.podEl = document.getElementById('orbital-inspector-pod')!;
+    this.podNodeTagEl = document.getElementById('pod-node-tag')!;
+    this.podNodeBadgeEl = document.getElementById('pod-node-badge')!;
+
+    document.querySelectorAll<HTMLElement>('[data-pod-pane]').forEach((pane) => {
+      const id = pane.dataset.podPane as OrbitalNodeId;
+      if (id) this.podPanes.set(id, pane);
+    });
+
+    this.cognitionBadgeEl = document.getElementById('cognition-badge')!;
+    this.stopwatchEl = document.getElementById('cognition-stopwatch')!;
+    this.cognitionEl = document.getElementById('cognition-stream')!;
+    this.sigMetaEl = document.getElementById('sig-matrix-meta')!;
+    this.sigDumpEl = document.getElementById('sig-matrix-dump')!;
+    this.laserWipeEl = document.getElementById('synth-laser-wipe')!;
+
+    this.scopeCanvas = document.getElementById('cognition-scope') as HTMLCanvasElement;
+    this.scopeCtx = this.scopeCanvas.getContext('2d');
+    this.synapseCanvas = document.getElementById('synapse-graph') as HTMLCanvasElement;
+    this.synapseCtx = this.synapseCanvas.getContext('2d');
+
+    this.agentMoodLabelEl = document.getElementById('agent-mood-label')!;
+    this.agentFocusLabelEl = document.getElementById('agent-focus-label')!;
+    this.agentStepsListEl = document.getElementById('agent-steps-list')!;
+
+    this.artifactTabsEl = document.getElementById('artifact-tabs')!;
+    this.artifactMetaEl = document.getElementById('artifact-meta')!;
+    this.artifactViewerEl = document.getElementById('artifact-viewer')!;
+    this.artifactEmptyDeckEl = document.getElementById('artifact-empty-deck')!;
+    this.artifactModeBtn = document.getElementById('btn-artifact-mode') as HTMLButtonElement;
+
+    this.podSessionSelectEl = document.getElementById('pod-session-select') as HTMLSelectElement;
+    this.podMemorySearchEl = document.getElementById('pod-memory-search') as HTMLInputElement;
+    this.podMemoryLiveLogEl = document.getElementById('pod-memory-live-log')!;
+    this.podMemoryTurnsEl = document.getElementById('pod-memory-turns')!;
+    this.seqTitleEl = document.getElementById('pod-seq-title')!;
+    this.seqMetaEl = document.getElementById('pod-seq-meta')!;
+    this.podScrollEl = document.getElementById('pod-scroll')!;
+    this.directiveEl = document.getElementById('pod-directive')!;
+    this.mediaStripEl = document.getElementById('pod-media-strip')!;
+    this.responseEl = document.getElementById('pod-response')!;
+
+    this.podTelHttpEl = document.getElementById('pod-tel-http')!;
+    this.podTelTtfbEl = document.getElementById('pod-tel-ttfb')!;
+    this.podTelTokensEl = document.getElementById('pod-tel-tokens')!;
+    this.podTelGlEl = document.getElementById('pod-tel-gl')!;
+    this.podSystemCardEl = document.getElementById('pod-system-card')!;
+    this.podWiretapPreviewEl = document.getElementById('pod-wiretap-preview')!;
+    this.podInlineWiretapJsonEl = document.getElementById('pod-inline-wiretap-json')!;
+    this.podGfxBtn = document.getElementById('btn-pod-gfx') as HTMLButtonElement;
+    this.podVocalBtn = document.getElementById('btn-pod-vocal') as HTMLButtonElement;
+    this.podSfxBtn = document.getElementById('btn-pod-sfx') as HTMLButtonElement;
+    this.podDirectorModeBtn = document.getElementById('btn-pod-director-mode') as HTMLButtonElement;
+    this.cogViewModeBtn = document.getElementById('btn-cog-view-mode') as HTMLButtonElement;
+
+    this.timelineNodesEl = document.getElementById('timeline-nodes')!;
+    this.standbyBtn = document.getElementById('btn-standby-view') as HTMLButtonElement;
+
+    this.initSynapseNetwork();
+    this.bindEvents();
+  }
+
+  private initSynapseNetwork(): void {
+    const w = this.synapseCanvas.width;
+    const h = this.synapseCanvas.height;
+    const cols = 4;
+    const rows = 3;
+    for (let c = 0; c < cols; c++) {
+      for (let r = 0; r < rows; r++) {
+        this.synNodes.push({
+          x: 12 + (c / (cols - 1)) * (w - 24) + (Math.random() - 0.5) * 10,
+          y: 9 + (r / (rows - 1)) * (h - 18) + (Math.random() - 0.5) * 6,
+          energy: 0.25
+        });
+      }
+    }
+    this.synNodes.push({ x: w * 0.34, y: h * 0.5, energy: 0.35 });
+    this.synNodes.push({ x: w * 0.66, y: h * 0.5, energy: 0.35 });
+
+    for (let i = 0; i < this.synNodes.length; i++) {
+      for (let j = i + 1; j < this.synNodes.length; j++) {
+        const d = Math.hypot(
+          this.synNodes[i].x - this.synNodes[j].x,
+          this.synNodes[i].y - this.synNodes[j].y
+        );
+        if (d < 46) {
+          this.synEdges.push([i, j]);
+        }
+      }
+    }
+  }
+
+  private bindEvents(): void {
+    document.getElementById('btn-close-orbital-pod')?.addEventListener('click', () => {
+      audioEngine.playClickPulse();
+      this.closePod();
+    });
+
+    this.cognitionEl.addEventListener(
+      'scroll',
+      () => {
+        const dist =
+          this.cognitionEl.scrollHeight -
+          this.cognitionEl.clientHeight -
+          this.cognitionEl.scrollTop;
+        this.cognitionAutoScroll = dist < 32;
+      },
+      { passive: true }
+    );
+
+    this.standbyBtn.addEventListener('click', () => {
+      audioEngine.playClickPulse();
+      this.showStandbyCore();
+    });
+
+    this.podSessionSelectEl.addEventListener('change', () => {
+      audioEngine.playClickPulse();
+      this.callbacks.onSelectSession(this.podSessionSelectEl.value);
+    });
+
+    document.getElementById('btn-pod-new-session')?.addEventListener('click', () => {
+      audioEngine.playClickPulse();
+      this.callbacks.onNewSession();
+    });
+
+    document.getElementById('btn-pod-export')?.addEventListener('click', () => {
+      audioEngine.playClickPulse();
+      this.callbacks.onExportSession();
+    });
+
+    document.getElementById('btn-pod-reexec')?.addEventListener('click', () => {
+      const turn = this.turns.find((t) => t.id === this.activeTurnId);
+      if (turn) {
+        audioEngine.playClickPulse();
+        this.closePod();
+        this.callbacks.onReExecTurn(turn);
+      }
+    });
+
+    document.getElementById('btn-pod-purge')?.addEventListener('click', () => {
+      if (this.activeTurnId) {
+        audioEngine.playClickPulse();
+        this.callbacks.onPurgeTurn(this.activeTurnId);
+      }
+    });
+
+    document.getElementById('btn-pod-open-kernel')?.addEventListener('click', () => {
+      audioEngine.playClickPulse();
+      this.callbacks.onOpenKernelDrawer();
+    });
+
+    document.getElementById('btn-pod-open-wiretap')?.addEventListener('click', () => {
+      audioEngine.playClickPulse();
+      this.callbacks.onOpenWiretapDrawer();
+    });
+
+    document.getElementById('btn-artifact-copy')?.addEventListener('click', (e) => {
+      const art = this.getSelectedArtifact();
+      if (!art) return;
+      void navigator.clipboard.writeText(art.content);
+      audioEngine.playClickPulse();
+      const btn = e.currentTarget as HTMLButtonElement;
+      kineticText.morphLabel(btn, 'COPIED');
+      window.setTimeout(() => {
+        kineticText.morphLabel(btn, 'COPY');
+      }, 1100);
+    });
+
+    document.getElementById('btn-artifact-download')?.addEventListener('click', () => {
+      const art = this.getSelectedArtifact();
+      if (!art) return;
+      audioEngine.playClickPulse();
+      const extMap: Record<string, string> = {
+        typescript: 'ts',
+        javascript: 'js',
+        python: 'py',
+        json: 'json',
+        html: 'html',
+        css: 'css',
+        markdown: 'md'
+      };
+      const ext = extMap[art.language.toLowerCase()] || (art.kind === 'CODE' ? 'txt' : 'md');
+      const blob = new Blob([art.content], { type: 'text/plain;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${art.title.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'artifact'}.${ext}`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    });
+
+    this.podEl.addEventListener('click', (e) => {
+      const copyBtn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>(
+        '[data-copy-code="true"]'
+      );
+      if (!copyBtn) return;
+      const codeEl = copyBtn.closest('.hud-codeblock')?.querySelector('pre code');
+      if (!codeEl) return;
+      void navigator.clipboard.writeText(codeEl.textContent || '');
+      audioEngine.playClickPulse();
+      kineticText.morphLabel(copyBtn, 'COPIED // OK');
+      window.setTimeout(() => {
+        kineticText.morphLabel(copyBtn, 'COPY // BUF');
+      }, 1200);
+    });
+
+    // Inspector Pod 2.0: 5-Tab Switcher
+    document.querySelectorAll<HTMLButtonElement>('[data-pod-switch]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.podSwitch as OrbitalNodeId;
+        if (!id) return;
+        audioEngine.playClickPulse();
+        this.openPod(id);
+      });
+    });
+
+    // Cognition Interactive Controls
+    document.querySelectorAll<HTMLButtonElement>('[data-pod-think]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const lvl = btn.dataset.podThink as ThinkingLevel;
+        if (!lvl) return;
+        audioEngine.playClickPulse();
+        this.syncThinkDepthHighlight(lvl);
+        this.callbacks.onSwitchThinkDepth?.(lvl);
+      });
+    });
+
+    this.cogViewModeBtn.addEventListener('click', () => {
+      audioEngine.playClickPulse();
+      this.cogRawViewMode = !this.cogRawViewMode;
+      this.cogViewModeBtn.textContent = this.cogRawViewMode ? 'RAW' : 'STAGES';
+      this.cogViewModeBtn.classList.toggle('is-active', this.cogRawViewMode);
+      if (this.lastThoughtSnapshot.trim()) {
+        if (this.cogRawViewMode) {
+          kineticText.clearElement(this.cognitionEl);
+          this.liveThoughtBlocks = [];
+          kineticText.streamText(this.cognitionEl, this.lastThoughtSnapshot, { showCaret: false });
+        } else {
+          this.renderHistoricalThoughtBlocks(this.lastThoughtSnapshot);
+        }
+      }
+    });
+
+    document.getElementById('btn-cog-copy')?.addEventListener('click', (e) => {
+      if (!this.lastThoughtSnapshot.trim()) return;
+      void navigator.clipboard.writeText(this.lastThoughtSnapshot);
+      audioEngine.playClickPulse();
+      const btn = e.currentTarget as HTMLButtonElement;
+      kineticText.morphLabel(btn, 'COPIED');
+      window.setTimeout(() => kineticText.morphLabel(btn, 'COPY'), 1100);
+    });
+
+    this.cognitionEl.addEventListener('click', (e) => {
+      const chBtn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>(
+        '[data-challenge-stage]'
+      );
+      if (!chBtn) return;
+      const entryEl = chBtn.closest('.thought-entry');
+      const stageTitle = chBtn.dataset.challengeStage || 'REASONING_STAGE';
+      const excerpt = entryEl?.querySelector('.thought-body')?.textContent?.trim() || '';
+      audioEngine.playClickPulse();
+      this.callbacks.onChallengeThought?.(stageTitle, excerpt.slice(0, 260));
+    });
+
+    // Agent Ops Interactive Deck & Mood Override
+    document.querySelectorAll<HTMLButtonElement>('[data-pod-mood]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mood = btn.dataset.podMood as CoreMood;
+        if (!mood) return;
+        audioEngine.playClickPulse();
+        this.callbacks.onOverrideMood?.(mood);
+      });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>('[data-ops-exec]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const action = btn.dataset.opsExec;
+        if (!action) return;
+        audioEngine.playClickPulse();
+        this.callbacks.onExecQuickTool?.(action);
+      });
+    });
+
+    // Artifact Bay Interactive Controls
+    this.artifactModeBtn.addEventListener('click', () => {
+      audioEngine.playClickPulse();
+      this.artifactRawMode = !this.artifactRawMode;
+      this.artifactModeBtn.textContent = this.artifactRawMode ? 'SOURCE' : 'RENDER';
+      this.artifactModeBtn.classList.toggle('is-active', this.artifactRawMode);
+      this.renderArtifactBay(true);
+    });
+
+    document.getElementById('btn-artifact-iterate')?.addEventListener('click', () => {
+      const art = this.getSelectedArtifact();
+      if (!art) return;
+      audioEngine.playClickPulse();
+      this.callbacks.onRefactorArtifact?.(art);
+    });
+
+    document.querySelectorAll<HTMLButtonElement>('[data-art-quick]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const kind = btn.dataset.artQuick;
+        audioEngine.playClickPulse();
+        if (kind === 'snapshot') {
+          this.callbacks.onExecQuickTool?.('deploy_snapshot');
+        } else if (kind === 'code') {
+          this.callbacks.onQuickPrompt?.(
+            'Write clean TypeScript utility code and deploy it to ARTIFACT_BAY via deploy_orbital_artifact for: '
+          );
+        } else if (kind === 'table') {
+          this.callbacks.onQuickPrompt?.(
+            'Create a technical comparison Markdown table and deploy it via deploy_orbital_artifact comparing: '
+          );
+        }
+      });
+    });
+
+    // Memory Live Search & Context Inject
+    this.podMemorySearchEl.addEventListener('input', () => {
+      if (this.memorySearchTimer !== null) {
+        window.clearTimeout(this.memorySearchTimer);
+      }
+      const q = this.podMemorySearchEl.value.trim();
+      this.memorySearchTimer = window.setTimeout(() => {
+        if (!q) {
+          this.renderPodMemoryTurns();
+          return;
+        }
+        if (this.callbacks.onSearchVaultQuery) {
+          void this.callbacks.onSearchVaultQuery(q).then((matches) => {
+            this.renderPodVaultSearchResults(matches, q);
+          });
+        }
+      }, 150);
+    });
+
+    document.getElementById('btn-pod-inject')?.addEventListener('click', () => {
+      const turn = this.turns.find((t) => t.id === this.activeTurnId);
+      if (!turn) return;
+      audioEngine.playClickPulse();
+      this.callbacks.onInjectTurnContext?.(turn);
+    });
+
+    // Telemetry Quick Controls & Inline JSON Inspector
+    this.podGfxBtn.addEventListener('click', () => {
+      audioEngine.playClickPulse();
+      this.callbacks.onToggleGfx?.();
+    });
+    this.podVocalBtn.addEventListener('click', () => {
+      audioEngine.playClickPulse();
+      this.callbacks.onToggleVocal?.();
+    });
+    this.podSfxBtn.addEventListener('click', () => {
+      audioEngine.playClickPulse();
+      this.callbacks.onToggleSfx?.();
+    });
+    this.podDirectorModeBtn.addEventListener('click', () => {
+      audioEngine.playClickPulse();
+      this.callbacks.onToggleDirectorMode?.();
+    });
+    document.getElementById('btn-pod-clear-wire')?.addEventListener('click', () => {
+      audioEngine.playClickPulse();
+      this.podWiretapPackets = [];
+      this.podSelectedWireId = null;
+      this.podWiretapPreviewEl.innerHTML =
+        '<div class="cognition-empty">// Wire preview buffer cleared.</div>';
+      this.podInlineWiretapJsonEl.textContent =
+        '// Click any packet row above to inspect full raw JSON payload.';
+    });
+
+    this.podWiretapPreviewEl.addEventListener('click', (e) => {
+      const row = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-pod-pkt-id]');
+      if (!row?.dataset.podPktId) return;
+      const pid = Number(row.dataset.podPktId);
+      const pkt = this.podWiretapPackets.find((p) => p.id === pid);
+      if (!pkt) return;
+      this.podSelectedWireId = pid;
+      audioEngine.playClickPulse();
+      this.podInlineWiretapJsonEl.textContent = pkt.rawJson;
+      this.podWiretapPreviewEl.querySelectorAll('.wiretap-row').forEach((el) => {
+        el.classList.toggle(
+          'is-selected',
+          Number((el as HTMLElement).dataset.podPktId) === pid
+        );
+      });
+    });
+  }
+
+  public syncThinkDepthHighlight(level: ThinkingLevel): void {
+    document.querySelectorAll<HTMLButtonElement>('[data-pod-think]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.podThink === level);
+    });
+  }
+
+  public syncPodTelemetryControls(params: {
+    gfxMode: GfxMode;
+    vocalEnabled: boolean;
+    sfxMuted: boolean;
+    directorManual: boolean;
+  }): void {
+    this.podGfxBtn.textContent = `GFX: ${params.gfxMode}`;
+    this.podGfxBtn.classList.toggle('is-active', params.gfxMode === 'OVERDRIVE');
+    this.podVocalBtn.textContent = params.vocalEnabled ? 'VOCAL: ON' : 'VOCAL: OFF';
+    this.podVocalBtn.classList.toggle('is-active', params.vocalEnabled);
+    this.podSfxBtn.textContent = params.sfxMuted ? 'SFX: MUTED' : 'SFX: ON';
+    this.podSfxBtn.classList.toggle('is-active', !params.sfxMuted);
+    this.podDirectorModeBtn.textContent = params.directorManual ? 'CAM: MANUAL' : 'CAM: AUTO';
+    this.podDirectorModeBtn.classList.toggle('is-active', !params.directorManual);
+  }
+
+  private renderPodVaultSearchResults(matches: VaultSearchMatch[], query: string): void {
+    this.podMemoryTurnsEl.replaceChildren();
+    if (matches.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'cognition-empty';
+      empty.textContent = `// 0 vault matches for "${query}"`;
+      this.podMemoryTurnsEl.appendChild(empty);
+      return;
+    }
+    for (const m of matches) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pod-turn-item';
+      const sLeft = document.createElement('span');
+      sLeft.textContent = `${m.sessionTitle.slice(0, 14)} · SEQ_${String(m.seq).padStart(2, '0')} · ${m.userText.slice(0, 22)}`;
+      const sRight = document.createElement('span');
+      sRight.textContent = `SCORE ${m.score.toFixed(0)}`;
+      btn.append(sLeft, sRight);
+      btn.addEventListener('click', () => {
+        audioEngine.playClickPulse();
+        this.callbacks.onJumpToSessionMatch?.(m.sessionId, m.seq);
+      });
+      this.podMemoryTurnsEl.appendChild(btn);
+    }
+  }
+
+  public getOpenNodeId(): OrbitalNodeId | null {
+    return this.openNodeId;
+  }
+
+  public getOpenZone(): PodZone {
+    return this.activePodZone;
+  }
+
+  public togglePod(nodeId: OrbitalNodeId): void {
+    if (this.openNodeId === nodeId) {
+      this.closePod({ source: 'manual' });
+    } else {
+      this.openPod(nodeId, { source: 'manual' });
+    }
+  }
+
+  private getDefaultZoneForNode(nodeId: OrbitalNodeId): PodZone {
+    switch (nodeId) {
+      case 'COGNITION':
+        return 'left-upper';
+      case 'MEMORY':
+        return 'left-lower';
+      case 'AGENT_OPS':
+        return 'right-upper';
+      case 'ARTIFACT_BAY':
+        return 'right-lower';
+      case 'TELEMETRY':
+        return 'right-upper';
+    }
+  }
+
+  public openPod(
+    nodeId: OrbitalNodeId,
+    opts: { source?: 'manual' | 'director'; zone?: PodZone } = {}
+  ): void {
+    const source = opts.source ?? 'manual';
+    const zone = opts.zone ?? this.getDefaultZoneForNode(nodeId);
+    const dockSide: 'left' | 'right' = zone.startsWith('left') ? 'left' : 'right';
+
+    this.openNodeId = nodeId;
+    this.activePodZone = zone;
+    this.podEl.dataset.dock = dockSide;
+    this.podEl.dataset.zone = zone;
+    this.podPanes.forEach((pane, id) => {
+      pane.classList.toggle('is-active', id === nodeId);
+    });
+    document.querySelectorAll<HTMLButtonElement>('[data-pod-switch]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.podSwitch === nodeId);
+    });
+
+    kineticText.morphLabel(this.podNodeTagEl, POD_HEADERS[nodeId], { showCaret: true });
+    const badgeStr =
+      nodeId === 'ARTIFACT_BAY'
+        ? `${this.currentArtifacts.length} READY`
+        : nodeId === 'MEMORY'
+          ? `${this.turns.length} TURNS`
+          : nodeId === 'AGENT_OPS'
+            ? `${this.currentAgentSteps.length} OPS`
+            : `${zone.toUpperCase()}`;
+    kineticText.morphLabel(this.podNodeBadgeEl, badgeStr);
+
+    this.podEl.classList.add('is-open');
+    document.body.classList.add('has-projection');
+    this.standbyBtn.classList.remove('is-active');
+    this.renderTimelineNodes();
+    this.callbacks.onPodStateChange(nodeId, dockSide, zone, source);
+
+    if (source === 'manual') {
+      if (nodeId === 'ARTIFACT_BAY') {
+        this.renderArtifactBay(true);
+      } else if (nodeId === 'AGENT_OPS') {
+        this.renderAgentSteps(true);
+      } else if (nodeId === 'MEMORY') {
+        const turn = this.turns.find((t) => t.id === this.activeTurnId);
+        if (turn) {
+          kineticText.streamText(this.directiveEl, turn.userText || '[OPTICAL DIRECTIVE]', {
+            showCaret: false
+          });
+          kineticText.clearElement(this.responseEl);
+          kineticText.revealRichHtml(this.responseEl, turn.renderedHtml, { showCaret: true });
+        }
+      } else if (nodeId === 'TELEMETRY' && this.lastSystemCardHtml) {
+        kineticText.clearElement(this.podSystemCardEl);
+        kineticText.revealRichHtml(this.podSystemCardEl, this.lastSystemCardHtml, {
+          showCaret: true
+        });
+      }
+    } else {
+      // Director bloom: replay rich HTML stream if staged while pane was still queued in background
+      if (
+        nodeId === 'ARTIFACT_BAY' &&
+        this.currentArtifacts.length > 0 &&
+        kineticText.isDone(this.artifactViewerEl)
+      ) {
+        this.renderArtifactBay(true);
+      } else if (
+        nodeId === 'AGENT_OPS' &&
+        this.currentAgentSteps.length > 0 &&
+        kineticText.isDone(this.agentStepsListEl)
+      ) {
+        this.renderAgentSteps(true);
+      }
+    }
+  }
+
+  public closePod(opts: { source?: 'manual' | 'director' } = {}): void {
+    const source = opts.source ?? 'manual';
+    if (!this.openNodeId && !this.podEl.classList.contains('is-open')) return;
+    this.openNodeId = null;
+    this.podEl.classList.remove('is-open');
+    document.body.classList.remove('has-projection');
+    this.standbyBtn.classList.add('is-active');
+    this.renderTimelineNodes();
+    this.callbacks.onPodStateChange(null, 'right', this.activePodZone, source);
+  }
+
+  /**
+   * Streams raw verbose module data directly into the active Full Inspector Pod pane
+   */
+  public feedDirectorModuleStream(
+    nodeId: OrbitalNodeId,
+    verboseText: string,
+    profile: KineticProfile = 'telemetry'
+  ): void {
+    const normalized = verboseText.replace(/\n{3,}/g, '\n\n').trim();
+    if (!normalized) return;
+
+    switch (nodeId) {
+      case 'MEMORY': {
+        this.podMemoryLiveLogEl.hidden = false;
+        kineticText.streamText(this.podMemoryLiveLogEl, normalized, {
+          showCaret: true,
+          profile,
+          onProgress: () => {
+            this.podMemoryLiveLogEl.scrollTop = this.podMemoryLiveLogEl.scrollHeight;
+          }
+        });
+        break;
+      }
+      case 'TELEMETRY': {
+        kineticText.streamText(this.podInlineWiretapJsonEl, normalized, {
+          showCaret: true,
+          profile: 'telemetry',
+          onProgress: () => {
+            this.podInlineWiretapJsonEl.scrollTop = this.podInlineWiretapJsonEl.scrollHeight;
+          }
+        });
+        break;
+      }
+      case 'AGENT_OPS': {
+        if (this.currentAgentSteps.length === 0) {
+          kineticText.streamText(this.agentStepsListEl, normalized, {
+            showCaret: true,
+            profile: 'telemetry',
+            onProgress: () => {
+              this.agentStepsListEl.scrollTop = this.agentStepsListEl.scrollHeight;
+            }
+          });
+        }
+        break;
+      }
+      case 'ARTIFACT_BAY': {
+        if (this.currentArtifacts.length === 0) {
+          this.artifactEmptyDeckEl.hidden = true;
+          kineticText.streamText(this.artifactViewerEl, normalized, {
+            showCaret: true,
+            profile: 'telemetry',
+            onProgress: () => {
+              this.artifactViewerEl.scrollTop = this.artifactViewerEl.scrollHeight;
+            }
+          });
+        }
+        break;
+      }
+      case 'COGNITION': {
+        if (this.liveThoughtBlocks.length === 0 && !this.lastThoughtSnapshot.trim()) {
+          kineticText.streamText(this.cognitionEl, normalized, {
+            showCaret: true,
+            profile: 'prose',
+            onProgress: () => {
+              if (this.cognitionAutoScroll) {
+                this.cognitionEl.scrollTop = this.cognitionEl.scrollHeight;
+              }
+            }
+          });
+        }
+        break;
+      }
+    }
+  }
+
+  /**
+   * Two-Gear Drain Gate completion check on the actual Full Inspector Pod pane
+   */
+  public isPaneStreamDone(nodeId: OrbitalNodeId): boolean {
+    switch (nodeId) {
+      case 'COGNITION': {
+        if (!kineticText.isDone(this.cognitionEl)) return false;
+        for (const blk of this.liveThoughtBlocks) {
+          if (!kineticText.isDone(blk.bodyEl)) return false;
+        }
+        return true;
+      }
+      case 'MEMORY':
+        return this.podMemoryLiveLogEl.hidden || kineticText.isDone(this.podMemoryLiveLogEl);
+      case 'AGENT_OPS':
+        return kineticText.isDone(this.agentStepsListEl);
+      case 'ARTIFACT_BAY':
+        return kineticText.isDone(this.artifactViewerEl);
+      case 'TELEMETRY':
+        return kineticText.isDone(this.podInlineWiretapJsonEl);
+    }
+  }
+
+  public forceCompletePaneStream(nodeId: OrbitalNodeId): void {
+    switch (nodeId) {
+      case 'COGNITION':
+        kineticText.forceCompleteElement(this.cognitionEl);
+        for (const blk of this.liveThoughtBlocks) {
+          kineticText.forceCompleteElement(blk.bodyEl);
+        }
+        break;
+      case 'MEMORY':
+        kineticText.forceCompleteElement(this.podMemoryLiveLogEl);
+        break;
+      case 'AGENT_OPS':
+        kineticText.forceCompleteElement(this.agentStepsListEl);
+        break;
+      case 'ARTIFACT_BAY':
+        kineticText.forceCompleteElement(this.artifactViewerEl);
+        break;
+      case 'TELEMETRY':
+        kineticText.forceCompleteElement(this.podInlineWiretapJsonEl);
+        break;
+    }
+  }
+
+  public showStandbyCore(): void {
+    this.closePod();
+    this.callbacks.onReturnToCoreView?.();
+  }
+
+  public updateSignatureMatrix(sig: string | undefined, fallbackBytes?: number): void {
+    if (!sig || !sig.trim()) {
+      kineticText.morphLabel(
+        this.sigMetaEl,
+        fallbackBytes ? `NO_SIG_PART · ${fallbackBytes}T` : 'AWAITING_SIG'
+      );
+      kineticText.streamText(
+        this.sigDumpEl,
+        '// No cryptographic thoughtSignature attached on this response turn.',
+        { showCaret: false }
+      );
+      return;
+    }
+
+    const entropy = computeShannonEntropy(sig);
+    const tailHex = Array.from(sig.slice(-16))
+      .map((ch) => ch.charCodeAt(0).toString(16).padStart(2, '0'))
+      .join('');
+    kineticText.morphLabel(
+      this.sigMetaEl,
+      `${sig.length}B · H=${entropy.toFixed(2)} b/B · 0x${tailHex.slice(0, 12)}`
+    );
+    const preview =
+      sig.length > 380 ? `${sig.slice(0, 220)}\n...\n${sig.slice(-140)}` : sig;
+    kineticText.streamText(this.sigDumpEl, preview, { showCaret: true });
+  }
+
+  public setAffectiveState(mood: CoreMood, focus: string): void {
+    kineticText.morphLabel(this.agentMoodLabelEl, mood);
+    kineticText.morphLabel(this.agentFocusLabelEl, focus || 'DIRECTIVE');
+    document.querySelectorAll<HTMLButtonElement>('[data-pod-mood]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.podMood === mood);
+    });
+  }
+
+  public resetTurnAgentAndArtifacts(): void {
+    this.currentAgentSteps = [];
+    this.renderAgentSteps(false);
+    this.inlineExtractedOffsets.clear();
+    this.podMemoryLiveLogEl.hidden = true;
+    kineticText.clearElement(this.podMemoryLiveLogEl);
+  }
+
+  public getActiveTurnArtifacts(): OrbitalArtifact[] {
+    return [...this.currentArtifacts];
+  }
+
+  public getActiveTurnAgentSteps(): AgentStepTrace[] {
+    return [...this.currentAgentSteps];
+  }
+
+  public startAgentStep(trace: AgentStepTrace): void {
+    this.currentAgentSteps.push(trace);
+    this.renderAgentSteps(this.openNodeId === 'AGENT_OPS');
+    if (this.openNodeId === 'AGENT_OPS') {
+      kineticText.morphLabel(this.podNodeBadgeEl, `${this.currentAgentSteps.length} OPS`);
+    }
+  }
+
+  public finishAgentStep(
+    callId: string,
+    result: Record<string, unknown>,
+    durationMs: number,
+    isErr = false
+  ): void {
+    const found = this.currentAgentSteps.find((s) => s.id === callId);
+    if (found) {
+      found.result = result;
+      found.durationMs = durationMs;
+      found.status = isErr ? 'ERR' : 'DONE';
+      this.renderAgentSteps(this.openNodeId === 'AGENT_OPS');
+    }
+  }
+
+  private renderAgentSteps(forceReplay = false): void {
+    if (this.currentAgentSteps.length === 0) {
+      kineticText.revealRichHtml(
+        this.agentStepsListEl,
+        '<div class="cognition-empty">// Autonomous tools armed. Zero calls dispatched in active turn.</div>',
+        { showCaret: false }
+      );
+      return;
+    }
+
+    const html = this.currentAgentSteps
+      .map((step) => {
+        const txJson = escapeHtml(
+          JSON.stringify(
+            { functionCall: { id: step.id, name: step.toolName, args: step.args } },
+            null,
+            2
+          ).slice(0, 1400)
+        );
+        const rxJson = escapeHtml(
+          step.result
+            ? JSON.stringify(
+                {
+                  functionResponse: {
+                    status: step.status,
+                    dtMs: step.durationMs,
+                    response: step.result
+                  }
+                },
+                null,
+                2
+              ).slice(0, 1600)
+            : '{"status":"PENDING_EXEC"}'
+        );
+        const statusStr =
+          step.status === 'RUNNING' ? 'EXEC...' : `${step.durationMs}ms · ${step.status}`;
+        return (
+          `<div class="agent-step-card${step.status === 'RUNNING' ? ' is-running' : ''}">` +
+          `<div class="agent-step-card__head"><span>STEP ${step.step} // ${escapeHtml(step.toolName)}</span><span>${escapeHtml(statusStr)}</span></div>` +
+          `<div class="agent-step-card__io">TX_CALL &gt; ${txJson}\nRX_RESP &lt; ${rxJson}</div>` +
+          `</div>`
+        );
+      })
+      .join('');
+
+    if (forceReplay) {
+      kineticText.clearElement(this.agentStepsListEl);
+    }
+    kineticText.revealRichHtml(this.agentStepsListEl, html, { showCaret: true });
+  }
+
+  /**
+   * Stages artifact into NODE 03 // ARTIFACT_BAY without auto-opening Inspector Pod
+   */
+  public stageArtifact(artifact: OrbitalArtifact): void {
+    this.currentArtifacts.push(artifact);
+    this.selectedArtifactId = artifact.id;
+    this.renderArtifactBay(this.openNodeId === 'ARTIFACT_BAY');
+    if (this.openNodeId === 'ARTIFACT_BAY') {
+      kineticText.morphLabel(this.podNodeBadgeEl, `${this.currentArtifacts.length} READY`);
+    }
+    this.callbacks.onArtifactStaged?.([...this.currentArtifacts]);
+  }
+
+  private getSelectedArtifact(): OrbitalArtifact | undefined {
+    return (
+      this.currentArtifacts.find((a) => a.id === this.selectedArtifactId) ??
+      this.currentArtifacts[this.currentArtifacts.length - 1]
+    );
+  }
+
+  private renderArtifactBay(forceReplay = false): void {
+    this.artifactTabsEl.replaceChildren();
+    this.artifactEmptyDeckEl.hidden = this.currentArtifacts.length > 0;
+    if (this.currentArtifacts.length === 0) {
+      kineticText.morphLabel(this.artifactMetaEl, 'ARTIFACT_BAY // EMPTY');
+      kineticText.revealRichHtml(
+        this.artifactViewerEl,
+        '<div class="cognition-empty">// Code, Markdown tables, configs, and technical briefs deployed by AEGIS dock here cleanly.</div>',
+        { showCaret: false }
+      );
+      return;
+    }
+
+    const active = this.getSelectedArtifact()!;
+    this.selectedArtifactId = active.id;
+
+    this.currentArtifacts.forEach((art, idx) => {
+      const tab = document.createElement('button');
+      tab.type = 'button';
+      tab.className = `artifact-tab${art.id === active.id ? ' is-active' : ''}`;
+      tab.textContent = `[${idx + 1}] ${art.title}`;
+      tab.title = art.title;
+      tab.addEventListener('click', () => {
+        audioEngine.playClickPulse();
+        this.selectedArtifactId = art.id;
+        this.renderArtifactBay(true);
+      });
+      this.artifactTabsEl.appendChild(tab);
+    });
+
+    const meta = `${active.kind} // ${active.language.toUpperCase()} · ${active.lines}L · ${(
+      active.bytes / 1024
+    ).toFixed(1)}KB`;
+    kineticText.morphLabel(this.artifactMetaEl, meta);
+
+    if (forceReplay) {
+      kineticText.clearElement(this.artifactViewerEl);
+    }
+    const displayHtml = this.artifactRawMode
+      ? `<div class="hud-codeblock"><div class="hud-codeblock__bar"><span class="hud-codeblock__lang">RAW SOURCE // ${escapeHtml(active.language)}</span></div><pre><code>${escapeHtml(active.content)}</code></pre></div>`
+      : active.renderedHtml;
+    kineticText.revealRichHtml(this.artifactViewerEl, displayHtml, { showCaret: true });
+  }
+
+  public renderSessionsInPod(sessions: SessionRecord[], activeId: string): void {
+    this.podSessionSelectEl.replaceChildren();
+    for (const ses of sessions) {
+      const opt = document.createElement('option');
+      opt.value = ses.id;
+      opt.textContent = `${ses.title} (${ses.turnCount})`;
+      opt.selected = ses.id === activeId;
+      this.podSessionSelectEl.appendChild(opt);
+    }
+  }
+
+  public setSessionTurns(turns: TurnRecord[], openMemoryOnLatest = false): void {
+    this.turns = turns;
+    this.renderPodMemoryTurns();
+    this.renderTimelineNodes();
+
+    if (turns.length > 0) {
+      const target = turns.find((t) => t.id === this.activeTurnId) ?? turns[turns.length - 1];
+      this.populateMemoryDossier(target);
+      if (openMemoryOnLatest) {
+        this.openPod('MEMORY');
+      }
+    } else {
+      this.activeTurnId = null;
+      kineticText.morphLabel(this.seqTitleEl, 'SEQ // 000');
+      kineticText.morphLabel(this.seqMetaEl, 'VAULT EMPTY');
+      kineticText.clearElement(this.directiveEl);
+      this.mediaStripEl.replaceChildren();
+      kineticText.revealRichHtml(
+        this.responseEl,
+        '<div class="cognition-empty">// Context vault empty for this session.</div>',
+        { showCaret: false }
+      );
+    }
+  }
+
+  private renderPodMemoryTurns(): void {
+    this.podMemoryTurnsEl.replaceChildren();
+    if (this.turns.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'cognition-empty';
+      empty.textContent = '// 0 turns stored in active session.';
+      this.podMemoryTurnsEl.appendChild(empty);
+      return;
+    }
+
+    for (const turn of this.turns) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `pod-turn-item${turn.id === this.activeTurnId ? ' is-active' : ''}`;
+      const preview = (turn.userText || '[OPTICAL]').replace(/\s+/g, ' ').slice(0, 38);
+      const sLeft = document.createElement('span');
+      sLeft.textContent = `SEQ_${String(turn.seq).padStart(2, '0')} · ${preview}`;
+      const sRight = document.createElement('span');
+      sRight.textContent = `${turn.metrics.totalTokens}T`;
+      btn.append(sLeft, sRight);
+      btn.addEventListener('click', () => {
+        audioEngine.playClickPulse();
+        this.projectTurn(turn.id, false);
+      });
+      this.podMemoryTurnsEl.appendChild(btn);
+    }
+  }
+
+  public renderTimelineNodes(): void {
+    this.timelineNodesEl.replaceChildren();
+    for (const turn of this.turns) {
+      const pill = document.createElement('button');
+      pill.type = 'button';
+      const isSelected = this.openNodeId === 'MEMORY' && turn.id === this.activeTurnId;
+      pill.className = `node-pill${isSelected ? ' is-active' : ''}`;
+      pill.setAttribute('data-tactile', 'true');
+      pill.textContent = `SEQ_${String(turn.seq).padStart(2, '0')}`;
+      pill.title = turn.userText || '[OPTICAL DIRECTIVE]';
+      pill.addEventListener('click', () => {
+        audioEngine.playClickPulse();
+        this.projectTurn(turn.id, true);
+      });
+      this.timelineNodesEl.appendChild(pill);
+    }
+  }
+
+  private revokeUrls(): void {
+    for (const url of this.objectUrls) {
+      URL.revokeObjectURL(url);
+    }
+    this.objectUrls = [];
+  }
+
+  private populateMemoryDossier(turn: TurnRecord): void {
+    this.activeTurnId = turn.id;
+    this.revokeUrls();
+
+    kineticText.morphLabel(this.seqTitleEl, `SEQ // ${String(turn.seq).padStart(3, '0')}`);
+    const timeLabel = new Date(turn.createdAt).toLocaleTimeString();
+    kineticText.morphLabel(
+      this.seqMetaEl,
+      `${timeLabel} • TTFB ${turn.metrics.ttfbMs}ms • ${turn.metrics.tokPerSec}t/s • ${turn.metrics.totalTokens}T`
+    );
+    kineticText.streamText(this.directiveEl, turn.userText || '[OPTICAL DIRECTIVE]', {
+      showCaret: false
+    });
+
+    this.mediaStripEl.replaceChildren();
+    for (const m of turn.mediaBlobs) {
+      const url = URL.createObjectURL(m.blob);
+      this.objectUrls.push(url);
+      const img = document.createElement('img');
+      img.className = 'dossier-media-thumb';
+      img.src = url;
+      img.alt = m.name;
+      this.mediaStripEl.appendChild(img);
+    }
+
+    kineticText.clearElement(this.responseEl);
+    kineticText.revealRichHtml(this.responseEl, turn.renderedHtml, { showCaret: true });
+    this.podScrollEl.scrollTop = 0;
+
+    if (turn.artifacts && turn.artifacts.length > 0) {
+      this.currentArtifacts = [...turn.artifacts];
+      this.selectedArtifactId = this.currentArtifacts[this.currentArtifacts.length - 1].id;
+      this.renderArtifactBay(false);
+      this.callbacks.onArtifactStaged?.([...this.currentArtifacts]);
+    }
+
+    if (turn.agentSteps) {
+      this.currentAgentSteps = [...turn.agentSteps];
+      this.renderAgentSteps(false);
+    }
+
+    if (turn.mood) {
+      this.setAffectiveState(turn.mood, turn.focusTopic || 'HISTORICAL');
+    }
+
+    this.renderPodMemoryTurns();
+  }
+
+  public projectTurn(turnId: string, openMemoryPod = true): void {
+    const turn = this.turns.find((t) => t.id === turnId);
+    if (!turn) return;
+
+    this.populateMemoryDossier(turn);
+    this.cogLiveActive = false;
+    kineticText.morphLabel(
+      this.stopwatchEl,
+      `T+${(turn.metrics.durationMs / 1000).toFixed(2)}s`
+    );
+    this.renderHistoricalThoughtBlocks(turn.thoughtText);
+    this.updateSignatureMatrix(turn.thoughtSignature, turn.metrics.totalTokens);
+
+    if (openMemoryPod) {
+      this.openPod('MEMORY');
+    }
+    this.renderTimelineNodes();
+    this.callbacks.onTurnProjected?.(turn);
+  }
+
+  /**
+   * Extracts completed fenced code artifacts (>= 4 lines) into NODE 03 // ARTIFACT_BAY during streaming
+   */
+  public extractInlineArtifactsFromStream(rawAnswer: string): void {
+    const codeRegex = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
+    let m: RegExpExecArray | null;
+    while ((m = codeRegex.exec(rawAnswer)) !== null) {
+      if (!this.inlineExtractedOffsets.has(m.index)) {
+        const codeBody = m[2].trim();
+        const lineCount = codeBody.split('\n').length;
+        if (lineCount >= 4) {
+          this.inlineExtractedOffsets.add(m.index);
+          const lang = (m[1] || 'code').trim();
+          const extracted: OrbitalArtifact = {
+            id: `art_inline_${Date.now()}_${m.index}`,
+            title: `Inline ${lang.toUpperCase()} Snippet`,
+            kind: 'CODE',
+            language: lang,
+            content: codeBody,
+            renderedHtml: renderArtifactSafe('CODE', lang, codeBody),
+            lines: lineCount,
+            bytes: new TextEncoder().encode(codeBody).length,
+            createdAt: Date.now()
+          };
+          this.stageArtifact(extracted);
+          this.callbacks.onInlineArtifactExtracted?.(extracted);
+        }
+      }
+    }
+  }
+
+  public beginLiveTurn(_seq: number, _userText: string): LiveTurnHandle {
+    this.activeTurnId = null;
+    this.revokeUrls();
+    this.resetTurnAgentAndArtifacts();
+    this.currentArtifacts = [];
+    this.selectedArtifactId = null;
+    this.renderArtifactBay(false);
+
+    this.cogStartTime = performance.now();
+    this.cogLiveActive = true;
+    this.blockTimestamps.clear();
+    this.liveThoughtBlocks = [];
+    this.stageBeatEmitted.clear();
+    this.cognitionAutoScroll = true;
+
+    kineticText.morphLabel(this.cognitionBadgeEl, 'UPLINK');
+    kineticText.morphLabel(this.stopwatchEl, 'T+00.00s');
+    this.cognitionEl.classList.remove('is-synthetic');
+    kineticText.clearElement(this.cognitionEl);
+    kineticText.streamText(this.cognitionEl, '// Acquiring neural stream...', {
+      showCaret: true
+    });
+    this.podEl.classList.add('is-thinking-live');
+    kineticText.morphLabel(this.sigMetaEl, 'AWAITING_SIG');
+    kineticText.streamText(
+      this.sigDumpEl,
+      '// Listening for cryptographic thoughtSignature vector...',
+      { showCaret: false }
+    );
+
+    return {
+      feedAnswerStream: (fullAnswerText: string, _isFinal: boolean) => {
+        this.extractInlineArtifactsFromStream(fullAnswerText);
+      },
+      finalize: (_fullHtml: string, _metrics: TurnMetrics, _aborted = false) => {
+        this.cogLiveActive = false;
+        this.podEl.classList.remove('is-thinking-live');
+      },
+      removeIfEmpty: () => {
+        this.cogLiveActive = false;
+        this.podEl.classList.remove('is-thinking-live');
+      }
+    };
+  }
+
+  public updateLiveThought(fullThoughtText: string): void {
+    this.lastThoughtSnapshot = fullThoughtText;
+    kineticText.morphLabel(this.cognitionBadgeEl, 'STREAMING');
+    if (this.cogRawViewMode) {
+      kineticText.streamText(this.cognitionEl, fullThoughtText, { showCaret: true });
+    } else {
+      this.streamThoughtBlocksIncremental(fullThoughtText);
+    }
+  }
+
+  public finalizeCognition(fullThoughtText: string, isSynthetic: boolean): void {
+    const unchanged = fullThoughtText.trim() === this.lastThoughtSnapshot.trim();
+    this.lastThoughtSnapshot = fullThoughtText;
+    this.cogLiveActive = false;
+    this.podEl.classList.remove('is-thinking-live');
+    kineticText.morphLabel(this.cognitionBadgeEl, isSynthetic ? 'SYNTHETIC' : 'LOCKED');
+
+    if (this.cogRawViewMode) {
+      kineticText.streamText(this.cognitionEl, fullThoughtText, { showCaret: true });
+      return;
+    }
+
+    if (isSynthetic && !fullThoughtText.includes('**')) {
+      this.cognitionEl.classList.add('is-synthetic');
+      kineticText.clearElement(this.cognitionEl);
+      kineticText.streamText(this.cognitionEl, fullThoughtText, { showCaret: true });
+      return;
+    }
+
+    if (!unchanged) {
+      this.streamThoughtBlocksIncremental(fullThoughtText, false);
+    }
+  }
+
+  private streamThoughtBlocksIncremental(rawThought: string, emitDirectorStream = true): void {
+    const trimmed = rawThought.trim();
+    if (!trimmed) return;
+
+    if (this.liveThoughtBlocks.length === 0) {
+      kineticText.clearElement(this.cognitionEl);
+    }
+
+    const blocks = trimmed
+      .split(/\n{2,}/)
+      .map((b) => b.trim())
+      .filter(Boolean);
+    const nowElapsed = this.cogStartTime !== null ? performance.now() - this.cogStartTime : 0;
+
+    blocks.forEach((rawBlock, idx) => {
+      const headingMatch = rawBlock.match(/^\*\*([^*]{2,80})\*\*\s*([\s\S]*)$/);
+      const stageHeading = headingMatch ? headingMatch[1].trim().toUpperCase() : '';
+      const bodyTxt = headingMatch ? headingMatch[2].trim() : rawBlock;
+
+      let domBlock = this.liveThoughtBlocks[idx];
+      if (!domBlock) {
+        if (!this.blockTimestamps.has(idx)) {
+          this.blockTimestamps.set(idx, formatSecBadge(nowElapsed));
+        }
+        const entry = document.createElement('div');
+        entry.className = 'thought-entry';
+
+        const metaRow = document.createElement('div');
+        metaRow.className = 'thought-meta-row';
+
+        const tsSpan = document.createElement('span');
+        tsSpan.className = 'thought-ts';
+        tsSpan.textContent = `[${this.blockTimestamps.get(idx)}]`;
+        metaRow.appendChild(tsSpan);
+
+        if (stageHeading) {
+          const badge = document.createElement('span');
+          badge.className = 'thought-stage-badge';
+          kineticText.morphLabel(badge, `STAGE // ${stageHeading}`);
+          metaRow.appendChild(badge);
+        }
+
+        const chBtn = document.createElement('button');
+        chBtn.type = 'button';
+        chBtn.className = 'thought-challenge-btn';
+        chBtn.dataset.challengeStage = stageHeading || `STAGE_${idx + 1}`;
+        chBtn.textContent = '⊕ CHALLENGE';
+        metaRow.appendChild(chBtn);
+
+        const bodyEl = document.createElement('div');
+        bodyEl.className = 'thought-body';
+
+        entry.append(metaRow, bodyEl);
+        this.cognitionEl.appendChild(entry);
+
+        domBlock = {
+          idx,
+          lastStageLabel: stageHeading,
+          bodyEl
+        };
+        this.liveThoughtBlocks.push(domBlock);
+      }
+
+      if (stageHeading && !this.stageBeatEmitted.has(idx)) {
+        this.stageBeatEmitted.add(idx);
+        this.callbacks.onCognitionStageBeat?.(stageHeading.slice(0, 28), idx + 1);
+      } else if (!stageHeading && !this.stageBeatEmitted.has(idx) && bodyTxt.length >= 16) {
+        this.stageBeatEmitted.add(idx);
+        this.callbacks.onCognitionStageBeat?.(
+          bodyTxt.replace(/\s+/g, ' ').slice(0, 28),
+          idx + 1
+        );
+      }
+
+      if (bodyTxt) {
+        kineticText.streamText(domBlock.bodyEl, bodyTxt, {
+          showCaret: idx === blocks.length - 1
+        });
+      }
+    });
+
+    // Append-only full trace so KineticText NEVER resets cursor due to slice prefix shift
+    const fullMicro = blocks
+      .map((b) =>
+        b
+          .replace(/^\*\*([^*]{2,80})\*\*\s*/, '[$1]\n')
+          .replace(/[ \t]+/g, ' ')
+          .trim()
+      )
+      .filter(Boolean)
+      .join('\n---\n');
+    if (fullMicro && emitDirectorStream) {
+      this.callbacks.onThoughtMicroStream?.(fullMicro);
+    }
+
+    if (this.cognitionAutoScroll) {
+      this.cognitionEl.scrollTop = this.cognitionEl.scrollHeight;
+    }
+  }
+
+  private renderHistoricalThoughtBlocks(rawThought: string): void {
+    this.lastThoughtSnapshot = rawThought;
+    kineticText.clearElement(this.cognitionEl);
+    this.liveThoughtBlocks = [];
+    if (!rawThought.trim()) {
+      this.cognitionEl.classList.remove('is-synthetic');
+      kineticText.streamText(
+        this.cognitionEl,
+        '// No explicit reasoning trace recorded for this turn.',
+        { showCaret: false }
+      );
+      return;
+    }
+    if (this.cogRawViewMode || (rawThought.startsWith('[SYNTHETIC_TRACE') && !rawThought.includes('**'))) {
+      this.cognitionEl.classList.toggle('is-synthetic', rawThought.startsWith('[SYNTHETIC_TRACE'));
+      kineticText.streamText(this.cognitionEl, rawThought, { showCaret: true });
+      return;
+    }
+    this.cognitionEl.classList.remove('is-synthetic');
+    const html = rawThought
+      .split(/\n{2,}/)
+      .map((b) => b.trim())
+      .filter(Boolean)
+      .map((b, idx) => {
+        const hm = b.match(/^\*\*([^*]{2,80})\*\*\s*([\s\S]*)$/);
+        if (hm) {
+          const st = hm[1].trim().toUpperCase();
+          return (
+            `<div class="thought-entry"><div class="thought-meta-row"><span class="thought-ts">[+${(idx * 0.24).toFixed(2)}s]</span>` +
+            `<span class="thought-stage-badge">STAGE // ${escapeHtml(st)}</span>` +
+            `<button type="button" class="thought-challenge-btn" data-challenge-stage="${escapeHtml(st)}">⊕ CHALLENGE</button></div>` +
+            `<div class="thought-body">${escapeHtml(hm[2].trim())}</div></div>`
+          );
+        }
+        return (
+          `<div class="thought-entry"><div class="thought-meta-row"><span class="thought-ts">[+${(idx * 0.24).toFixed(2)}s]</span>` +
+          `<button type="button" class="thought-challenge-btn" data-challenge-stage="STAGE_${idx + 1}">⊕ CHALLENGE</button></div>` +
+          `<div class="thought-body">${escapeHtml(b)}</div></div>`
+        );
+      })
+      .join('');
+    kineticText.revealRichHtml(this.cognitionEl, html, { showCaret: true });
+  }
+
+  public triggerPhaseLockWipe(): void {
+    this.podEl.classList.remove('is-thinking-live');
+
+    if (this.podEl.classList.contains('is-open')) {
+      this.laserWipeEl.classList.remove('is-wiping');
+      void this.laserWipeEl.offsetWidth;
+      this.laserWipeEl.classList.add('is-wiping');
+    }
+
+    document.body.classList.remove('phase-lock-recoil');
+    void document.body.offsetWidth;
+    document.body.classList.add('phase-lock-recoil');
+    window.setTimeout(() => document.body.classList.remove('phase-lock-recoil'), 240);
+  }
+
+  public updatePodTelemetry(params: {
+    httpStatus: number;
+    ttfbMs: number;
+    tokPerSec: number;
+    promptTokens: number;
+    thoughtsTokens: number;
+    outputTokens: number;
+    exposure: number;
+    bloomThreshold: number;
+  }): void {
+    kineticText.morphLabel(
+      this.podTelHttpEl,
+      params.httpStatus === -1
+        ? 'PENDING'
+        : params.httpStatus > 0
+          ? `HTTP ${params.httpStatus}`
+          : 'IDLE'
+    );
+    kineticText.morphLabel(
+      this.podTelTtfbEl,
+      `${params.ttfbMs > 0 ? `${params.ttfbMs}ms` : '--ms'} · ${params.tokPerSec.toFixed(1)} t/s`
+    );
+    kineticText.morphLabel(
+      this.podTelTokensEl,
+      `${params.promptTokens} / ${params.thoughtsTokens} / ${params.outputTokens}`
+    );
+    kineticText.morphLabel(
+      this.podTelGlEl,
+      `EXP ${params.exposure.toFixed(2)} · THR ${params.bloomThreshold.toFixed(2)}`
+    );
+  }
+
+  public pushPodWiretapPreview(pkt: WiretapPacket): void {
+    if (this.podWiretapPreviewEl.querySelector('.cognition-empty')) {
+      this.podWiretapPreviewEl.replaceChildren();
+    }
+    this.podWiretapPackets.push(pkt);
+    while (this.podWiretapPackets.length > 25) {
+      this.podWiretapPackets.shift();
+    }
+
+    const row = document.createElement('div');
+    row.className = 'wiretap-row';
+    row.dataset.podPktId = String(pkt.id);
+    const left = document.createElement('span');
+    left.style.whiteSpace = 'pre-wrap';
+    left.style.wordBreak = 'break-all';
+    const dirStrong = document.createElement('strong');
+    dirStrong.className = `wiretap-row__dir--${pkt.dir}`;
+    dirStrong.textContent = pkt.dir;
+    const sumSpan = document.createElement('span');
+    const rawPreview = (pkt.rawLine || pkt.summary).slice(0, 150);
+    kineticText.morphLabel(sumSpan, ` #${pkt.id} Δ${pkt.deltaMs}ms │ ${rawPreview}`);
+    left.append(dirStrong, sumSpan);
+
+    const right = document.createElement('span');
+    right.textContent = `${pkt.bytes}B`;
+    row.append(left, right);
+    this.podWiretapPreviewEl.appendChild(row);
+    while (this.podWiretapPreviewEl.childElementCount > 14) {
+      this.podWiretapPreviewEl.firstElementChild?.remove();
+    }
+    if (this.podSelectedWireId === null || pkt.dir === 'TX' || pkt.kind === 'ERR') {
+      this.podSelectedWireId = pkt.id;
+      let pretty = pkt.rawJson;
+      try {
+        pretty = JSON.stringify(JSON.parse(pkt.rawJson), null, 2);
+      } catch {
+        // preserve raw string if non-JSON
+      }
+      if (this.openNodeId === 'TELEMETRY') {
+        kineticText.streamText(this.podInlineWiretapJsonEl, pretty, {
+          showCaret: true,
+          profile: 'telemetry'
+        });
+      } else {
+        this.podInlineWiretapJsonEl.textContent = pretty;
+      }
+    }
+  }
+
+  public appendSystemCard(title: string, bodyHtml: string): void {
+    const wrapped = `<div class="dossier-sys-card"><strong>${escapeHtml(title)}</strong><div style="margin-top:6px;">${bodyHtml}</div></div>`;
+    this.lastSystemCardHtml = wrapped;
+    kineticText.clearElement(this.podSystemCardEl);
+    kineticText.revealRichHtml(this.podSystemCardEl, wrapped, { showCaret: true });
+    this.openPod('TELEMETRY');
+    kineticText.morphLabel(this.podNodeBadgeEl, 'SYS_MATRIX');
+  }
+
+  public appendFaultBanner(code: string, message: string): void {
+    const sysErr = `<div class="fault-banner">[FAULT // ${escapeHtml(code)}] ${escapeHtml(message)}</div>`;
+    this.lastSystemCardHtml = sysErr;
+    kineticText.clearElement(this.podSystemCardEl);
+    kineticText.revealRichHtml(this.podSystemCardEl, sysErr, { showCaret: true });
+  }
+
+  public pushScopeImpulse(bytes: number, aggressive = false): void {
+    this.scopeImpulse = Math.min(1.6, this.scopeImpulse + 0.28 + Math.min(0.6, bytes / 800));
+    const burst = aggressive ? 3 : 1;
+    for (let i = 0; i < burst; i++) {
+      if (this.synEdges.length > 0 && this.synPulses.length < 28) {
+        const edge = this.synEdges[Math.floor(Math.random() * this.synEdges.length)];
+        const flip = Math.random() > 0.5;
+        this.synPulses.push({
+          from: flip ? edge[1] : edge[0],
+          to: flip ? edge[0] : edge[1],
+          t: 0,
+          speed: aggressive ? 3.4 + Math.random() * 2.2 : 1.6
+        });
+      }
+    }
+  }
+
+  public updateScope(dt: number, state: SystemState): void {
+    const clampedDt = Math.min(dt, 0.05);
+    const now = performance.now();
+    this.scopeElapsed += clampedDt;
+    this.scopeImpulse *= Math.exp(-5.5 * clampedDt);
+
+    if (this.cogLiveActive && this.cogStartTime !== null) {
+      const sec = ((now - this.cogStartTime) / 1000).toFixed(2).padStart(5, '0');
+      this.stopwatchEl.textContent = `T+${sec}s`;
+    }
+
+    if (this.openNodeId !== 'COGNITION') return;
+
+    const style = getComputedStyle(document.documentElement);
+    const isCog = state === 'COGNITION_STREAM' || state === 'UPLINK_WAIT';
+    const isFault = state === 'FAULT_RECOVERY';
+    const strokeHex = isFault
+      ? style.getPropertyValue('--accent-fault').trim() || '#ef4444'
+      : isCog
+        ? style.getPropertyValue('--accent-cognition').trim() || '#f59e0b'
+        : style.getPropertyValue('--accent-primary').trim() || '#00f0ff';
+
+    if (this.scopeCtx) {
+      const w = this.scopeCanvas.width;
+      const h = this.scopeCanvas.height;
+      const ctx = this.scopeCtx;
+      ctx.clearRect(0, 0, w, h);
+
+      const midY = h * 0.5;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, midY);
+      ctx.lineTo(w, midY);
+      ctx.stroke();
+
+      ctx.strokeStyle = strokeHex;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+
+      const isStreaming =
+        state === 'COGNITION_STREAM' || state === 'SYNTHESIS_STREAM' || state === 'UPLINK_WAIT';
+
+      for (let x = 0; x <= w; x += 3) {
+        const nx = x / w;
+        let yOffset = 0;
+        if (isStreaming) {
+          const amp = (7 + this.scopeImpulse * 11) * Math.sin(nx * Math.PI);
+          yOffset =
+            Math.sin(nx * 24 + this.scopeElapsed * 14) * amp * 0.55 +
+            Math.cos(nx * 52 - this.scopeElapsed * 21) * amp * 0.35;
+        } else {
+          const beatCursor = (this.scopeElapsed * 0.65) % 1;
+          const d = ((nx - beatCursor + 1) % 1) - 0.5;
+          const qrs =
+            Math.exp(-Math.pow(d * 34, 2)) * -13 +
+            Math.exp(-Math.pow((d - 0.025) * 45, 2)) * 11 +
+            Math.exp(-Math.pow((d + 0.04) * 28, 2)) * 4;
+          const microRipple = Math.sin(nx * 18 + this.scopeElapsed * 3.0) * 1.1;
+          yOffset = qrs + microRipple;
+        }
+        const y = Math.max(3, Math.min(h - 3, midY + yOffset));
+        if (x === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+
+    if (this.synapseCtx) {
+      const sw = this.synapseCanvas.width;
+      const sh = this.synapseCanvas.height;
+      const sctx = this.synapseCtx;
+      sctx.clearRect(0, 0, sw, sh);
+
+      if (this.synPulses.length === 0 && Math.random() < (isCog ? 0.45 : 0.04)) {
+        const edge = this.synEdges[Math.floor(Math.random() * this.synEdges.length)];
+        if (edge) {
+          this.synPulses.push({ from: edge[0], to: edge[1], t: 0, speed: isCog ? 3.2 : 1.1 });
+        }
+      }
+
+      sctx.strokeStyle = strokeHex;
+      sctx.globalAlpha = 0.22;
+      sctx.lineWidth = 1;
+      for (const [a, b] of this.synEdges) {
+        sctx.beginPath();
+        sctx.moveTo(this.synNodes[a].x, this.synNodes[a].y);
+        sctx.lineTo(this.synNodes[b].x, this.synNodes[b].y);
+        sctx.stroke();
+      }
+
+      for (let i = this.synPulses.length - 1; i >= 0; i--) {
+        const p = this.synPulses[i];
+        p.t += clampedDt * p.speed;
+        const nA = this.synNodes[p.from];
+        const nB = this.synNodes[p.to];
+        const px = nA.x + (nB.x - nA.x) * Math.min(1, p.t);
+        const py = nA.y + (nB.y - nA.y) * Math.min(1, p.t);
+
+        sctx.globalAlpha = 0.95;
+        sctx.fillStyle = '#ffffff';
+        sctx.beginPath();
+        sctx.arc(px, py, 2.1, 0, Math.PI * 2);
+        sctx.fill();
+
+        if (p.t >= 1) {
+          nB.energy = 1.0;
+          this.synPulses.splice(i, 1);
+        }
+      }
+
+      for (const n of this.synNodes) {
+        n.energy = Math.max(0.25, n.energy - clampedDt * 2.4);
+        sctx.globalAlpha = n.energy;
+        sctx.fillStyle = strokeHex;
+        sctx.beginPath();
+        sctx.arc(n.x, n.y, n.energy > 0.6 ? 2.6 : 1.7, 0, Math.PI * 2);
+        sctx.fill();
+      }
+      sctx.globalAlpha = 1;
+    }
+  }
+}

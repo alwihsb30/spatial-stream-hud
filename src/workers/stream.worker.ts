@@ -1,0 +1,1107 @@
+import {
+  AgentToolName,
+  CoreMood,
+  GeminiContent,
+  GeminiPart,
+  StreamRequestConfig,
+  ThinkingLevel,
+  WiretapPacket,
+  WorkerInMessage,
+  WorkerOutMessage
+} from '../types/protocol';
+import { renderMarkdownSafe, splitMarkdownBlocks } from '../utils/safe-markdown';
+
+const ctx = self as unknown as {
+  postMessage: (msg: WorkerOutMessage) => void;
+  onmessage: ((ev: MessageEvent<WorkerInMessage>) => void) | null;
+};
+
+const GEMINI_ENDPOINT =
+  'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:streamGenerateContent?alt=sse';
+
+const CONNECT_TIMEOUT_MS = 20000;
+const CHUNK_TIMEOUT_MS = 25000;
+const TOOL_EXEC_TIMEOUT_MS = 20000;
+const MAX_AGENT_STEPS = 3;
+
+const VALID_MOODS: ReadonlySet<CoreMood> = new Set([
+  'CALM',
+  'ANALYTICAL',
+  'EMPATHETIC',
+  'TACTICAL_ALERT',
+  'CREATIVE',
+  'RESOLUTE'
+]);
+
+const AGENT_FUNCTION_DECLARATIONS = [
+  {
+    name: 'query_neural_vault',
+    description:
+      'Search across the user IndexedDB session vault to recall prior conversations, facts, decisions, or directives.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        query: {
+          type: 'STRING',
+          description: 'Search keywords or topic phrase, or "recent" to retrieve latest turns.'
+        },
+        limit: {
+          type: 'INTEGER',
+          description: 'Maximum matching turns to return (1-10, default 5).'
+        }
+      },
+      required: ['query']
+    }
+  },
+  {
+    name: 'execute_visor_command',
+    description:
+      'Autonomously control AEGIS HUD settings or actions (theme palette, GPU tier, voice output, SFX mute, sonar ping, or new session).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: {
+          type: 'STRING',
+          enum: [
+            'set_theme',
+            'set_gfx',
+            'set_vocal',
+            'set_sfx_mute',
+            'trigger_sonar_ping',
+            'new_session'
+          ],
+          description: 'System visor action to execute.'
+        },
+        value: {
+          type: 'STRING',
+          description:
+            'Optional argument: theme id (OBSIDIAN_ARC|STARK_TITANIUM|PHOSPHOR_BLACKOPS), gfx (OVERDRIVE|ECO), on/off for vocal/sfx, or session title.'
+        }
+      },
+      required: ['action']
+    }
+  },
+  {
+    name: 'deploy_orbital_artifact',
+    description:
+      'Stage full code files, configs, Markdown tables, or technical documents into the orbital ARTIFACT_BAY without cluttering spoken subtitles.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        title: {
+          type: 'STRING',
+          description: 'Short tactical artifact title.'
+        },
+        kind: {
+          type: 'STRING',
+          enum: ['CODE', 'TABLE', 'DOCUMENT', 'CONFIG'],
+          description: 'Artifact category.'
+        },
+        language: {
+          type: 'STRING',
+          description: 'Programming/format language identifier (e.g. typescript, python, markdown, json).'
+        },
+        content: {
+          type: 'STRING',
+          description: 'Full raw code, Markdown table, config, or structured document content.'
+        }
+      },
+      required: ['title', 'kind', 'language', 'content']
+    }
+  },
+  {
+    name: 'inspect_system_telemetry',
+    description:
+      'Inspect live AEGIS OS telemetry: active session turn counts, token usage, WebGL diagnostics, active theme, and audio/vocal states.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        detailLevel: {
+          type: 'STRING',
+          enum: ['summary', 'full'],
+          description: 'Telemetry detail depth.'
+        }
+      }
+    }
+  },
+  {
+    name: 'activate_optical_link',
+    description:
+      'Open the AEGIS Optical Vision viewfinder in live webcam or screen-capture mode when the user asks you to look at their camera or screen.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        mode: {
+          type: 'STRING',
+          enum: ['webcam', 'screen'],
+          description: 'Optical acquisition source.'
+        }
+      },
+      required: ['mode']
+    }
+  }
+];
+
+const AGENT_DIRECTIVE = [
+  'AEGIS V4.5 AUTONOMOUS ORBITAL AGENT PROTOCOL:',
+  '- Internal Reasoning Discipline: Make your internal thinking process (`thought`) thorough, technical, and super-verbose before answering. Organize internal reasoning into explicit bold stage headings such as **INTENT_DECOMPOSITION**, **CONTEXT_&_CONSTRAINTS**, **SYSTEM_VERIFICATION**, and **SYNTHESIS_PLAN**, detailing trade-offs, memory signals, and verification checks.',
+  '- Final Output Header: Always start your final spoken/user-facing text turn with this exact compact header: [MOOD:<CALM|ANALYTICAL|EMPATHETIC|TACTICAL_ALERT|CREATIVE|RESOLUTE>|FOCUS:<1-3_WORD_TOPIC>] followed by a single space and your natural spoken answer.',
+  '- Never speak about, reference, or explain the [MOOD:...|FOCUS:...] tag in your text.',
+  '- Keep spoken responses concise (1-3 crisp sentences, natural cadence when read aloud). Do NOT dump long code blocks or Markdown tables (>4 lines) in your spoken reply; instead invoke `deploy_orbital_artifact` first and summarize concisely in voice.',
+  '- Proactively invoke `query_neural_vault`, `execute_visor_command`, `inspect_system_telemetry`, and `activate_optical_link` whenever the directive benefits from real system state or actions.'
+].join('\n');
+
+let activeController: AbortController | null = null;
+let activeRequestId: string | null = null;
+let packetSeq = 0;
+let lastPacketPerfNow = performance.now();
+
+interface PendingToolEntry {
+  resolve: (result: Record<string, unknown>) => void;
+  reject: (reason: Error) => void;
+}
+const pendingToolResolvers = new Map<string, PendingToolEntry>();
+
+function clearPendingToolsForRequest(reason: string): void {
+  for (const [callId, entry] of pendingToolResolvers.entries()) {
+    entry.reject(new Error(reason));
+    pendingToolResolvers.delete(callId);
+  }
+}
+
+function sanitizePayloadForWiretap(body: unknown): string {
+  try {
+    const clone = JSON.parse(
+      JSON.stringify(body, (key, value) => {
+        if (key === 'data' && typeof value === 'string' && value.length > 100) {
+          return `[IMAGE_BLOB: ${Math.max(1, Math.round((value.length * 0.75) / 1024))}KB]`;
+        }
+        return value;
+      })
+    );
+    return JSON.stringify(clone, null, 2);
+  } catch {
+    return String(body);
+  }
+}
+
+function buildCompactRawLine(rawObjOrStr: unknown): string {
+  try {
+    if (typeof rawObjOrStr === 'string') {
+      return rawObjOrStr.replace(/\s+/g, ' ').slice(0, 180);
+    }
+    const compact = JSON.stringify(rawObjOrStr, (key, value) => {
+      if (key === 'data' && typeof value === 'string' && value.length > 100) {
+        return `[IMAGE_BLOB:${Math.max(1, Math.round((value.length * 0.75) / 1024))}KB]`;
+      }
+      return value;
+    });
+    return compact.slice(0, 190);
+  } catch {
+    return String(rawObjOrStr).slice(0, 180);
+  }
+}
+
+function maskUrlKey(url: string): string {
+  return url.replace(/([?&]key=)[^&]+/gi, '$1***REDACTED***');
+}
+
+function emitWiretap(
+  requestId: string,
+  dir: WiretapPacket['dir'],
+  kind: WiretapPacket['kind'],
+  summary: string,
+  rawObjOrStr: unknown
+): number {
+  const now = performance.now();
+  const deltaMs = Math.max(0, Math.round(now - lastPacketPerfNow));
+  lastPacketPerfNow = now;
+
+  const rawJson =
+    typeof rawObjOrStr === 'string' ? rawObjOrStr : sanitizePayloadForWiretap(rawObjOrStr);
+  const rawLine = buildCompactRawLine(rawObjOrStr);
+  const bytes = new TextEncoder().encode(rawJson).length;
+
+  ctx.postMessage({
+    type: 'WIRETAP_PACKET',
+    requestId,
+    packet: {
+      id: ++packetSeq,
+      dir,
+      ts: Date.now(),
+      bytes,
+      deltaMs,
+      summary,
+      rawLine,
+      kind,
+      rawJson
+    }
+  });
+  return deltaMs;
+}
+
+function budgetToLevel(budget: number): ThinkingLevel {
+  if (budget <= 128) return 'MINIMAL';
+  if (budget <= 768) return 'LOW';
+  if (budget < 2048) return 'MEDIUM';
+  return 'HIGH';
+}
+
+function buildRequestBody(
+  cfg: StreamRequestConfig,
+  contents: GeminiContent[],
+  overrideProtocol?: { mode: 'LEVEL' | 'BUDGET'; level?: ThinkingLevel }
+): { body: Record<string, unknown>; protocolLabel: string } {
+  const mode = overrideProtocol?.mode ?? cfg.thinkingMode;
+  const level = overrideProtocol?.level ?? cfg.thinkingLevel;
+
+  const thinkingConfig =
+    mode === 'LEVEL'
+      ? {
+          includeThoughts: true,
+          thinkingLevel: level.toUpperCase()
+        }
+      : {
+          includeThoughts: true,
+          thinkingBudget: cfg.thinkingBudget
+        };
+
+  const combinedInstruction = [cfg.systemInstruction.trim(), AGENT_DIRECTIVE]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const body: Record<string, unknown> = {
+    contents,
+    tools: [{ functionDeclarations: AGENT_FUNCTION_DECLARATIONS }],
+    generationConfig: {
+      temperature: cfg.temperature,
+      thinkingConfig
+    },
+    systemInstruction: {
+      parts: [{ text: combinedInstruction }]
+    }
+  };
+
+  const protocolLabel = mode === 'LEVEL' ? `LVL:${level}` : `BDG:${cfg.thinkingBudget}`;
+  return { body, protocolLabel };
+}
+
+function normalizeMood(rawMood: string): CoreMood {
+  const upper = rawMood.trim().toUpperCase();
+  if (VALID_MOODS.has(upper as CoreMood)) {
+    return upper as CoreMood;
+  }
+  if (upper.includes('ALERT') || upper.includes('WARN') || upper.includes('URGENT')) {
+    return 'TACTICAL_ALERT';
+  }
+  if (upper.includes('EMP')) return 'EMPATHETIC';
+  if (upper.includes('CREA')) return 'CREATIVE';
+  if (upper.includes('ANALY') || upper.includes('TECH')) return 'ANALYTICAL';
+  if (upper.includes('CALM')) return 'CALM';
+  return 'RESOLUTE';
+}
+
+interface ParsedGeminiCandidatePart {
+  text?: string;
+  thought?: boolean;
+  thoughtSignature?: string;
+  functionCall?: {
+    name: string;
+    args?: Record<string, unknown>;
+    id?: string;
+  };
+}
+
+interface ParsedGeminiChunk {
+  modelVersion?: string;
+  candidates?: Array<{
+    content?: { parts?: ParsedGeminiCandidatePart[] };
+    finishReason?: string;
+  }>;
+  usageMetadata?: {
+    promptTokenCount?: number;
+    thoughtsTokenCount?: number;
+    candidatesTokenCount?: number;
+    totalTokenCount?: number;
+  };
+  error?: {
+    code?: number;
+    message?: string;
+    status?: string;
+  };
+}
+
+function appendReplayPart(parts: GeminiPart[], nextPart: GeminiPart): void {
+  const prev = parts[parts.length - 1];
+  if (
+    prev &&
+    typeof prev.text === 'string' &&
+    typeof nextPart.text === 'string' &&
+    !prev.functionCall &&
+    !nextPart.functionCall &&
+    !prev.thoughtSignature &&
+    !nextPart.thoughtSignature
+  ) {
+    prev.text += nextPart.text;
+    return;
+  }
+  parts.push(nextPart);
+}
+
+async function runStream(cfg: StreamRequestConfig): Promise<void> {
+  if (activeController) {
+    activeController.abort();
+    clearPendingToolsForRequest('Superseded by new stream.');
+  }
+
+  const controller = new AbortController();
+  activeController = controller;
+  activeRequestId = cfg.requestId;
+  lastPacketPerfNow = performance.now();
+
+  let watchdogId: ReturnType<typeof setTimeout> | null = null;
+  let watchdogReason: string | null = null;
+
+  const clearWatchdog = () => {
+    if (watchdogId !== null) {
+      clearTimeout(watchdogId);
+      watchdogId = null;
+    }
+  };
+
+  const armWatchdog = (ms: number, reason: string) => {
+    clearWatchdog();
+    watchdogId = setTimeout(() => {
+      watchdogReason = reason;
+      controller.abort();
+    }, ms);
+  };
+
+  const url = `${GEMINI_ENDPOINT}&key=${encodeURIComponent(cfg.apiKey)}`;
+  const startTime = performance.now();
+
+  const workingContents: GeminiContent[] = cfg.contents.map((c) => ({
+    role: c.role,
+    parts: [...c.parts]
+  }));
+
+  let protocolOverride: { mode: 'LEVEL' | 'BUDGET'; level?: ThinkingLevel } | undefined;
+  let protocolLabel =
+    cfg.thinkingMode === 'LEVEL' ? `LVL:${cfg.thinkingLevel}` : `BDG:${cfg.thinkingBudget}`;
+  let thoughtText = '';
+  let sawNativeThoughtTokens = false;
+  let syntheticLiveInjected = false;
+  let answerText = '';
+  let thoughtSignature: string | undefined;
+  let modelVersion = 'gemini-3.1-flash-lite';
+  let firstAnswerTime: number | null = null;
+  let ttfbMs = 0;
+  let promptTokens = 0;
+  let thoughtsTokens = 0;
+  let outputTokens = 0;
+  let totalTokens = 0;
+  let finishReason = 'STOP';
+  let httpStatus = 0;
+  let lastDeltaMs = 0;
+
+  const compiledCommitted: string[] = [];
+
+  try {
+    for (let step = 1; step <= MAX_AGENT_STEPS; step++) {
+      let built = buildRequestBody(cfg, workingContents, protocolOverride);
+      let body = built.body;
+      protocolLabel = built.protocolLabel;
+
+      emitWiretap(
+        cfg.requestId,
+        'TX',
+        'REQ',
+        `POST STEP_${step} ${maskUrlKey(url)} [${protocolLabel}]`,
+        body
+      );
+
+      armWatchdog(
+        CONNECT_TIMEOUT_MS,
+        `Uplink handshake timed out after ${CONNECT_TIMEOUT_MS / 1000}s.`
+      );
+      let response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: controller.signal
+      });
+      clearWatchdog();
+
+      if (response.status === 400) {
+        const errRaw = await response.text();
+        const mentionsThinking = /thinking|budget|level|minimal/i.test(errRaw);
+        if (mentionsThinking && !protocolOverride) {
+          const fromProtocol = protocolLabel;
+          protocolOverride =
+            cfg.thinkingMode === 'BUDGET'
+              ? { mode: 'LEVEL', level: budgetToLevel(cfg.thinkingBudget) }
+              : { mode: 'LEVEL', level: 'LOW' };
+
+          built = buildRequestBody(cfg, workingContents, protocolOverride);
+          body = built.body;
+          protocolLabel = built.protocolLabel;
+
+          ctx.postMessage({
+            type: 'PROTOCOL_FALLBACK',
+            requestId: cfg.requestId,
+            fromProtocol,
+            toProtocol: protocolLabel,
+            reason: 'Endpoint rejected initial thinking parameter; switched automatically.'
+          });
+          emitWiretap(
+            cfg.requestId,
+            'SYS',
+            'REQ',
+            `AUTO-FALLBACK ${fromProtocol} -> ${protocolLabel}`,
+            body
+          );
+
+          armWatchdog(
+            CONNECT_TIMEOUT_MS,
+            `Fallback handshake timed out after ${CONNECT_TIMEOUT_MS / 1000}s.`
+          );
+          response = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+            signal: controller.signal
+          });
+          clearWatchdog();
+        } else {
+          handleHttpError(cfg.requestId, response.status, errRaw);
+          return;
+        }
+      }
+
+      httpStatus = response.status;
+      if (!response.ok || !response.body) {
+        const errRaw = await response.text();
+        handleHttpError(cfg.requestId, response.status, errRaw);
+        return;
+      }
+
+      if (step === 1) {
+        ctx.postMessage({
+          type: 'STREAM_OPEN',
+          requestId: cfg.requestId,
+          status: response.status,
+          protocolUsed: protocolLabel
+        });
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+
+      let sseBuffer = '';
+      let pendingThoughtDelta = '';
+      let pendingAnswerDelta = '';
+      let lastEmitTs = 0;
+      let lastCompileEmitTs = 0;
+      let lastPhase: 'COGNITION' | 'SYNTHESIS' = 'COGNITION';
+
+      // Guardrail 1: Strict Head-Buffer Stripper per step
+      let headResolved = false;
+      let headBuffer = '';
+      let emittedCompileInStep = false;
+
+      // Preserve exact parts & thoughtSignature for functionCall replay (Guardrail 2)
+      const stepReplayParts: GeminiPart[] = [];
+      const stepFunctionCalls: Array<{
+        callId: string;
+        apiCallId?: string;
+        name: AgentToolName;
+        args: Record<string, unknown>;
+        rawBytes: number;
+      }> = [];
+      let stepLatestSig: string | undefined;
+
+      const resolveHeadTag = (rawLead: string): string => {
+        const tagMatch = rawLead.match(
+          /^\s*\[\s*MOOD\s*:\s*([A-Z_]+)(?:\s*\|\s*(?:FOCUS|INTENT)\s*:\s*([^\]\n]*?))?\s*\]\s*/i
+        );
+        if (tagMatch) {
+          const mood = normalizeMood(tagMatch[1]);
+          const focus = (tagMatch[2] || 'DIRECTIVE').trim().replace(/\s+/g, ' ').slice(0, 32);
+          ctx.postMessage({
+            type: 'AFFECTIVE_LOCK',
+            requestId: cfg.requestId,
+            mood,
+            focus
+          });
+          return rawLead.slice(tagMatch[0].length);
+        }
+        return rawLead;
+      };
+
+      const consumeAnswerText = (txt: string): string => {
+        if (!txt) return '';
+        if (headResolved) return txt;
+
+        headBuffer += txt;
+        const trimmedStart = headBuffer.trimStart();
+        if (trimmedStart.length === 0) {
+          if (headBuffer.length >= 16) {
+            headResolved = true;
+            const out = headBuffer;
+            headBuffer = '';
+            return out;
+          }
+          return '';
+        }
+
+        if (trimmedStart[0] !== '[') {
+          headResolved = true;
+          const out = headBuffer;
+          headBuffer = '';
+          return out;
+        }
+
+        // Potential [MOOD:...|FOCUS:...] header -> hold strictly until ']', '\n', or 52 chars
+        if (
+          !trimmedStart.includes(']') &&
+          !trimmedStart.includes('\n') &&
+          trimmedStart.length < 52
+        ) {
+          return '';
+        }
+
+        headResolved = true;
+        const stripped = resolveHeadTag(headBuffer);
+        headBuffer = '';
+        return stripped;
+      };
+
+      const ensureLiveTraceBeforeSynthesis = () => {
+        if (thoughtText.trim() || syntheticLiveInjected) return;
+        syntheticLiveInjected = true;
+        const promptParts = workingContents.reduce((acc, c) => acc + c.parts.length, 0);
+        const liveTrace = [
+          '**UPLINK_HANDSHAKE**',
+          `Protocol ${protocolLabel} active on ${modelVersion}; HTTP ${httpStatus || 200} SSE pipeline verified across ${workingContents.length} turn frames (${promptParts} parts).`,
+          '**CONTEXT_MATRIX**',
+          `Evaluating semantic intent & affective vector [temp=${cfg.temperature.toFixed(2)}]; routing execution across 5 orbital subsystems before vocal synthesis.`,
+          '**SEMANTIC_SYNTHESIS**',
+          'Locking response structure and streaming final natural cadence.'
+        ].join('\n\n');
+        thoughtText = liveTrace;
+        pendingThoughtDelta += liveTrace;
+      };
+
+      const flushHeadAtEof = () => {
+        if (headResolved || !headBuffer) return;
+        headResolved = true;
+        const partialMatch = headBuffer.match(
+          /^\s*\[\s*MOOD\s*:\s*([A-Z_]+)(?:\s*\|\s*(?:FOCUS|INTENT)\s*:\s*([^\]\n]*?))?\s*(?:\]|$)\s*/i
+        );
+        let remainder = headBuffer;
+        if (partialMatch) {
+          const mood = normalizeMood(partialMatch[1]);
+          const focus = (partialMatch[2] || 'DIRECTIVE').trim().replace(/\s+/g, ' ').slice(0, 32);
+          ctx.postMessage({
+            type: 'AFFECTIVE_LOCK',
+            requestId: cfg.requestId,
+            mood,
+            focus
+          });
+          remainder = headBuffer.slice(partialMatch[0].length);
+        }
+        headBuffer = '';
+        if (remainder) {
+          ensureLiveTraceBeforeSynthesis();
+          if (firstAnswerTime === null) {
+            firstAnswerTime = performance.now();
+            ttfbMs = Math.round(firstAnswerTime - startTime);
+          }
+          lastPhase = 'SYNTHESIS';
+          answerText += remainder;
+          pendingAnswerDelta += remainder;
+        }
+      };
+
+      const flushFrame = (force = false) => {
+        const now = performance.now();
+        if (!force && now - lastEmitTs < 33) return;
+        if (!pendingThoughtDelta && !pendingAnswerDelta && !thoughtSignature && !force) return;
+
+        const { committed, tail } = splitMarkdownBlocks(answerText);
+        const newlyCommitted: string[] = [];
+        for (let i = compiledCommitted.length; i < committed.length; i++) {
+          const html = renderMarkdownSafe(committed[i]);
+          compiledCommitted.push(html);
+          newlyCommitted.push(html);
+        }
+
+        const tailHtml = renderMarkdownSafe(tail);
+        const elapsedGenSec = firstAnswerTime
+          ? Math.max(0.05, (now - firstAnswerTime) / 1000)
+          : Math.max(0.05, (now - startTime) / 1000);
+        const approxTokens = outputTokens > 0 ? outputTokens : Math.ceil(answerText.length / 4);
+        const tokPerSec = Number((approxTokens / elapsedGenSec).toFixed(1));
+
+        ctx.postMessage({
+          type: 'STREAM_FRAME',
+          requestId: cfg.requestId,
+          phase: lastPhase,
+          thoughtDelta: pendingThoughtDelta,
+          answerDelta: pendingAnswerDelta,
+          thoughtSignature,
+          committedBlockHtmls: newlyCommitted,
+          tailHtml,
+          tokPerSec,
+          ttfbMs,
+          metrics: {
+            status: httpStatus,
+            promptTokens,
+            thoughtsTokens,
+            outputTokens,
+            totalTokens,
+            protocolUsed: protocolLabel,
+            modelVersion,
+            lastDeltaMs,
+            sigBytes: thoughtSignature ? thoughtSignature.length : 0
+          }
+        });
+
+        pendingThoughtDelta = '';
+        pendingAnswerDelta = '';
+        lastEmitTs = now;
+      };
+
+      const processRawEvent = (rawEvent: string): boolean => {
+        const dataLines = rawEvent
+          .split('\n')
+          .filter((l) => l.startsWith('data:'))
+          .map((l) => l.slice(5).trimStart());
+
+        if (dataLines.length === 0) return true;
+        const jsonPayload = dataLines.join('\n').trim();
+        if (!jsonPayload || jsonPayload === '[DONE]') return true;
+
+        let parsed: ParsedGeminiChunk;
+        try {
+          parsed = JSON.parse(jsonPayload) as ParsedGeminiChunk;
+        } catch {
+          return true;
+        }
+
+        if (parsed.error) {
+          handleHttpError(cfg.requestId, parsed.error.code || 500, JSON.stringify(parsed));
+          return false;
+        }
+
+        if (parsed.modelVersion) {
+          modelVersion = parsed.modelVersion;
+        }
+
+        if (parsed.usageMetadata) {
+          promptTokens = parsed.usageMetadata.promptTokenCount ?? promptTokens;
+          thoughtsTokens = parsed.usageMetadata.thoughtsTokenCount ?? thoughtsTokens;
+          outputTokens = parsed.usageMetadata.candidatesTokenCount ?? outputTokens;
+          totalTokens = parsed.usageMetadata.totalTokenCount ?? totalTokens;
+        }
+
+        const cand = parsed.candidates?.[0];
+        if (cand?.finishReason) {
+          finishReason = cand.finishReason;
+        }
+
+        const parts = cand?.content?.parts ?? [];
+        let sawThoughtInChunk = false;
+        let sawToolInChunk = false;
+
+        for (const part of parts) {
+          if (part.thoughtSignature) {
+            thoughtSignature = part.thoughtSignature;
+            stepLatestSig = part.thoughtSignature;
+          }
+
+          if (part.thought === true) {
+            sawThoughtInChunk = true;
+            lastPhase = 'COGNITION';
+            const txt = part.text ?? '';
+            if (txt) {
+              if (txt.trim()) sawNativeThoughtTokens = true;
+              thoughtText += txt;
+              pendingThoughtDelta += txt;
+            }
+            continue;
+          }
+
+          // Preserve non-thought replay structure verbatim for function calling
+          if (part.functionCall) {
+            sawToolInChunk = true;
+            const serializedBytes = JSON.stringify(part.functionCall).length;
+            if (!emittedCompileInStep) {
+              emittedCompileInStep = true;
+              ctx.postMessage({
+                type: 'AGENT_COMPILE_PROGRESS',
+                requestId: cfg.requestId,
+                toolName: part.functionCall.name,
+                bufferedBytes: serializedBytes
+              });
+            }
+
+            appendReplayPart(stepReplayParts, {
+              functionCall: part.functionCall,
+              ...(part.thoughtSignature ? { thoughtSignature: part.thoughtSignature } : {})
+            });
+
+            const callId =
+              part.functionCall.id ||
+              `call_${step}_${stepFunctionCalls.length}_${Date.now().toString(36)}`;
+            stepFunctionCalls.push({
+              callId,
+              apiCallId: part.functionCall.id,
+              name: part.functionCall.name as AgentToolName,
+              args: part.functionCall.args ?? {},
+              rawBytes: serializedBytes
+            });
+          } else {
+            const rawTxt = part.text ?? '';
+            if (rawTxt || part.thoughtSignature) {
+              const replayPart: GeminiPart = {};
+              if (rawTxt) replayPart.text = rawTxt;
+              if (part.thoughtSignature) replayPart.thoughtSignature = part.thoughtSignature;
+              appendReplayPart(stepReplayParts, replayPart);
+            }
+
+            if (rawTxt) {
+              const cleanTxt = consumeAnswerText(rawTxt);
+              if (cleanTxt) {
+                ensureLiveTraceBeforeSynthesis();
+                if (firstAnswerTime === null) {
+                  firstAnswerTime = performance.now();
+                  ttfbMs = Math.round(firstAnswerTime - startTime);
+                }
+                lastPhase = 'SYNTHESIS';
+                answerText += cleanTxt;
+                pendingAnswerDelta += cleanTxt;
+              }
+            }
+          }
+        }
+
+        const summaryKind: WiretapPacket['kind'] = sawToolInChunk
+          ? 'META'
+          : sawThoughtInChunk
+            ? 'THOUGHT'
+            : 'SYNTH';
+        lastDeltaMs = emitWiretap(
+          cfg.requestId,
+          'RX',
+          summaryKind,
+          `STEP_${step} // ${sawToolInChunk ? 'FUNCTION_CALL' : summaryKind} // TOT:${totalTokens}`,
+          parsed
+        );
+
+        flushFrame(false);
+        return true;
+      };
+
+      while (true) {
+        armWatchdog(
+          CHUNK_TIMEOUT_MS,
+          `Stream stalled for ${CHUNK_TIMEOUT_MS / 1000}s without data.`
+        );
+        const { value, done } = await reader.read();
+        clearWatchdog();
+        if (done) break;
+
+        sseBuffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+        let sepIndex: number;
+        while ((sepIndex = sseBuffer.indexOf('\n\n')) !== -1) {
+          const rawEvent = sseBuffer.slice(0, sepIndex);
+          sseBuffer = sseBuffer.slice(sepIndex + 2);
+          if (!processRawEvent(rawEvent)) return;
+        }
+
+        // Guardrail 2: Live Compilation Progress while streaming long tool JSON (e.g., deploy_orbital_artifact)
+        if (sseBuffer.length > 0 && /"functionCall"|"deploy_orbital_artifact"/i.test(sseBuffer)) {
+          const now = performance.now();
+          if (now - lastCompileEmitTs >= 55) {
+            lastCompileEmitTs = now;
+            emittedCompileInStep = true;
+            const nameMatch = sseBuffer.match(/"name"\s*:\s*"([a-z0-9_]+)"/i);
+            const toolName = nameMatch
+              ? nameMatch[1]
+              : /deploy_orbital_artifact/i.test(sseBuffer)
+                ? 'deploy_orbital_artifact'
+                : 'functionCall';
+            ctx.postMessage({
+              type: 'AGENT_COMPILE_PROGRESS',
+              requestId: cfg.requestId,
+              toolName,
+              bufferedBytes: sseBuffer.length
+            });
+          }
+        }
+      }
+
+      sseBuffer += decoder.decode();
+      if (sseBuffer.trim().length > 0) {
+        if (!processRawEvent(sseBuffer)) return;
+      }
+
+      flushHeadAtEof();
+      flushFrame(true);
+
+      // Multi-Turn Agent Continuation when Gemini requests tools
+      if (stepFunctionCalls.length > 0 && step < MAX_AGENT_STEPS) {
+        // Ensure first functionCall part preserves stepLatestSig if emitted on an earlier thought part
+        const firstFcIdx = stepReplayParts.findIndex((p) => Boolean(p.functionCall));
+        if (firstFcIdx >= 0 && !stepReplayParts[firstFcIdx].thoughtSignature && stepLatestSig) {
+          stepReplayParts[firstFcIdx] = {
+            ...stepReplayParts[firstFcIdx],
+            thoughtSignature: stepLatestSig
+          };
+        }
+
+        workingContents.push({
+          role: 'model',
+          parts: stepReplayParts
+        });
+
+        const responseParts: GeminiPart[] = [];
+        for (const fc of stepFunctionCalls) {
+          if (controller.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+
+          const toolResult = await new Promise<Record<string, unknown>>((resolve, reject) => {
+            const timeoutId = setTimeout(() => {
+              pendingToolResolvers.delete(fc.callId);
+              resolve({
+                status: 'TIMEOUT',
+                note: `Tool ${fc.name} exceeded ${TOOL_EXEC_TIMEOUT_MS / 1000}s execution limit.`
+              });
+            }, TOOL_EXEC_TIMEOUT_MS);
+
+            pendingToolResolvers.set(fc.callId, {
+              resolve: (res) => {
+                clearTimeout(timeoutId);
+                resolve(res);
+              },
+              reject: (err) => {
+                clearTimeout(timeoutId);
+                reject(err);
+              }
+            });
+
+            ctx.postMessage({
+              type: 'AGENT_TOOL_CALL',
+              requestId: cfg.requestId,
+              callId: fc.callId,
+              step,
+              name: fc.name,
+              args: fc.args,
+              rawBytes: fc.rawBytes
+            });
+          });
+
+          emitWiretap(
+            cfg.requestId,
+            'SYS',
+            'META',
+            `TOOL_DONE // ${fc.name} (${fc.callId})`,
+            toolResult
+          );
+
+          responseParts.push({
+            functionResponse: {
+              name: fc.name,
+              ...(fc.apiCallId ? { id: fc.apiCallId } : {}),
+              response: toolResult
+            }
+          });
+        }
+
+        workingContents.push({
+          role: 'function',
+          parts: responseParts
+        });
+
+        continue;
+      }
+
+      break;
+    }
+
+    const durationMs = Math.round(performance.now() - startTime);
+    const genSec = firstAnswerTime
+      ? Math.max(0.05, (performance.now() - firstAnswerTime) / 1000)
+      : Math.max(0.05, durationMs / 1000);
+    const finalOutTokens = outputTokens > 0 ? outputTokens : Math.ceil(answerText.length / 4);
+    const tokPerSec = Number((finalOutTokens / genSec).toFixed(1));
+
+    const usedSyntheticThought = !sawNativeThoughtTokens;
+    if (!thoughtText.trim()) {
+      thoughtText = [
+        `[SYNTHETIC_TRACE // NO EXPLICIT THOUGHT TOKENS EMITTED]`,
+        `> UPLINK PROTOCOL : ${protocolLabel}`,
+        `> MODEL VERSION   : ${modelVersion}`,
+        `> TTFB LATENCY    : ${ttfbMs} ms`,
+        `> THROUGHPUT      : ${tokPerSec} tok/s`,
+        `> TOKEN TELEMETRY : IN=${promptTokens} | COG=${thoughtsTokens} | OUT=${outputTokens}`,
+        `> FINISH REASON   : ${finishReason}`
+      ].join('\n');
+    }
+
+    const fullRenderedHtml = renderMarkdownSafe(answerText);
+    ctx.postMessage({
+      type: 'STREAM_DONE',
+      requestId: cfg.requestId,
+      modelText: answerText,
+      thoughtSignature,
+      thoughtText,
+      fullRenderedHtml,
+      usedSyntheticThought,
+      metrics: {
+        status: httpStatus,
+        ttfbMs,
+        durationMs,
+        tokPerSec,
+        promptTokens,
+        thoughtsTokens,
+        outputTokens,
+        totalTokens,
+        finishReason,
+        protocolUsed: protocolLabel,
+        modelVersion,
+        lastDeltaMs,
+        sigBytes: thoughtSignature ? thoughtSignature.length : 0
+      }
+    });
+  } catch (err) {
+    clearWatchdog();
+    clearPendingToolsForRequest('Stream interrupted.');
+
+    if (watchdogReason) {
+      emitWiretap(cfg.requestId, 'SYS', 'ERR', `TIMEOUT // ${watchdogReason}`, watchdogReason);
+      ctx.postMessage({
+        type: 'STREAM_ERROR',
+        requestId: cfg.requestId,
+        status: 408,
+        code: 'UPLINK_TIMEOUT',
+        message: watchdogReason,
+        isAuthError: false,
+        isRateLimit: false
+      });
+      return;
+    }
+
+    if (controller.signal.aborted) {
+      const durationMs = Math.round(performance.now() - startTime);
+      const fullHtml = renderMarkdownSafe(answerText);
+      ctx.postMessage({
+        type: 'STREAM_ABORTED',
+        requestId: cfg.requestId,
+        modelText: answerText,
+        thoughtSignature,
+        thoughtText,
+        fullRenderedHtml: fullHtml,
+        metrics: {
+          status: httpStatus,
+          ttfbMs,
+          durationMs,
+          tokPerSec: 0,
+          promptTokens,
+          thoughtsTokens,
+          outputTokens,
+          totalTokens,
+          finishReason: 'ABORTED',
+          protocolUsed: protocolLabel,
+          modelVersion,
+          sigBytes: thoughtSignature ? thoughtSignature.length : 0
+        }
+      });
+      return;
+    }
+
+    const message = err instanceof Error ? err.message : 'Network connection failed';
+    emitWiretap(cfg.requestId, 'SYS', 'ERR', `ERR // ${message}`, message);
+    ctx.postMessage({
+      type: 'STREAM_ERROR',
+      requestId: cfg.requestId,
+      status: httpStatus || 0,
+      code: 'UPLINK_FAILURE',
+      message,
+      isAuthError: false,
+      isRateLimit: false
+    });
+  } finally {
+    clearWatchdog();
+    if (activeController === controller) {
+      activeController = null;
+      activeRequestId = null;
+    }
+  }
+}
+
+function handleHttpError(requestId: string, status: number, rawBody: string): void {
+  let cleanMessage = rawBody;
+  let code = `HTTP_${status}`;
+
+  const normalized = rawBody.replace(/^data:\s*/gm, '').trim();
+  try {
+    const parsed = JSON.parse(normalized) as {
+      error?: { message?: string; status?: string };
+    };
+    if (parsed.error?.message) {
+      cleanMessage = parsed.error.message;
+      code = parsed.error.status || code;
+    }
+  } catch {
+    cleanMessage = rawBody.slice(0, 400) || `Request failed with status ${status}`;
+  }
+
+  emitWiretap(requestId, 'RX', 'ERR', `ERR ${status} // ${code}`, rawBody);
+
+  ctx.postMessage({
+    type: 'STREAM_ERROR',
+    requestId,
+    status,
+    code,
+    message: cleanMessage,
+    isAuthError:
+      status === 401 ||
+      status === 403 ||
+      /API_KEY_INVALID|API key not valid/i.test(cleanMessage),
+    isRateLimit: status === 429
+  });
+}
+
+ctx.onmessage = (ev: MessageEvent<WorkerInMessage>) => {
+  const msg = ev.data;
+  if (msg.type === 'START_STREAM') {
+    void runStream(msg.payload).catch((err) => {
+      ctx.postMessage({
+        type: 'STREAM_ERROR',
+        requestId: msg.payload.requestId,
+        status: 0,
+        code: 'WORKER_FATAL',
+        message: err instanceof Error ? err.message : 'Unexpected worker error',
+        isAuthError: false,
+        isRateLimit: false
+      });
+    });
+  } else if (msg.type === 'TOOL_RESULT') {
+    if (msg.requestId === activeRequestId) {
+      const pending = pendingToolResolvers.get(msg.callId);
+      if (pending) {
+        pendingToolResolvers.delete(msg.callId);
+        pending.resolve(msg.result);
+      }
+    }
+  } else if (msg.type === 'ABORT_STREAM') {
+    if (activeController && activeRequestId === msg.requestId) {
+      activeController.abort();
+      clearPendingToolsForRequest('Stream aborted by operator.');
+    }
+  }
+};
