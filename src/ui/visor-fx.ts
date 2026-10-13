@@ -909,7 +909,8 @@ export class VisorFxController {
     const minY = 96;
     const podOpen = Boolean(this.activePodNodeId && this.orbitalPodEl.classList.contains('is-open'));
     const podDockLeft = podOpen && this.orbitalPodEl.dataset.dock === 'left';
-    const podWidth = Math.min(460, w * 0.43);
+    const podWidth =
+      this.cachedPodRect.width > 40 ? this.cachedPodRect.width : Math.min(700, w * 0.48);
 
     const projMap = new Map(projection.callouts.map((pc) => [pc.id, pc]));
     const scaleRate = 1 - Math.exp(-14 * clampedDt);

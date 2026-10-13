@@ -276,7 +276,8 @@ class AegisApp {
       },
       onManualOverride: () => {
         this.visorFx.setAutoBloomNode(null);
-        this.core3D.releaseDirectorControl();
+        const openId = this.readout?.getOpenNodeId();
+        this.core3D.releaseDirectorControl(Boolean(openId));
         this.syncDirectorStatusBar('IDLE', 1.0);
         this.syncPodTelemetryUI();
       },
@@ -351,6 +352,13 @@ class AegisApp {
           } else {
             this.director.releaseManualSatelliteFocus();
           }
+        }
+        if (openNodeId) {
+          const sidestepX = this.core3D.computeOppositeEdgeOffsetX(dockSide, 0.24);
+          const sidestepY = zone.endsWith('upper') ? 0.04 : 0.16;
+          this.core3D.setTargetCoreOffset(sidestepX, sidestepY);
+        } else {
+          this.core3D.setTargetCoreOffset(0, 0.14);
         }
         this.core3D.setProjectionActive(Boolean(openNodeId));
       },
@@ -843,6 +851,15 @@ class AegisApp {
       this.viewportW = Math.max(1, window.innerWidth);
       this.viewportH = Math.max(1, window.innerHeight);
       this.core3D.resize(this.viewportW, this.viewportH);
+      const openNode = this.readout.getOpenNodeId();
+      if (openNode) {
+        const zone = this.readout.getOpenZone();
+        const dockSide: 'left' | 'right' = zone.startsWith('left') ? 'left' : 'right';
+        this.core3D.setTargetCoreOffset(
+          this.core3D.computeOppositeEdgeOffsetX(dockSide, 0.24),
+          zone.endsWith('upper') ? 0.04 : 0.16
+        );
+      }
     });
 
     const unlockOnce = () => {

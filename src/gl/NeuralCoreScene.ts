@@ -526,7 +526,6 @@ export class NeuralCoreScene {
   // Critically Damped 3D Ballistic Camera Director + Full-Pod Sidestep Framing
   private directorActive = false;
   private directorTarget: OrbitalNodeId | 'CORE_SPEAK' | 'IDLE' = 'IDLE';
-  private activePodZone: PodZone | null = null;
   private manualPodFocus: { nodeId: OrbitalNodeId; dockSide: 'left' | 'right'; zone?: PodZone } | null = null;
   private fastGearActive = false;
   private currentFov = 52;
@@ -1297,21 +1296,32 @@ export class NeuralCoreScene {
     this.targetImplosion = THREE.MathUtils.clamp(level, 0, 1);
   }
 
+  public computeOppositeEdgeOffsetX(dockSide: 'left' | 'right', edgeFraction = 0.24): number {
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    if (w <= 820) return 0;
+    const aspect = w / h;
+    const refFov = 48.0;
+    const refZ = this.directorActive || this.manualPodFocus ? 4.85 : Math.max(3.6, this.targetCameraZ);
+    const halfW = refZ * Math.tan(THREE.MathUtils.degToRad(refFov * 0.5)) * aspect;
+    const ndcMag = Math.max(0.45, Math.min(0.62, 1 - 2 * edgeFraction));
+    const sign = dockSide === 'right' ? -1 : 1;
+    return sign * Math.min(3.2, Math.max(1.15, halfW * ndcMag));
+  }
+
   public setDirectorTarget(
     target: OrbitalNodeId | 'CORE_SPEAK' | 'IDLE',
     podZone?: PodZone | null
   ): void {
     this.directorTarget = target;
     this.directorActive = target !== 'IDLE';
-    this.activePodZone = podZone ?? null;
     if (this.directorActive) {
       this.manualPodFocus = null;
       if (target !== 'CORE_SPEAK' && podZone) {
         const podOnLeft = podZone.startsWith('left');
         const podUpper = podZone.endsWith('upper');
-        // Dramatic Core Sidestep opposite to the open Full Inspector Pod
-        this.targetCoreX = podOnLeft ? 0.88 : -0.88;
-        this.targetCoreY = podUpper ? 0.04 : 0.18;
+        this.targetCoreX = this.computeOppositeEdgeOffsetX(podOnLeft ? 'left' : 'right', 0.24);
+        this.targetCoreY = podUpper ? 0.04 : 0.16;
       } else {
         this.targetCoreX = 0;
         this.targetCoreY = 0.12;
@@ -1383,27 +1393,26 @@ export class NeuralCoreScene {
     this.manualPodFocus = { nodeId, dockSide, zone };
     this.directorActive = false;
     this.directorTarget = 'IDLE';
-    this.activePodZone = zone ?? null;
-    this.targetCoreX = dockSide === 'right' ? -0.84 : 0.84;
-    this.targetCoreY = zone ? (zone.endsWith('upper') ? 0.04 : 0.18) : 0.08;
+    this.targetCoreX = this.computeOppositeEdgeOffsetX(dockSide, 0.24);
+    this.targetCoreY = zone ? (zone.endsWith('upper') ? 0.04 : 0.16) : 0.08;
   }
 
   public resetCameraToDefault(): void {
     this.manualPodFocus = null;
     this.directorActive = false;
     this.directorTarget = 'IDLE';
-    this.activePodZone = null;
     this.targetCoreX = 0;
     this.targetCoreY = 0.14;
     this.targetCameraZ = 5.15;
   }
 
-  public releaseDirectorControl(): void {
+  public releaseDirectorControl(keepCoreOffset = false): void {
     this.directorActive = false;
     this.directorTarget = 'IDLE';
-    this.activePodZone = null;
     this.manualPodFocus = null;
-    this.targetCoreX = 0;
+    if (!keepCoreOffset) {
+      this.targetCoreX = 0;
+    }
     this.targetCameraZ = THREE.MathUtils.clamp(this.currentCamPos.z, 2.8, 8.0);
   }
 
@@ -1797,7 +1806,7 @@ export class NeuralCoreScene {
 
     this.coreGroup.updateMatrixWorld();
 
-    // 2. Ballistic 3D World-Space Camera Director + Full-Pod Opposite-Side Framing + Sharp FOV Kick
+    // 2. Ballistic 3D World-Space Camera Director + Full-Pod Opposite-Side Sidestep Framing
     let smoothPosTime = 0.26;
     if (this.directorActive && this.directorTarget !== 'IDLE') {
       if (this.directorTarget === 'CORE_SPEAK') {
@@ -1809,30 +1818,18 @@ export class NeuralCoreScene {
         const beacon = this.orbitalBeacons.find((b) => b.def.id === this.directorTarget);
         if (beacon) {
           beacon.group.getWorldPosition(this.tempVecA);
-          const outDir = this.tempVecB.copy(this.tempVecA).sub(this.coreGroup.position);
-          outDir.y *= 0.55;
-          if (outDir.lengthSq() < 0.001) outDir.set(0, 0, 1);
-          outDir.normalize();
-
-          const rightVec = this.tempVecC.set(0, 1, 0).cross(outDir);
-          if (rightVec.lengthSq() < 0.001) rightVec.set(1, 0, 0);
-          rightVec.normalize();
-
-          // Frame so Full Pod has clean theater room while Core + neuro cloud + active satellite shine opposite
-          const podLeft = this.activePodZone ? this.activePodZone.startsWith('left') : false;
-          const lateralShift = podLeft ? -0.58 : 0.58;
-
-          this.desiredCamPos
-            .copy(this.coreGroup.position)
-            .addScaledVector(outDir, 3.85)
-            .addScaledVector(rightVec, lateralShift * 0.45);
-          this.desiredCamPos.z = Math.max(2.95, this.desiredCamPos.z);
-
-          this.desiredLookAt
-            .copy(this.coreGroup.position)
-            .lerp(this.tempVecA, 0.36)
-            .addScaledVector(rightVec, lateralShift);
-          this.targetFov = 46.5;
+          const relBeacon = this.tempVecB.copy(this.tempVecA).sub(this.coreGroup.position);
+          this.desiredCamPos.set(
+            THREE.MathUtils.clamp(relBeacon.x * 0.14, -0.48, 0.48),
+            this.targetCoreY + THREE.MathUtils.clamp(relBeacon.y * 0.12, -0.32, 0.32),
+            4.85
+          );
+          this.desiredLookAt.set(
+            THREE.MathUtils.clamp(relBeacon.x * 0.05, -0.2, 0.2),
+            this.targetCoreY * 0.55,
+            0
+          );
+          this.targetFov = 48.0;
           smoothPosTime = this.fastGearActive ? 0.125 : 0.175;
         } else {
           this.desiredCamPos.set(0, 0, this.targetCameraZ);
@@ -1844,26 +1841,18 @@ export class NeuralCoreScene {
       const beacon = this.orbitalBeacons.find((b) => b.def.id === this.manualPodFocus?.nodeId);
       if (beacon) {
         beacon.group.getWorldPosition(this.tempVecA);
-        const outDir = this.tempVecB.copy(this.tempVecA).sub(this.coreGroup.position);
-        outDir.y *= 0.55;
-        if (outDir.lengthSq() < 0.001) outDir.set(0, 0, 1);
-        outDir.normalize();
-
-        const rightVec = this.tempVecC.set(0, 1, 0).cross(outDir);
-        if (rightVec.lengthSq() < 0.001) rightVec.set(1, 0, 0);
-        rightVec.normalize();
-
-        const sideOffset = this.manualPodFocus.dockSide === 'right' ? 0.58 : -0.58;
-        this.desiredCamPos
-          .copy(this.coreGroup.position)
-          .addScaledVector(outDir, 3.95)
-          .addScaledVector(rightVec, sideOffset * 0.45);
-        this.desiredCamPos.z = Math.max(2.95, this.desiredCamPos.z);
-        this.desiredLookAt
-          .copy(this.coreGroup.position)
-          .lerp(this.tempVecA, 0.34)
-          .addScaledVector(rightVec, sideOffset);
-        this.targetFov = 47.0;
+        const relBeacon = this.tempVecB.copy(this.tempVecA).sub(this.coreGroup.position);
+        this.desiredCamPos.set(
+          THREE.MathUtils.clamp(relBeacon.x * 0.14, -0.48, 0.48),
+          this.targetCoreY + THREE.MathUtils.clamp(relBeacon.y * 0.12, -0.32, 0.32),
+          4.85
+        );
+        this.desiredLookAt.set(
+          THREE.MathUtils.clamp(relBeacon.x * 0.05, -0.2, 0.2),
+          this.targetCoreY * 0.55,
+          0
+        );
+        this.targetFov = 48.0;
         smoothPosTime = 0.18;
       } else {
         this.desiredCamPos.set(0, 0, this.targetCameraZ);
