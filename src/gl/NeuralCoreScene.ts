@@ -609,7 +609,7 @@ export class NeuralCoreScene {
 
   private getDprLimit(): number {
     const rawDpr = window.devicePixelRatio || 1;
-    return Math.min(rawDpr, this.gfxMode === 'ECO' ? 1.0 : 1.5);
+    return Math.min(rawDpr, this.gfxMode === 'ECO' ? 1.0 : 1.25);
   }
 
   private initRenderer(w: number, h: number): void {

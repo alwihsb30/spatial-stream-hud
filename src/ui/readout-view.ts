@@ -16,6 +16,7 @@ import {
 } from '../types/protocol';
 import { escapeHtml, renderArtifactSafe } from '../utils/safe-markdown';
 import { KineticProfile, kineticText } from './kinetic-text';
+import { SmartAutoFollow } from './smart-scroll';
 
 export interface ReadoutCallbacks {
   onReExecTurn: (turn: TurnRecord) => void;
@@ -186,8 +187,21 @@ export class ReadoutView {
   private activeTurnId: string | null = null;
   private openNodeId: OrbitalNodeId | null = null;
   private activePodZone: PodZone = 'right-upper';
-  private cognitionAutoScroll = true;
+  private cognitionAutoScroll!: SmartAutoFollow;
+  private agentAutoScroll!: SmartAutoFollow;
+  private artifactAutoScroll!: SmartAutoFollow;
+  private memoryLogAutoScroll!: SmartAutoFollow;
+  private memoryScrollAutoScroll!: SmartAutoFollow;
+  private wirePreviewAutoScroll!: SmartAutoFollow;
+  private wireJsonAutoScroll!: SmartAutoFollow;
+  private selectedPodWireRowEl: HTMLElement | null = null;
   private objectUrls: string[] = [];
+
+  // Cached palette colors & stopwatch text (zero getComputedStyle / redundant DOM writes in RAF)
+  private palettePrimaryHex = '#00f0ff';
+  private paletteCognitionHex = '#38bdf8';
+  private paletteFaultHex = '#ef4444';
+  private lastStopwatchText = '';
 
   // Live 60 CPS Thought Stream State
   private cogStartTime: number | null = null;
@@ -260,8 +274,22 @@ export class ReadoutView {
     this.timelineNodesEl = document.getElementById('timeline-nodes')!;
     this.standbyBtn = document.getElementById('btn-standby-view') as HTMLButtonElement;
 
+    this.cognitionAutoScroll = new SmartAutoFollow(this.cognitionEl, 32);
+    this.agentAutoScroll = new SmartAutoFollow(this.agentStepsListEl, 32);
+    this.artifactAutoScroll = new SmartAutoFollow(this.artifactViewerEl, 32);
+    this.memoryLogAutoScroll = new SmartAutoFollow(this.podMemoryLiveLogEl, 24);
+    this.memoryScrollAutoScroll = new SmartAutoFollow(this.podScrollEl, 32);
+    this.wirePreviewAutoScroll = new SmartAutoFollow(this.podWiretapPreviewEl, 24);
+    this.wireJsonAutoScroll = new SmartAutoFollow(this.podInlineWiretapJsonEl, 24);
+
     this.initSynapseNetwork();
     this.bindEvents();
+  }
+
+  public setPaletteColors(primaryHex: string, cognitionHex: string, faultHex: string): void {
+    this.palettePrimaryHex = primaryHex;
+    this.paletteCognitionHex = cognitionHex;
+    this.paletteFaultHex = faultHex;
   }
 
   private initSynapseNetwork(): void {
@@ -299,18 +327,6 @@ export class ReadoutView {
       audioEngine.playClickPulse();
       this.closePod();
     });
-
-    this.cognitionEl.addEventListener(
-      'scroll',
-      () => {
-        const dist =
-          this.cognitionEl.scrollHeight -
-          this.cognitionEl.clientHeight -
-          this.cognitionEl.scrollTop;
-        this.cognitionAutoScroll = dist < 32;
-      },
-      { passive: true }
-    );
 
     this.standbyBtn.addEventListener('click', () => {
       audioEngine.playClickPulse();
@@ -565,10 +581,12 @@ export class ReadoutView {
       audioEngine.playClickPulse();
       this.podWiretapPackets = [];
       this.podSelectedWireId = null;
+      this.selectedPodWireRowEl = null;
       this.podWiretapPreviewEl.innerHTML =
         '<div class="cognition-empty">// Wire preview buffer cleared.</div>';
       this.podInlineWiretapJsonEl.textContent =
         '// Click any packet row above to inspect full raw JSON payload.';
+      this.wirePreviewAutoScroll.resume(false);
     });
 
     this.podWiretapPreviewEl.addEventListener('click', (e) => {
@@ -580,12 +598,11 @@ export class ReadoutView {
       this.podSelectedWireId = pid;
       audioEngine.playClickPulse();
       this.podInlineWiretapJsonEl.textContent = pkt.rawJson;
-      this.podWiretapPreviewEl.querySelectorAll('.wiretap-row').forEach((el) => {
-        el.classList.toggle(
-          'is-selected',
-          Number((el as HTMLElement).dataset.podPktId) === pid
-        );
-      });
+      if (this.selectedPodWireRowEl && this.selectedPodWireRowEl !== row) {
+        this.selectedPodWireRowEl.classList.remove('is-selected');
+      }
+      row.classList.add('is-selected');
+      this.selectedPodWireRowEl = row;
     });
   }
 
@@ -771,7 +788,7 @@ export class ReadoutView {
           showCaret: true,
           profile,
           onProgress: () => {
-            this.podMemoryLiveLogEl.scrollTop = this.podMemoryLiveLogEl.scrollHeight;
+            this.memoryLogAutoScroll.scheduleScroll();
           }
         });
         break;
@@ -781,7 +798,7 @@ export class ReadoutView {
           showCaret: true,
           profile: 'telemetry',
           onProgress: () => {
-            this.podInlineWiretapJsonEl.scrollTop = this.podInlineWiretapJsonEl.scrollHeight;
+            this.wireJsonAutoScroll.scheduleScroll();
           }
         });
         break;
@@ -792,7 +809,7 @@ export class ReadoutView {
             showCaret: true,
             profile: 'telemetry',
             onProgress: () => {
-              this.agentStepsListEl.scrollTop = this.agentStepsListEl.scrollHeight;
+              this.agentAutoScroll.scheduleScroll();
             }
           });
         }
@@ -805,7 +822,7 @@ export class ReadoutView {
             showCaret: true,
             profile: 'telemetry',
             onProgress: () => {
-              this.artifactViewerEl.scrollTop = this.artifactViewerEl.scrollHeight;
+              this.artifactAutoScroll.scheduleScroll();
             }
           });
         }
@@ -817,9 +834,7 @@ export class ReadoutView {
             showCaret: true,
             profile: 'prose',
             onProgress: () => {
-              if (this.cognitionAutoScroll) {
-                this.cognitionEl.scrollTop = this.cognitionEl.scrollHeight;
-              }
+              this.cognitionAutoScroll.scheduleScroll();
             }
           });
         }
@@ -1266,10 +1281,17 @@ export class ReadoutView {
 
     this.cogStartTime = performance.now();
     this.cogLiveActive = true;
+    this.lastStopwatchText = 'T+00.00s';
     this.blockTimestamps.clear();
     this.liveThoughtBlocks = [];
     this.stageBeatEmitted.clear();
-    this.cognitionAutoScroll = true;
+    this.cognitionAutoScroll.resume(false);
+    this.agentAutoScroll.resume(false);
+    this.artifactAutoScroll.resume(false);
+    this.memoryLogAutoScroll.resume(false);
+    this.memoryScrollAutoScroll.resume(false);
+    this.wirePreviewAutoScroll.resume(false);
+    this.wireJsonAutoScroll.resume(false);
 
     kineticText.morphLabel(this.cognitionBadgeEl, 'UPLINK');
     kineticText.morphLabel(this.stopwatchEl, 'T+00.00s');
@@ -1411,7 +1433,10 @@ export class ReadoutView {
 
       if (bodyTxt) {
         kineticText.streamText(domBlock.bodyEl, bodyTxt, {
-          showCaret: idx === blocks.length - 1
+          showCaret: idx === blocks.length - 1,
+          onProgress: () => {
+            this.cognitionAutoScroll.scheduleScroll();
+          }
         });
       }
     });
@@ -1430,9 +1455,7 @@ export class ReadoutView {
       this.callbacks.onThoughtMicroStream?.(fullMicro);
     }
 
-    if (this.cognitionAutoScroll) {
-      this.cognitionEl.scrollTop = this.cognitionEl.scrollHeight;
-    }
+    this.cognitionAutoScroll.scheduleScroll();
   }
 
   private renderHistoricalThoughtBlocks(rawThought: string): void {
@@ -1484,13 +1507,15 @@ export class ReadoutView {
 
     if (this.podEl.classList.contains('is-open')) {
       this.laserWipeEl.classList.remove('is-wiping');
-      void this.laserWipeEl.offsetWidth;
-      this.laserWipeEl.classList.add('is-wiping');
+      requestAnimationFrame(() => {
+        this.laserWipeEl.classList.add('is-wiping');
+      });
     }
 
     document.body.classList.remove('phase-lock-recoil');
-    void document.body.offsetWidth;
-    document.body.classList.add('phase-lock-recoil');
+    requestAnimationFrame(() => {
+      document.body.classList.add('phase-lock-recoil');
+    });
     window.setTimeout(() => document.body.classList.remove('phase-lock-recoil'), 240);
   }
 
@@ -1554,10 +1579,20 @@ export class ReadoutView {
     row.append(left, right);
     this.podWiretapPreviewEl.appendChild(row);
     while (this.podWiretapPreviewEl.childElementCount > 14) {
-      this.podWiretapPreviewEl.firstElementChild?.remove();
+      const removed = this.podWiretapPreviewEl.firstElementChild;
+      if (removed === this.selectedPodWireRowEl) {
+        this.selectedPodWireRowEl = null;
+      }
+      removed?.remove();
     }
+    this.wirePreviewAutoScroll.scheduleScroll();
     if (this.podSelectedWireId === null || pkt.dir === 'TX' || pkt.kind === 'ERR') {
       this.podSelectedWireId = pkt.id;
+      if (this.selectedPodWireRowEl && this.selectedPodWireRowEl !== row) {
+        this.selectedPodWireRowEl.classList.remove('is-selected');
+      }
+      row.classList.add('is-selected');
+      this.selectedPodWireRowEl = row;
       let pretty = pkt.rawJson;
       try {
         pretty = JSON.stringify(JSON.parse(pkt.rawJson), null, 2);
@@ -1616,19 +1651,22 @@ export class ReadoutView {
 
     if (this.cogLiveActive && this.cogStartTime !== null) {
       const sec = ((now - this.cogStartTime) / 1000).toFixed(2).padStart(5, '0');
-      this.stopwatchEl.textContent = `T+${sec}s`;
+      const nextText = `T+${sec}s`;
+      if (nextText !== this.lastStopwatchText) {
+        this.lastStopwatchText = nextText;
+        this.stopwatchEl.textContent = nextText;
+      }
     }
 
     if (this.openNodeId !== 'COGNITION') return;
 
-    const style = getComputedStyle(document.documentElement);
     const isCog = state === 'COGNITION_STREAM' || state === 'UPLINK_WAIT';
     const isFault = state === 'FAULT_RECOVERY';
     const strokeHex = isFault
-      ? style.getPropertyValue('--accent-fault').trim() || '#ef4444'
+      ? this.paletteFaultHex
       : isCog
-        ? style.getPropertyValue('--accent-cognition').trim() || '#f59e0b'
-        : style.getPropertyValue('--accent-primary').trim() || '#00f0ff';
+        ? this.paletteCognitionHex
+        : this.palettePrimaryHex;
 
     if (this.scopeCtx) {
       const w = this.scopeCanvas.width;

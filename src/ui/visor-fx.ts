@@ -69,6 +69,9 @@ interface OrbitalNodeDom {
   cornerDot: SVGCircleElement;
   x: number;
   y: number;
+  btnW: number;
+  btnH: number;
+  finalScale: number;
   depthScale: number;
   camDist: number;
   occlusion: number;
@@ -172,6 +175,16 @@ export class VisorFxController {
   private pingTimer: number | null = null;
   private coreX = window.innerWidth * 0.5;
   private coreY = window.innerHeight * 0.5;
+  private viewportW = Math.max(1, window.innerWidth);
+  private viewportH = Math.max(1, window.innerHeight);
+
+  // Cached layout dimensions & palette colors (zero forced reflow / getComputedStyle in RAF)
+  private podRectDirty = true;
+  private cachedPodRect = { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 };
+  private layoutObserver: ResizeObserver | null = null;
+  private accentHex = '#00f0ff';
+  private cogHex = '#38bdf8';
+  private okHex = '#22d3ee';
 
   // Cold-Boot Overlay
   private bootOverlay = document.getElementById('cold-boot-overlay')!;
@@ -189,8 +202,72 @@ export class VisorFxController {
 
     this.buildCompassAndLadders();
     this.buildOrbitalNodes();
+    this.initLayoutObservers();
     this.resizeFxCanvas();
     this.bindEvents();
+  }
+
+  private initLayoutObservers(): void {
+    if (typeof ResizeObserver === 'undefined') return;
+    this.layoutObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const target = entry.target as HTMLElement;
+        if (target === this.orbitalPodEl) {
+          this.podRectDirty = true;
+          continue;
+        }
+        const nodeId = target.dataset.nodeId as OrbitalNodeId | undefined;
+        if (nodeId) {
+          const dom = this.nodeMap.get(nodeId);
+          if (dom && entry.contentRect.width > 0) {
+            dom.btnW = Math.max(184, entry.borderBoxSize?.[0]?.inlineSize ?? entry.contentRect.width);
+            dom.btnH = Math.max(38, entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height);
+          }
+        }
+      }
+    });
+    this.layoutObserver.observe(this.orbitalPodEl);
+    this.nodeMap.forEach((dom) => this.layoutObserver?.observe(dom.btn));
+  }
+
+  public setPaletteColors(accentHex: string, cogHex: string, okHex: string): void {
+    this.accentHex = accentHex;
+    this.cogHex = cogHex;
+    this.okHex = okHex;
+  }
+
+  public invalidatePodRect(): void {
+    this.podRectDirty = true;
+  }
+
+  public beginFrameRead(): void {
+    if (this.podRectDirty && this.orbitalPodEl.classList.contains('is-open')) {
+      const r = this.orbitalPodEl.getBoundingClientRect();
+      this.cachedPodRect.left = r.left;
+      this.cachedPodRect.right = r.right;
+      this.cachedPodRect.top = r.top;
+      this.cachedPodRect.bottom = r.bottom;
+      this.cachedPodRect.width = r.width;
+      this.cachedPodRect.height = r.height;
+      this.podRectDirty = false;
+    }
+  }
+
+  public getNodeVisualRect(
+    id: OrbitalNodeId | null
+  ): { left: number; top: number; width: number; height: number } | null {
+    if (!id) return null;
+    const dom = this.nodeMap.get(id);
+    if (!dom) return null;
+    const width = dom.btnW * dom.finalScale;
+    const height = dom.btnH * dom.finalScale;
+    const cardCenterY = dom.y - 26 + dom.btnH * 0.5;
+    return {
+      left: dom.x - width * 0.5,
+      top: cardCenterY - height * 0.5,
+      width,
+      height
+    };
   }
 
   private buildCompassAndLadders(): void {
@@ -313,6 +390,9 @@ export class VisorFxController {
         cornerDot,
         x: window.innerWidth * 0.5,
         y: window.innerHeight * 0.4,
+        btnW: 184,
+        btnH: 40,
+        finalScale: 1.0,
         depthScale: 1.0,
         camDist: 5.15,
         occlusion: 0,
@@ -351,6 +431,11 @@ export class VisorFxController {
 
     window.addEventListener('resize', () => {
       this.resizeFxCanvas();
+      this.podRectDirty = true;
+    });
+
+    this.orbitalPodEl.addEventListener('transitionend', () => {
+      this.podRectDirty = true;
     });
 
     // Tactile Text Interrogate ([⊕ DEEP_SCAN]) across Inspector Pod & Rolling Teleprompter
@@ -384,6 +469,7 @@ export class VisorFxController {
 
   public setActivePodNode(nodeId: OrbitalNodeId | null): void {
     this.activePodNodeId = nodeId;
+    this.podRectDirty = true;
     this.nodeMap.forEach((dom, id) => {
       dom.btn.classList.toggle('is-open', id === nodeId);
     });
@@ -428,10 +514,7 @@ export class VisorFxController {
     kineticText.streamText(dom.microStreamEl, normalized, {
       showCaret: true,
       profile,
-      transformDisplay: (sliced) => formatRollingMicroWindow(sliced, 6, 52),
-      onProgress: () => {
-        dom.microStreamEl.scrollTop = dom.microStreamEl.scrollHeight;
-      }
+      transformDisplay: (sliced) => formatRollingMicroWindow(sliced, 6, 52)
     });
   }
 
@@ -546,9 +629,11 @@ export class VisorFxController {
   }
 
   private resizeFxCanvas(): void {
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.25);
     const w = Math.max(1, window.innerWidth);
     const h = Math.max(1, window.innerHeight);
+    this.viewportW = w;
+    this.viewportH = h;
     this.fxCanvas.width = Math.floor(w * dpr);
     this.fxCanvas.height = Math.floor(h * dpr);
     if (this.fxCtx) {
@@ -749,8 +834,8 @@ export class VisorFxController {
     telemetry: TelemetrySnapshotForCallouts
   ): number {
     const clampedDt = Math.min(dt, 0.05);
-    const w = window.innerWidth;
-    const h = window.innerHeight;
+    const w = this.viewportW;
+    const h = this.viewportH;
     this.coreX = projection.coreX;
     this.coreY = projection.coreY;
 
@@ -1021,21 +1106,15 @@ export class VisorFxController {
 
       const emph = isBrakedNode || isFocused ? 1.04 : 1.0;
       const finalScale = c.dom.depthScale * emph;
+      c.dom.finalScale = finalScale;
       const occ = isFocused || isBrakedNode ? 0 : c.dom.occlusion;
       let alpha = Math.max(0.38, 1 - occ * 0.58);
       if (isRackDimmed) {
         alpha *= 0.72;
       }
 
-      const blurNum = isRackDimmed ? 0.45 : occ > 0.14 ? occ * 1.45 : 0;
-      const brightNum = isRackDimmed ? 0.86 : 1 - occ * 0.28;
-
       c.dom.anchor.style.transform = `translate3d(${c.dom.x.toFixed(1)}px, ${c.dom.y.toFixed(1)}px, 0)`;
       c.dom.anchor.style.opacity = alpha.toFixed(3);
-      c.dom.anchor.style.filter =
-        blurNum > 0.05 || brightNum < 0.99
-          ? `blur(${blurNum.toFixed(2)}px) brightness(${brightNum.toFixed(2)})`
-          : 'none';
       c.dom.btn.style.transform = `scale3d(${finalScale.toFixed(3)}, ${finalScale.toFixed(3)}, 1)`;
       c.dom.btn.dataset.depthScale = c.dom.depthScale.toFixed(3);
       c.dom.btn.dataset.behindCore = c.dom.behindCore ? '1' : '0';
@@ -1049,8 +1128,8 @@ export class VisorFxController {
         continue;
       }
 
-      const rawBtnW = Math.max(184, c.dom.btn.offsetWidth || 0);
-      const rawBtnH = Math.max(38, c.dom.btn.offsetHeight || 0);
+      const rawBtnW = c.dom.btnW;
+      const rawBtnH = c.dom.btnH;
       const cardCenterY = c.dom.y - 26 + rawBtnH * 0.5;
       const cardHalfW = rawBtnW * 0.5 * finalScale;
       const cardHalfH = rawBtnH * 0.5 * finalScale;
@@ -1099,7 +1178,7 @@ export class VisorFxController {
     if (this.activePodNodeId && this.orbitalPodEl.classList.contains('is-open')) {
       const node = this.nodeMap.get(this.activePodNodeId);
       const anchor3D = projMap.get(this.activePodNodeId);
-      const podRect = this.orbitalPodEl.getBoundingClientRect();
+      const podRect = this.cachedPodRect;
       if (node && podRect.width > 40) {
         const srcX = anchor3D && !anchor3D.behind ? anchor3D.x : node.x;
         const srcY = anchor3D && !anchor3D.behind ? anchor3D.y : node.y;
@@ -1144,10 +1223,9 @@ export class VisorFxController {
 
     if (this.sparks.length === 0 && this.sonars.length === 0) return;
 
-    const styles = getComputedStyle(document.documentElement);
-    const accent = styles.getPropertyValue('--accent-primary').trim() || '#00f0ff';
-    const cogHex = styles.getPropertyValue('--accent-cognition').trim() || '#f59e0b';
-    const okHex = styles.getPropertyValue('--accent-ok').trim() || '#10b981';
+    const accent = this.accentHex;
+    const cogHex = this.cogHex;
+    const okHex = this.okHex;
 
     for (let i = this.sparks.length - 1; i >= 0; i--) {
       const p = this.sparks[i];

@@ -1,5 +1,6 @@
 import { audioEngine } from '../services/audio-engine';
 import { kineticText } from './kinetic-text';
+import { SmartAutoFollow } from './smart-scroll';
 import {
   PERSONA_PRESETS,
   SessionRecord,
@@ -84,7 +85,8 @@ export class WingsController {
   private wiretapInspectorEl = document.getElementById('wiretap-inspector')!;
 
   private wiretapPackets: WiretapPacket[] = [];
-  private selectedPacketId: number | null = null;
+  private selectedWiretapRowEl: HTMLElement | null = null;
+  private wiretapAutoScroll!: SmartAutoFollow;
   private ledFlashTimer: number | null = null;
   private lastTickerMorphPerf = 0;
   private pendingTickerTimer: number | null = null;
@@ -103,6 +105,7 @@ export class WingsController {
     this.kernel = { ...initialKernel };
     this.callbacks = callbacks;
 
+    this.wiretapAutoScroll = new SmartAutoFollow(this.wiretapListEl, 32);
     this.initEncoders();
     this.renderPersonaGrid();
     this.bindEvents();
@@ -229,12 +232,13 @@ export class WingsController {
       const pid = Number(row.dataset.packetId);
       const pkt = this.wiretapPackets.find((p) => p.id === pid);
       if (!pkt) return;
-      this.selectedPacketId = pid;
       audioEngine.playClickPulse();
       this.wiretapInspectorEl.textContent = pkt.rawJson;
-      this.wiretapListEl.querySelectorAll('.wiretap-row').forEach((el) => {
-        el.classList.toggle('is-selected', Number((el as HTMLElement).dataset.packetId) === pid);
-      });
+      if (this.selectedWiretapRowEl && this.selectedWiretapRowEl !== row) {
+        this.selectedWiretapRowEl.classList.remove('is-selected');
+      }
+      row.classList.add('is-selected');
+      this.selectedWiretapRowEl = row;
     });
 
     this.memoryListEl.addEventListener('click', (e) => {
@@ -429,6 +433,7 @@ export class WingsController {
     this.lastTps = 0;
     this.lastThoughtTokens = 0;
     this.lastTtfb = 0;
+    this.wiretapAutoScroll.resume(false);
     this.renderLiveTicker();
   }
 
@@ -561,14 +566,12 @@ export class WingsController {
     this.wiretapCountEl.textContent = `PACKETS: ${this.wiretapPackets.length} / ${MAX_WIRETAP_PACKETS}`;
     this.renderLiveTicker();
 
-    // Blink Wiretap LED on each packet
-    this.wiretapLed.classList.remove('is-flashing');
-    void this.wiretapLed.offsetWidth;
+    // Blink Wiretap LED without forced reflow
     this.wiretapLed.classList.add('is-flashing');
     if (this.ledFlashTimer !== null) window.clearTimeout(this.ledFlashTimer);
     this.ledFlashTimer = window.setTimeout(() => {
       this.wiretapLed.classList.remove('is-flashing');
-    }, 260);
+    }, 240);
 
     const row = document.createElement('div');
     row.className = 'wiretap-row';
@@ -579,31 +582,31 @@ export class WingsController {
     `;
     this.wiretapListEl.appendChild(row);
     while (this.wiretapListEl.childElementCount > MAX_WIRETAP_PACKETS) {
-      this.wiretapListEl.firstElementChild?.remove();
+      const removed = this.wiretapListEl.firstElementChild;
+      if (removed === this.selectedWiretapRowEl) {
+        this.selectedWiretapRowEl = null;
+      }
+      removed?.remove();
     }
 
-    // Smooth auto-scroll on JSON Wiretap list
-    this.wiretapListEl.scrollTo({
-      top: this.wiretapListEl.scrollHeight,
-      behavior: 'smooth'
-    });
+    // Batched RAF auto-follow on JSON Wiretap list (pauses when user scrolls up)
+    this.wiretapAutoScroll.scheduleScroll();
 
     if (pkt.dir === 'TX' || pkt.kind === 'ERR') {
-      this.selectedPacketId = pkt.id;
       this.wiretapInspectorEl.textContent = pkt.rawJson;
+      if (this.selectedWiretapRowEl && this.selectedWiretapRowEl !== row) {
+        this.selectedWiretapRowEl.classList.remove('is-selected');
+      }
+      row.classList.add('is-selected');
+      this.selectedWiretapRowEl = row;
     }
-    this.wiretapListEl.querySelectorAll('.wiretap-row').forEach((el) => {
-      el.classList.toggle(
-        'is-selected',
-        Number((el as HTMLElement).dataset.packetId) === this.selectedPacketId
-      );
-    });
   }
 
   public clearWiretap(): void {
     this.wiretapPackets = [];
-    this.selectedPacketId = null;
+    this.selectedWiretapRowEl = null;
     this.wiretapListEl.replaceChildren();
+    this.wiretapAutoScroll.resume(false);
     this.wiretapChipCount.textContent = '0';
     this.wiretapCountEl.textContent = `PACKETS: 0 / ${MAX_WIRETAP_PACKETS}`;
     this.wiretapInspectorEl.textContent =

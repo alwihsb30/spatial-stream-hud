@@ -38,6 +38,7 @@ import { CinematicDirector, PacingGear } from './ui/camera-director';
 import { CorePulseWordController } from './ui/core-pulse-word';
 import { kineticText } from './ui/kinetic-text';
 import { LiveTurnHandle, ReadoutView } from './ui/readout-view';
+import { flushSmartScrollFrame } from './ui/smart-scroll';
 import { TactileHudController } from './ui/tactile-hud';
 import { VisorFxController } from './ui/visor-fx';
 import { KernelValues, RadialAction, WingsController } from './ui/wings-controller';
@@ -157,6 +158,8 @@ class AegisApp {
   private fftBins = new Uint8Array(64);
   private lastRafTime = performance.now();
   private pausedByVisibility = false;
+  private viewportW = Math.max(1, window.innerWidth);
+  private viewportH = Math.max(1, window.innerHeight);
   private slashIndex = 0;
   private suppressLineBreak = false;
 
@@ -595,6 +598,8 @@ class AegisApp {
     rootStyle.setProperty('--pulse-text-theme', pal.pulseTextHex);
     rootStyle.setProperty('--border-strong', pal.borderStrongRgba);
     this.core3D.setUnifiedPalette(pal);
+    this.visorFx?.setPaletteColors(pal.primaryHex, pal.cognitionHex, pal.okHex);
+    this.readout?.setPaletteColors(pal.primaryHex, pal.cognitionHex, pal.faultHex);
   }
 
   private restoreThemeAndGfx(): void {
@@ -663,7 +668,10 @@ class AegisApp {
       const dt = Math.max(0.001, (ts - this.lastRafTime) / 1000);
       this.lastRafTime = ts;
 
-      // Global 60 CPS Kinetic Text Engine + Autonomous 3D Camera Director
+      // 1. READ PHASE (before any DOM writes to eliminate forced synchronous layout)
+      this.visorFx.beginFrameRead();
+
+      // 2. COMPUTE + GL PHASE
       kineticText.tick(dt);
       this.director.tick(dt);
 
@@ -719,7 +727,7 @@ class AegisApp {
         audioEngine.setOverchargeLevel(ocLevel);
       }
 
-      const projection = this.core3D.projectCallouts(window.innerWidth, window.innerHeight);
+      const projection = this.core3D.projectCallouts(this.viewportW, this.viewportH);
       this.tactileHud.updateCoreBounds(
         projection.coreX,
         projection.coreY,
@@ -731,6 +739,7 @@ class AegisApp {
         projection.coreDepthScale
       );
 
+      // 3. WRITE PHASE (batched transforms, SVG, canvases & max 1 scrollTop flush per frame)
       const magneticBrake = this.visorFx.updateFrame(dt, projection, {
         state: this.state,
         httpStatus: this.liveHttpStatus,
@@ -806,7 +815,11 @@ class AegisApp {
       }
 
       this.readout.updateScope(dt, this.state);
-      this.tactileHud.updateFrame(dt);
+      this.tactileHud.updateFrame(
+        dt,
+        this.visorFx.getNodeVisualRect(this.tactileHud.getActiveTargetId())
+      );
+      flushSmartScrollFrame();
     } else {
       this.lastRafTime = ts;
     }
@@ -827,7 +840,9 @@ class AegisApp {
     });
 
     window.addEventListener('resize', () => {
-      this.core3D.resize(window.innerWidth, window.innerHeight);
+      this.viewportW = Math.max(1, window.innerWidth);
+      this.viewportH = Math.max(1, window.innerHeight);
+      this.core3D.resize(this.viewportW, this.viewportH);
     });
 
     const unlockOnce = () => {
@@ -929,7 +944,7 @@ class AegisApp {
         const target = e.target as HTMLElement | null;
         if (
           target?.closest(
-            '.proj-scroll, .cognition-stream, .artifact-viewer, .agent-steps-list, .pod-memory-turns, .pod-system-card, .pod-wiretap-preview, .hud-drawer__body, .wiretap-list, .wiretap-inspector, .stack-list, #slash-popover'
+            '#orbital-inspector-pod, .proj-scroll, .cognition-stream, .artifact-viewer, .agent-steps-list, .pod-memory-turns, .pod-memory-live-log, .pod-system-card, .pod-wiretap-preview, .pod-inline-json, .timeline-nodes, #timeline-rail, #command-crosshair, #command-bar, #command-input, .hud-drawer, .hud-drawer__body, .wiretap-list, .wiretap-inspector, .stack-list, .hud-modal, #slash-popover'
           )
         ) {
           return;

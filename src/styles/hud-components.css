@@ -27,7 +27,6 @@
 
 .hud-chip {
   background: var(--bg-holo);
-  backdrop-filter: blur(8px);
 }
 
 .hud-btn:hover,
@@ -219,8 +218,7 @@
   pointer-events: auto;
   width: 100%;
   padding: 5px 8px;
-  background: rgba(4, 9, 16, 0.88);
-  backdrop-filter: blur(8px);
+  background: var(--bg-holo-strong);
   border: 1px solid rgba(var(--accent-primary-rgb), 0.28);
   border-left: 2px solid var(--accent-primary);
   color: var(--text-readout);
@@ -234,39 +232,33 @@
   will-change: transform;
   transition:
     border-color 0.2s ease,
-    background-color 0.2s ease,
-    box-shadow 0.22s ease;
+    background-color 0.2s ease;
 }
 
 .orbital-node:hover,
 .orbital-node.is-magnetic-near {
-  background: rgba(7, 15, 26, 0.88);
+  background: var(--bg-drawer);
   border-color: var(--accent-primary);
-  box-shadow: 0 0 22px rgba(var(--accent-primary-rgb), 0.28);
 }
 
 .orbital-node.is-open {
   border-color: var(--accent-primary);
   background: rgba(var(--accent-primary-rgb), 0.16);
-  box-shadow: 0 0 24px rgba(var(--accent-primary-rgb), 0.34);
 }
 
 .orbital-node.is-cognition-active {
   border-left-color: var(--accent-cognition);
   border-color: rgba(var(--accent-cognition-rgb), 0.65);
-  box-shadow: 0 0 22px rgba(var(--accent-cognition-rgb), 0.25);
 }
 
 .orbital-node.is-artifact-ready,
 .orbital-node.is-tool-active {
   border-left-color: var(--accent-ok);
   border-color: rgba(var(--accent-ok-rgb), 0.72);
-  box-shadow: 0 0 24px rgba(var(--accent-ok-rgb), 0.34);
 }
 
 .orbital-node.is-pinged {
   border-color: var(--accent-cognition);
-  box-shadow: 0 0 18px rgba(var(--accent-cognition-rgb), 0.45);
 }
 
 .orbital-node__top {
@@ -666,7 +658,6 @@
   gap: 8px;
   padding: 3px 10px;
   background: var(--bg-drawer);
-  backdrop-filter: blur(10px);
   border: 1px solid rgba(var(--accent-primary-rgb), 0.45);
   font-family: var(--font-mono);
   font-size: 9.5px;
@@ -1508,7 +1499,6 @@
   bottom: calc(100% + 8px);
   background: var(--bg-drawer);
   border: 1px solid var(--border-strong);
-  backdrop-filter: blur(12px);
   display: none;
   flex-direction: column;
   max-height: 210px;
@@ -1600,7 +1590,6 @@
   transform: rotate(var(--angle)) translate(90px) rotate(calc(-1 * var(--angle)));
   background: var(--bg-drawer);
   border: 1px solid var(--border-strong);
-  backdrop-filter: blur(10px);
   color: var(--text-readout);
   font-family: var(--font-mono);
   cursor: pointer;
@@ -1731,8 +1720,6 @@
   max-height: calc(100vh - 84px);
   background: var(--bg-drawer);
   border: 1px solid var(--border-strong);
-  backdrop-filter: blur(14px);
-  box-shadow: 0 20px 55px rgba(0, 0, 0, 0.72);
   z-index: 380;
   display: flex;
   flex-direction: column;
@@ -2132,8 +2119,7 @@
   position: fixed;
   inset: 0;
   z-index: 500;
-  background: rgba(2, 4, 8, 0.74);
-  backdrop-filter: blur(8px);
+  background: rgba(2, 4, 8, 0.84);
   display: none;
   align-items: center;
   justify-content: center;
