@@ -174,6 +174,27 @@ export class CinematicDirector {
     this.recomputeGear();
   }
 
+  public promoteImmediateSatellite(nodeId: OrbitalNodeId, zone: PodZone = 'left-upper'): void {
+    if (this.manualOverride || this.manualFocusNode) return;
+    this.pendingTransit = null;
+    this.satelliteQueue = this.satelliteQueue.filter((item) => item.nodeId !== nodeId);
+    this.currentTarget = nodeId;
+    this.currentZone = zone;
+    this.lastSide = zone.startsWith('left') ? 'left' : 'right';
+    this.lastBand = zone.endsWith('upper') ? 'upper' : 'lower';
+    this.dwellElapsedSec = 0;
+    this.postTextHoldElapsedSec = 0;
+    this.activeCustomMinDwell = undefined;
+    this.recomputeGear();
+    this.callbacks.onTargetChange(nodeId, zone);
+  }
+
+  public touchActiveSatellite(nodeId: OrbitalNodeId): void {
+    if (this.currentTarget === nodeId) {
+      this.postTextHoldElapsedSec = 0;
+    }
+  }
+
   public enqueueSatellite(
     nodeId: OrbitalNodeId,
     microText: string,

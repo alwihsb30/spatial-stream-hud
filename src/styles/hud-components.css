@@ -534,10 +534,10 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
-  max-height: 110px;
-  overflow-y: auto;
+  max-height: none;
   overflow-x: hidden;
-  font-size: 9px;
+  font-size: 12.5px;
+  line-height: 1.5;
 }
 
 /* 2-Row Artifact Bay Header: Dedicated File Tabs Row above Action Buttons Row */
@@ -1246,6 +1246,18 @@
 }
 
 .thought-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.thought-raw-stream,
+.live-answer-raw {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-readout);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;

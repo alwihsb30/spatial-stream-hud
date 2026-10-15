@@ -9,7 +9,7 @@ import {
   WorkerInMessage,
   WorkerOutMessage
 } from '../types/protocol';
-import { renderMarkdownSafe, splitMarkdownBlocks } from '../utils/safe-markdown';
+import { renderMarkdownSafe } from '../utils/safe-markdown';
 
 const ctx = self as unknown as {
   postMessage: (msg: WorkerOutMessage) => void;
@@ -394,7 +394,11 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
   let answerText = '';
   let thoughtSignature: string | undefined;
   let modelVersion = 'gemini-3.1-flash-lite';
+  let firstGenTime: number | null = null;
   let firstAnswerTime: number | null = null;
+  let prevRatePerf = startTime;
+  let prevStreamedTokens = 0;
+  let smoothedTps = 0;
   let ttfbMs = 0;
   let promptTokens = 0;
   let thoughtsTokens = 0;
@@ -403,8 +407,6 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
   let finishReason = 'STOP';
   let httpStatus = 0;
   let lastDeltaMs = 0;
-
-  const compiledCommitted: string[] = [];
 
   try {
     for (let step = 1; step <= MAX_AGENT_STEPS; step++) {
@@ -577,7 +579,7 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
       };
 
       const ensureLiveTraceBeforeSynthesis = () => {
-        if (thoughtText.trim() || syntheticLiveInjected) return;
+        if (sawNativeThoughtTokens || thoughtsTokens > 0 || thoughtText.trim() || syntheticLiveInjected) return;
         syntheticLiveInjected = true;
         const promptParts = workingContents.reduce((acc, c) => acc + c.parts.length, 0);
         const liveTrace = [
@@ -628,20 +630,23 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
         if (!force && now - lastEmitTs < 33) return;
         if (!pendingThoughtDelta && !pendingAnswerDelta && !thoughtSignature && !force) return;
 
-        const { committed, tail } = splitMarkdownBlocks(answerText);
-        const newlyCommitted: string[] = [];
-        for (let i = compiledCommitted.length; i < committed.length; i++) {
-          const html = renderMarkdownSafe(committed[i]);
-          compiledCommitted.push(html);
-          newlyCommitted.push(html);
+        const estCharsTokens = Math.ceil((thoughtText.length + answerText.length) / 4);
+        const curStreamedTokens = Math.max(thoughtsTokens + outputTokens, estCharsTokens);
+        if (curStreamedTokens > prevStreamedTokens) {
+          const dtSec = Math.max(0.033, (now - prevRatePerf) / 1000);
+          const deltaTok = curStreamedTokens - prevStreamedTokens;
+          const instTps = deltaTok / dtSec;
+          smoothedTps = smoothedTps > 0 ? smoothedTps * 0.65 + instTps * 0.35 : instTps;
+          prevStreamedTokens = curStreamedTokens;
+          prevRatePerf = now;
         }
-
-        const tailHtml = renderMarkdownSafe(tail);
-        const elapsedGenSec = firstAnswerTime
-          ? Math.max(0.05, (now - firstAnswerTime) / 1000)
-          : Math.max(0.05, (now - startTime) / 1000);
-        const approxTokens = outputTokens > 0 ? outputTokens : Math.ceil(answerText.length / 4);
-        const tokPerSec = Number((approxTokens / elapsedGenSec).toFixed(1));
+        const activeElapsed = firstGenTime
+          ? Math.max(0.08, (now - firstGenTime) / 1000)
+          : Math.max(0.08, (now - startTime) / 1000);
+        const fallbackAvg = curStreamedTokens / activeElapsed;
+        const tokPerSec = Number(
+          Math.min(999.9, smoothedTps > 0 ? smoothedTps : fallbackAvg).toFixed(1)
+        );
 
         ctx.postMessage({
           type: 'STREAM_FRAME',
@@ -649,9 +654,8 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
           phase: lastPhase,
           thoughtDelta: pendingThoughtDelta,
           answerDelta: pendingAnswerDelta,
+          hasNativeThought: sawNativeThoughtTokens,
           thoughtSignature,
-          committedBlockHtmls: newlyCommitted,
-          tailHtml,
           tokPerSec,
           ttfbMs,
           metrics: {
@@ -713,6 +717,7 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
         const parts = cand?.content?.parts ?? [];
         let sawThoughtInChunk = false;
         let sawToolInChunk = false;
+        let forceFlushThought = false;
 
         for (const part of parts) {
           if (part.thoughtSignature) {
@@ -723,9 +728,15 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
           if (part.thought === true) {
             sawThoughtInChunk = true;
             lastPhase = 'COGNITION';
+            if (firstGenTime === null) {
+              firstGenTime = performance.now();
+            }
             const txt = part.text ?? '';
             if (txt) {
-              if (txt.trim()) sawNativeThoughtTokens = true;
+              if (!sawNativeThoughtTokens) {
+                forceFlushThought = true;
+              }
+              sawNativeThoughtTokens = true;
               thoughtText += txt;
               pendingThoughtDelta += txt;
             }
@@ -774,6 +785,9 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
               const cleanTxt = consumeAnswerText(rawTxt);
               if (cleanTxt) {
                 ensureLiveTraceBeforeSynthesis();
+                if (firstGenTime === null) {
+                  firstGenTime = performance.now();
+                }
                 if (firstAnswerTime === null) {
                   firstAnswerTime = performance.now();
                   ttfbMs = Math.round(firstAnswerTime - startTime);
@@ -799,7 +813,7 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
           parsed
         );
 
-        flushFrame(false);
+        flushFrame(forceFlushThought);
         return true;
       };
 
@@ -933,14 +947,17 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
     }
 
     const durationMs = Math.round(performance.now() - startTime);
-    const genSec = firstAnswerTime
-      ? Math.max(0.05, (performance.now() - firstAnswerTime) / 1000)
-      : Math.max(0.05, durationMs / 1000);
-    const finalOutTokens = outputTokens > 0 ? outputTokens : Math.ceil(answerText.length / 4);
-    const tokPerSec = Number((finalOutTokens / genSec).toFixed(1));
+    const genSec = firstGenTime
+      ? Math.max(0.08, (performance.now() - firstGenTime) / 1000)
+      : Math.max(0.08, durationMs / 1000);
+    const finalTokens =
+      thoughtsTokens + outputTokens > 0
+        ? thoughtsTokens + outputTokens
+        : Math.ceil((thoughtText.length + answerText.length) / 4);
+    const tokPerSec = Number(Math.min(999.9, finalTokens / genSec).toFixed(1));
 
-    const usedSyntheticThought = !sawNativeThoughtTokens;
-    if (!thoughtText.trim()) {
+    const usedSyntheticThought = !sawNativeThoughtTokens && thoughtsTokens === 0;
+    if (usedSyntheticThought && !thoughtText.trim()) {
       thoughtText = [
         `[SYNTHETIC_TRACE // NO EXPLICIT THOUGHT TOKENS EMITTED]`,
         `> UPLINK PROTOCOL : ${protocolLabel}`,
@@ -950,6 +967,8 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
         `> TOKEN TELEMETRY : IN=${promptTokens} | COG=${thoughtsTokens} | OUT=${outputTokens}`,
         `> FINISH REASON   : ${finishReason}`
       ].join('\n');
+    } else if (!thoughtText.trim() && thoughtsTokens > 0) {
+      thoughtText = `[NATIVE_THOUGHT_ENCRYPTED // ${thoughtsTokens} THOUGHT TOKENS CONSUMED]`;
     }
 
     const fullRenderedHtml = renderMarkdownSafe(answerText);

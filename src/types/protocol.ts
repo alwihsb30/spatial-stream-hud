@@ -520,9 +520,10 @@ export type WorkerOutMessage =
       phase: 'COGNITION' | 'SYNTHESIS';
       thoughtDelta: string;
       answerDelta: string;
+      hasNativeThought?: boolean;
       thoughtSignature?: string;
-      committedBlockHtmls: string[];
-      tailHtml: string;
+      committedBlockHtmls?: string[];
+      tailHtml?: string;
       tokPerSec: number;
       ttfbMs: number;
       metrics: Partial<TurnMetrics>;
