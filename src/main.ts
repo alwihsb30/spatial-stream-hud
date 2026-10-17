@@ -1628,7 +1628,8 @@ class AegisApp {
 
   private resizeCommandInput(): void {
     this.commandInput.style.height = 'auto';
-    this.commandInput.style.height = `${Math.min(100, this.commandInput.scrollHeight)}px`;
+    this.commandInput.style.height = `${Math.max(28, Math.min(76, this.commandInput.scrollHeight))}px`;
+    this.commandInput.scrollTop = this.commandInput.scrollHeight;
   }
 
   private updateTxStatus(): void {
@@ -1686,6 +1687,7 @@ class AegisApp {
       this.liveSigPreview = '';
       this.liveTtfbMs = 0;
       this.liveLastDeltaMs = 0;
+      this.currentTokPerSec = 0;
       this.core3D.setSignatureSeed(undefined);
       return;
     }
@@ -1696,6 +1698,7 @@ class AegisApp {
     this.liveOutputTokens = turn.metrics.outputTokens;
     this.liveTtfbMs = turn.metrics.ttfbMs;
     this.liveLastDeltaMs = turn.metrics.lastDeltaMs ?? 0;
+    this.currentTokPerSec = turn.metrics.tokPerSec;
     this.setLiveSignature(turn.thoughtSignature);
   }
 
@@ -2149,8 +2152,8 @@ class AegisApp {
         this.liveThoughtsTokens = msg.metrics.thoughtsTokens;
         this.liveOutputTokens = msg.metrics.outputTokens;
         this.liveTtfbMs = msg.metrics.ttfbMs;
+        this.currentTokPerSec = msg.metrics.tokPerSec;
         this.wings.updateTelemetry(msg.metrics);
-        this.currentTokPerSec = 0;
         this.core3D.setTokenVelocity(0);
         this.activeLiveTurn?.finalize(msg.fullRenderedHtml, msg.metrics, false);
         void this.commitCompletedTurn(
@@ -2933,7 +2936,6 @@ class AegisApp {
       this.gatedTtsBuffer = demoSpeech;
       this.gatedSpeechFlush = true;
       this.director.enqueueCoreSpeak(() => {
-        this.currentTokPerSec = 0;
         this.core3D.setTokenVelocity(0);
         audioEngine.prepareVocalTurn(demoSpeech);
         this.openSpeechAndCoreGate();

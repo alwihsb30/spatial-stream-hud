@@ -103,6 +103,10 @@ body.phase-lock-recoil #visor-svg-layer {
   opacity: 1;
 }
 
+.cursor-reticle-host.is-text-dim .visor-reticle-svg {
+  opacity: 0.18;
+}
+
 .svg-degree-ring {
   fill: none;
   stroke: rgba(var(--accent-primary-rgb), 0.34);
@@ -468,14 +472,18 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   padding: 4px 8px;
   background: var(--bg-holo);
   border: 1px solid var(--border-hairline);
-  overflow: hidden;
+  overflow: visible;
 }
 
 .timeline-nodes {
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 4px;
   overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
   scrollbar-width: none;
 }
 
@@ -545,6 +553,11 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
 
 .orbital-inspector-pod[data-dock='left'].is-open {
   transform: perspective(1200px) rotateY(4deg) scale(1) translate3d(0, 0, 0);
+}
+
+body.has-drawer-open .orbital-inspector-pod[data-dock='right'].is-open {
+  opacity: 0.22;
+  pointer-events: none;
 }
 
 .orbital-inspector-pod::after {
@@ -721,6 +734,7 @@ body.shock-pulse .orbital-inspector-pod::after {
   bottom: 20px;
   transform: translate3d(-50%, 0, 0);
   width: min(560px, 88vw);
+  max-height: 152px;
   padding: 9px 12px;
   background: var(--bg-holo-strong);
   border: 1px solid rgba(var(--accent-primary-rgb), 0.32);

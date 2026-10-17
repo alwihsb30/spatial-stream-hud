@@ -87,6 +87,7 @@
 }
 
 .node-pill {
+  flex-shrink: 0;
   height: 22px;
   padding: 0 7px;
   font-size: 10px;
@@ -616,6 +617,7 @@
 }
 
 .pod-memory-live-log {
+  flex-shrink: 0;
   padding: 6px 8px;
   border: 1px solid rgba(var(--accent-primary-rgb), 0.32);
   border-left: 2px solid var(--accent-primary);
@@ -637,6 +639,7 @@
 }
 
 .pod-memory-turns {
+  flex-shrink: 0;
   max-height: 54px;
   overflow-y: auto;
   overflow-x: hidden;
@@ -669,12 +672,13 @@
 }
 
 .pod-turn-dossier {
-  flex: 1;
+  flex: 1 1 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
   border-top: 1px dashed var(--border-hairline);
-  padding-top: 7px;
+  padding-top: 6px;
+  overflow: hidden;
 }
 
 .pod-system-card {
@@ -838,17 +842,19 @@
 }
 
 .pod-inline-json {
+  flex-shrink: 0;
+  min-height: 170px;
+  max-height: 360px;
   margin: 0;
-  padding: 6px 8px;
-  max-height: 118px;
+  padding: 8px 10px;
   overflow-y: auto;
   overflow-x: hidden;
   border: 1px solid var(--border-hairline);
   background: var(--code-bg);
   font-family: var(--font-mono);
-  font-size: 9px;
-  line-height: 1.4;
-  color: var(--text-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-readout);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -871,7 +877,9 @@
 }
 
 .pod-wiretap-preview {
-  max-height: 120px;
+  flex-shrink: 0;
+  min-height: 124px;
+  max-height: 185px;
   overflow-y: auto;
   overflow-x: hidden;
   display: flex;
@@ -1265,11 +1273,11 @@
 
 /* Active Synthesis Readout */
 .proj-scroll {
-  flex: 1;
+  flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 10px 4px 8px 0;
+  padding: 8px 6px 18px 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1494,6 +1502,9 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  max-height: 44px;
+  overflow-y: auto;
+  overflow-x: hidden;
   padding-bottom: 5px;
   border-bottom: 1px solid var(--border-hairline);
 }
@@ -1538,7 +1549,11 @@
   flex: 1;
   min-width: 0;
   min-height: 28px;
-  max-height: 100px;
+  max-height: 76px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   resize: none;
   border: none;
   outline: none;
@@ -1785,12 +1800,13 @@
 /* Pop-Out Orbital Drawers (Kernel & Wiretap) */
 .hud-drawer {
   position: fixed;
-  top: 58px;
+  top: 56px;
   right: 18px;
-  width: min(390px, 92vw);
-  max-height: calc(100vh - 84px);
+  width: min(440px, 92vw);
+  max-height: calc(100vh - 156px);
   background: var(--bg-drawer);
   border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.88);
   z-index: 380;
   display: flex;
   flex-direction: column;
@@ -2147,7 +2163,9 @@
 }
 
 .wiretap-list {
-  max-height: 150px;
+  flex-shrink: 0;
+  min-height: 124px;
+  max-height: 185px;
   overflow-y: auto;
   overflow-x: hidden;
   display: flex;
@@ -2156,13 +2174,17 @@
 }
 
 .wiretap-row {
+  flex-shrink: 0;
+  min-height: 24px;
   padding: 4px 7px;
   border: 1px solid var(--border-hairline);
   background: rgba(0, 0, 0, 0.35);
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: 11px;
+  line-height: 1.35;
   cursor: pointer;
   display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 6px;
   overflow-x: hidden;
@@ -2192,17 +2214,19 @@
 }
 
 .wiretap-inspector {
-  height: 140px;
+  flex: 1 0 165px;
+  min-height: 165px;
+  max-height: 320px;
   border: 1px solid var(--border-hairline);
   background: var(--code-bg);
-  padding: 8px;
+  padding: 8px 10px;
   margin: 0;
   overflow-y: auto;
   overflow-x: hidden;
   font-family: var(--font-mono);
-  font-size: 10px;
-  line-height: 1.45;
-  color: var(--text-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-readout);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;

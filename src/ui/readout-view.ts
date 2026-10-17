@@ -347,6 +347,18 @@ export class ReadoutView {
       this.showStandbyCore();
     });
 
+    this.timelineNodesEl.addEventListener(
+      'wheel',
+      (e) => {
+        if (this.timelineNodesEl.scrollWidth <= this.timelineNodesEl.clientWidth) return;
+        if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+          e.preventDefault();
+          this.timelineNodesEl.scrollLeft += e.deltaY;
+        }
+      },
+      { passive: false }
+    );
+
     this.podSessionSelectEl.addEventListener('change', () => {
       audioEngine.playClickPulse();
       this.callbacks.onSelectSession(this.podSessionSelectEl.value);
@@ -746,11 +758,15 @@ export class ReadoutView {
       } else if (nodeId === 'MEMORY') {
         const turn = this.turns.find((t) => t.id === this.activeTurnId);
         if (turn) {
+          this.memoryScrollAutoScroll.resume(false);
           kineticText.streamText(this.directiveEl, turn.userText || '[OPTICAL DIRECTIVE]', {
             showCaret: false
           });
           kineticText.clearElement(this.responseEl);
-          kineticText.revealRichHtml(this.responseEl, turn.renderedHtml, { showCaret: true });
+          kineticText.revealRichHtml(this.responseEl, turn.renderedHtml, {
+            showCaret: true,
+            onProgress: () => this.memoryScrollAutoScroll.scheduleScroll()
+          });
         }
       } else if (nodeId === 'TELEMETRY' && this.lastSystemCardHtml) {
         kineticText.clearElement(this.podSystemCardEl);
@@ -1291,9 +1307,12 @@ export class ReadoutView {
       this.mediaStripEl.appendChild(img);
     }
 
+    this.memoryScrollAutoScroll.resume(false);
     kineticText.clearElement(this.responseEl);
-    kineticText.revealRichHtml(this.responseEl, turn.renderedHtml, { showCaret: true });
-    this.podScrollEl.scrollTop = 0;
+    kineticText.revealRichHtml(this.responseEl, turn.renderedHtml, {
+      showCaret: true,
+      onProgress: () => this.memoryScrollAutoScroll.scheduleScroll()
+    });
 
     if (turn.artifacts && turn.artifacts.length > 0) {
       this.currentArtifacts = [...turn.artifacts];
