@@ -231,6 +231,7 @@ class AudioEngine {
   private vocalOutEnabled: boolean = localStorage.getItem(VOCAL_KEY) !== '0';
   private cachedVoices: SpeechSynthesisVoice[] = [];
   private turnLangLock: 'id' | 'en' | null = null;
+  private preferredLocaleLock: string | null = null;
   private ttsRawBuffer = '';
   private ttsFenceCarry = '';
   private ttsInCodeFence = false;
@@ -318,19 +319,24 @@ class AudioEngine {
 
     let best: SpeechSynthesisVoice | null = null;
     let bestScore = -1;
+    const preferredLocale =
+      this.preferredLocaleLock || (lang === 'id' ? 'id-id' : 'en-us');
 
     for (const v of matching) {
       let score = 0;
+      const vLang = v.lang.toLowerCase();
       if (v.localService) {
         // Strongly prioritize local Chrome/OS voices for low startup latency and reliable onboundary events
         score += 1000;
         if (v.default) score += 25;
-        if (v.lang.toLowerCase() === (lang === 'id' ? 'id-id' : 'en-us')) score += 15;
+        if (vLang === preferredLocale) score += 35;
+        else if (lang === 'en' && (vLang === 'en-us' || vLang === 'en-gb')) score += 18;
         if (/natural|neural/i.test(v.name)) score += 20;
         if (/andika|david|zira|mark|aria|guy|jenny|ryan|sonia|samantha|daniel/i.test(v.name)) {
           score += 10;
         }
       } else {
+        if (vLang === preferredLocale) score += 20;
         if (/online.*natural|neural/i.test(v.name)) score += 120;
         else if (/natural/i.test(v.name)) score += 95;
         if (/google/i.test(v.name)) score += 80;
@@ -1322,8 +1328,18 @@ class AudioEngine {
     callbacks?.onComplete?.(finalText, isError);
   }
 
-  public prepareVocalTurn(promptHint: string): void {
+  public prepareVocalTurn(
+    promptHint: string,
+    langHint?: 'en-US' | 'en-GB' | 'id-ID' | 'en' | 'id'
+  ): void {
     this.cancelSpeech();
+    if (langHint) {
+      const lower = langHint.toLowerCase();
+      this.turnLangLock = lower.startsWith('id') ? 'id' : 'en';
+      this.preferredLocaleLock =
+        lower === 'id' ? 'id-id' : lower === 'en' ? 'en-us' : lower;
+      return;
+    }
     const trimmed = promptHint.trim();
     this.turnLangLock = trimmed.length >= 8 ? detectDominantLang(trimmed) : null;
   }
@@ -1518,6 +1534,7 @@ class AudioEngine {
     this.vocalBreath = 0;
     this.boundaryPulseBoost = 0;
     this.turnLangLock = null;
+    this.preferredLocaleLock = null;
     this.turnCompletedWords = 0;
     this.activeUtteranceWordOffset = 0;
 
@@ -1611,6 +1628,8 @@ class AudioEngine {
     if (voice) {
       utter.voice = voice;
       utter.lang = voice.lang;
+    } else if (this.preferredLocaleLock === 'en-gb') {
+      utter.lang = 'en-GB';
     } else {
       utter.lang = next.lang === 'id' ? 'id-ID' : 'en-US';
     }

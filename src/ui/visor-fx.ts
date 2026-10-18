@@ -39,6 +39,7 @@ export interface OrbitalNodeStatusPatch {
   cognitionActive?: boolean;
   toolActive?: boolean;
   artifactReady?: boolean;
+  instant?: boolean;
 }
 
 export interface TelemetrySnapshotForCallouts {
@@ -568,10 +569,24 @@ export class VisorFxController {
     const dom = this.nodeMap.get(id);
     if (!dom) return;
     if (patch.status !== undefined) {
-      kineticText.morphLabel(dom.statusEl, patch.status);
+      if (patch.instant) {
+        kineticText.clearElement(dom.statusEl);
+        if (dom.statusEl.textContent !== patch.status) {
+          dom.statusEl.textContent = patch.status;
+        }
+      } else {
+        kineticText.morphLabel(dom.statusEl, patch.status);
+      }
     }
     if (patch.detail !== undefined) {
-      kineticText.morphLabel(dom.detailEl, patch.detail);
+      if (patch.instant) {
+        kineticText.clearElement(dom.detailEl);
+        if (dom.detailEl.textContent !== patch.detail) {
+          dom.detailEl.textContent = patch.detail;
+        }
+      } else {
+        kineticText.morphLabel(dom.detailEl, patch.detail);
+      }
     }
     if (patch.cognitionActive !== undefined) {
       dom.btn.classList.toggle('is-cognition-active', patch.cognitionActive);
@@ -887,19 +902,28 @@ export class VisorFxController {
     const telDetail =
       telemetry.ttfbMs > 0
         ? `${telemetry.ttfbMs}ms · ${telemetry.tokPerSec.toFixed(1)}t/s · ${telemetry.modelVersion.replace('gemini-', 'g')}`
-        : telemetry.sigBytes > 0
-          ? `SIG ${telemetry.sigBytes}B // ${telemetry.sigPreview}`
-          : `${telemetry.modelVersion} · Δ${telemetry.lastDeltaMs}ms`;
+        : telemetry.tokPerSec > 0
+          ? `--ms · ${telemetry.tokPerSec.toFixed(1)}t/s · ${telemetry.modelVersion.replace('gemini-', 'g')}`
+          : telemetry.sigBytes > 0
+            ? `SIG ${telemetry.sigBytes}B // ${telemetry.sigPreview}`
+            : `${telemetry.modelVersion} · Δ${telemetry.lastDeltaMs}ms`;
 
-    const urgentTelChange = telStatus !== this.lastTelStatus && (telStatus === 'UPLINK' || telStatus === 'IDLE' || telStatus === 'ERR');
+    const urgentTelChange =
+      telStatus !== this.lastTelStatus &&
+      (telStatus === 'UPLINK' || telStatus === '200' || telStatus === 'IDLE' || telStatus === 'ERR');
+    const numericTickOnly = telStatus === this.lastTelStatus && this.lastTelStatus !== '';
     if (
       (telStatus !== this.lastTelStatus || telDetail !== this.lastTelDetail) &&
-      (urgentTelChange || nowPerf - this.lastTelNodeUpdatePerf >= 320)
+      (urgentTelChange || nowPerf - this.lastTelNodeUpdatePerf >= 240)
     ) {
       this.lastTelNodeUpdatePerf = nowPerf;
       this.lastTelStatus = telStatus;
       this.lastTelDetail = telDetail;
-      this.setNodeStatus('TELEMETRY', { status: telStatus, detail: telDetail });
+      this.setNodeStatus('TELEMETRY', {
+        status: telStatus,
+        detail: telDetail,
+        instant: numericTickOnly
+      });
     }
 
     // 2. True 3D World-Projected Orbital Layout + Depth Z-Sort + Core Occlusion + Magnetic Brake

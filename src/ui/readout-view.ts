@@ -78,6 +78,15 @@ interface LiveThoughtBlockDom {
   bodyEl: HTMLElement;
 }
 
+interface LiveAgentStepDom {
+  cardEl: HTMLElement;
+  statusEl: HTMLElement;
+  ioEl: HTMLElement;
+  textNode: Text;
+  caretEl: HTMLSpanElement;
+  pendingAppend: string;
+}
+
 const POD_HEADERS: Record<OrbitalNodeId, string> = {
   COGNITION: 'NODE 01 // COGNITION',
   AGENT_OPS: 'NODE 02 // AGENT_OPS',
@@ -205,11 +214,13 @@ export class ReadoutView {
   // Live Append-Only Raw Stream Buffers (batched once per RAF frame)
   private cogStartTime: number | null = null;
   private cogLiveActive = false;
+  private demoThoughtStreamActive = false;
   private blockTimestamps = new Map<number, string>();
   private liveThoughtBlocks: LiveThoughtBlockDom[] = [];
   private stageBeatEmitted = new Set<number>();
   private lastSystemCardHtml = '';
   private liveThoughtTextNode: Text | null = null;
+  private liveThoughtCaretEl: HTMLSpanElement | null = null;
   private pendingThoughtAppend = '';
 
   // Incremental Append-Only Live Code Fence State for 03 // ARTIFACT_BAY & #pod-response
@@ -220,10 +231,23 @@ export class ReadoutView {
   private answerFenceLangBuf = '';
   private liveFenceArtifact: OrbitalArtifact | null = null;
   private liveFenceCodeNode: Text | null = null;
+  private liveFenceCaretEl: HTMLSpanElement | null = null;
   private liveFenceHeaderLangEl: HTMLElement | null = null;
   private pendingArtifactCodeAppend = '';
   private liveAnswerRawNode: Text | null = null;
   private pendingAnswerRawAppend = '';
+
+  // Incremental Agent Ops, Wiretap JSON, and Memory Log Stream Buffers (used by /demo)
+  private liveAgentStepDoms = new Map<string, LiveAgentStepDom>();
+  private liveTelemetryJsonNode: Text | null = null;
+  private liveTelemetryCaretEl: HTMLSpanElement | null = null;
+  private pendingTelemetryJsonAppend = '';
+  private telemetryJsonStreamActive = false;
+  private liveMemoryLogNode: Text | null = null;
+  private liveMemoryCaretEl: HTMLSpanElement | null = null;
+  private pendingMemoryLogAppend = '';
+  private memoryLogStreamActive = false;
+  private directTelemetryEls = new WeakSet<HTMLElement>();
 
   private callbacks: ReadoutCallbacks;
 
@@ -633,6 +657,40 @@ export class ReadoutView {
     });
   }
 
+  private createStreamingCaret(): HTMLSpanElement {
+    const caret = document.createElement('span');
+    caret.className = 'kinetic-caret';
+    caret.textContent = '▍';
+    caret.setAttribute('aria-hidden', 'true');
+    return caret;
+  }
+
+  private setTelemetryValueDirect(el: HTMLElement, val: string): void {
+    if (!this.directTelemetryEls.has(el)) {
+      kineticText.clearElement(el);
+      this.directTelemetryEls.add(el);
+    }
+    if (el.textContent !== val) {
+      el.textContent = val;
+    }
+  }
+
+  public setCognitionRawMode(raw: boolean): void {
+    this.cogRawViewMode = raw;
+    this.cogViewModeBtn.textContent = raw ? 'RAW' : 'STAGES';
+    this.cogViewModeBtn.classList.toggle('is-active', raw);
+  }
+
+  public setArtifactRawMode(raw: boolean): void {
+    this.artifactRawMode = raw;
+    this.artifactModeBtn.textContent = raw ? 'SOURCE' : 'RENDER';
+    this.artifactModeBtn.classList.toggle('is-active', raw);
+  }
+
+  public setDemoThoughtStreaming(active: boolean): void {
+    this.demoThoughtStreamActive = active;
+  }
+
   public syncThinkDepthHighlight(level: ThinkingLevel): void {
     document.querySelectorAll<HTMLButtonElement>('[data-pod-think]').forEach((btn) => {
       btn.classList.toggle('is-active', btn.dataset.podThink === level);
@@ -780,12 +838,14 @@ export class ReadoutView {
         nodeId === 'ARTIFACT_BAY' &&
         this.currentArtifacts.length > 0 &&
         !this.inAnswerFence &&
+        !this.liveFenceArtifact &&
         kineticText.isDone(this.artifactViewerEl)
       ) {
         this.renderArtifactBay(true, true);
       } else if (
         nodeId === 'AGENT_OPS' &&
         this.currentAgentSteps.length > 0 &&
+        this.liveAgentStepDoms.size === 0 &&
         kineticText.isDone(this.agentStepsListEl)
       ) {
         this.renderAgentSteps(true);
@@ -817,6 +877,7 @@ export class ReadoutView {
 
     switch (nodeId) {
       case 'MEMORY': {
+        if (this.memoryLogStreamActive || this.liveMemoryLogNode) break;
         this.podMemoryLiveLogEl.hidden = false;
         kineticText.streamText(this.podMemoryLiveLogEl, normalized, {
           showCaret: true,
@@ -828,6 +889,7 @@ export class ReadoutView {
         break;
       }
       case 'TELEMETRY': {
+        if (this.telemetryJsonStreamActive || this.liveTelemetryJsonNode) break;
         kineticText.streamText(this.podInlineWiretapJsonEl, normalized, {
           showCaret: true,
           profile: 'telemetry',
@@ -838,7 +900,7 @@ export class ReadoutView {
         break;
       }
       case 'AGENT_OPS': {
-        if (this.currentAgentSteps.length === 0) {
+        if (this.currentAgentSteps.length === 0 && this.liveAgentStepDoms.size === 0) {
           kineticText.streamText(this.agentStepsListEl, normalized, {
             showCaret: true,
             profile: 'telemetry',
@@ -850,7 +912,7 @@ export class ReadoutView {
         break;
       }
       case 'ARTIFACT_BAY': {
-        if (this.currentArtifacts.length === 0 && !this.inAnswerFence) {
+        if (this.currentArtifacts.length === 0 && !this.inAnswerFence && !this.liveFenceArtifact) {
           this.artifactEmptyDeckEl.hidden = true;
           kineticText.streamText(this.artifactViewerEl, normalized, {
             showCaret: true,
@@ -887,7 +949,7 @@ export class ReadoutView {
   public isPaneStreamDone(nodeId: OrbitalNodeId): boolean {
     switch (nodeId) {
       case 'COGNITION': {
-        if (this.pendingThoughtAppend.length > 0) return false;
+        if (this.demoThoughtStreamActive || this.pendingThoughtAppend.length > 0) return false;
         if (!kineticText.isDone(this.cognitionEl)) return false;
         for (const blk of this.liveThoughtBlocks) {
           if (!kineticText.isDone(blk.bodyEl)) return false;
@@ -895,13 +957,22 @@ export class ReadoutView {
         return true;
       }
       case 'MEMORY':
+        if (this.memoryLogStreamActive || this.pendingMemoryLogAppend.length > 0) return false;
         return this.podMemoryLiveLogEl.hidden || kineticText.isDone(this.podMemoryLiveLogEl);
       case 'AGENT_OPS':
-        return kineticText.isDone(this.agentStepsListEl);
+        return this.liveAgentStepDoms.size === 0 && kineticText.isDone(this.agentStepsListEl);
       case 'ARTIFACT_BAY':
-        return kineticText.isDone(this.artifactViewerEl);
+        return (
+          this.liveFenceArtifact === null &&
+          !this.pendingArtifactCodeAppend &&
+          kineticText.isDone(this.artifactViewerEl)
+        );
       case 'TELEMETRY':
-        return kineticText.isDone(this.podInlineWiretapJsonEl);
+        return (
+          !this.telemetryJsonStreamActive &&
+          !this.pendingTelemetryJsonAppend &&
+          kineticText.isDone(this.podInlineWiretapJsonEl)
+        );
     }
   }
 
@@ -969,6 +1040,7 @@ export class ReadoutView {
   }
 
   public resetTurnAgentAndArtifacts(): void {
+    this.abortIncrementalStreams();
     this.currentAgentSteps = [];
     this.renderAgentSteps(false);
     this.answerCarry = '';
@@ -977,12 +1049,63 @@ export class ReadoutView {
     this.answerFenceLangBuf = '';
     this.liveFenceArtifact = null;
     this.liveFenceCodeNode = null;
+    this.liveFenceCaretEl = null;
     this.liveFenceHeaderLangEl = null;
     this.pendingArtifactCodeAppend = '';
     this.liveAnswerRawNode = null;
     this.pendingAnswerRawAppend = '';
     this.podMemoryLiveLogEl.hidden = true;
     kineticText.clearElement(this.podMemoryLiveLogEl);
+  }
+
+  public abortIncrementalStreams(): void {
+    this.demoThoughtStreamActive = false;
+    this.cogLiveActive = false;
+    this.podEl.classList.remove('is-thinking-live');
+    this.pendingThoughtAppend = '';
+    this.liveThoughtTextNode = null;
+    this.liveThoughtCaretEl?.remove();
+    this.liveThoughtCaretEl = null;
+
+    this.pendingArtifactCodeAppend = '';
+    this.liveFenceCaretEl?.remove();
+    this.liveFenceCaretEl = null;
+    if (this.liveFenceArtifact) {
+      const art = this.liveFenceArtifact;
+      art.lines = art.content ? art.content.split('\n').length : 0;
+      art.bytes = new TextEncoder().encode(art.content).length;
+      if (this.liveFenceHeaderLangEl) {
+        this.liveFenceHeaderLangEl.textContent = `RAW SOURCE // ${art.language.toUpperCase()} // ${art.lines}L`;
+      }
+      this.liveFenceArtifact = null;
+      this.liveFenceCodeNode = null;
+      this.liveFenceHeaderLangEl = null;
+    }
+
+    for (const dom of this.liveAgentStepDoms.values()) {
+      if (dom.pendingAppend) {
+        dom.textNode.appendData(dom.pendingAppend);
+        dom.pendingAppend = '';
+      }
+      dom.caretEl.remove();
+      dom.cardEl.classList.remove('is-running');
+      if (dom.statusEl.textContent === 'RUNNING' || dom.statusEl.textContent === 'EXEC...') {
+        dom.statusEl.textContent = 'ABORTED';
+      }
+    }
+    this.liveAgentStepDoms.clear();
+
+    this.telemetryJsonStreamActive = false;
+    this.pendingTelemetryJsonAppend = '';
+    this.liveTelemetryJsonNode = null;
+    this.liveTelemetryCaretEl?.remove();
+    this.liveTelemetryCaretEl = null;
+
+    this.memoryLogStreamActive = false;
+    this.pendingMemoryLogAppend = '';
+    this.liveMemoryLogNode = null;
+    this.liveMemoryCaretEl?.remove();
+    this.liveMemoryCaretEl = null;
   }
 
   public getActiveTurnArtifacts(): OrbitalArtifact[] {
@@ -1070,17 +1193,196 @@ export class ReadoutView {
     this.agentAutoScroll.scheduleScroll();
   }
 
-  /**
-   * Stages artifact into NODE 03 // ARTIFACT_BAY without auto-opening Inspector Pod
-   */
-  public stageArtifact(artifact: OrbitalArtifact): void {
+  public beginIncrementalAgentStep(trace: AgentStepTrace): void {
+    if (this.currentAgentSteps.length === 0) {
+      kineticText.clearElement(this.agentStepsListEl);
+    }
+    this.currentAgentSteps.push(trace);
+
+    const card = document.createElement('div');
+    card.className = 'agent-step-card is-running';
+
+    const head = document.createElement('div');
+    head.className = 'agent-step-card__head';
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = `STEP ${trace.step} // ${trace.toolName}`;
+    const statusSpan = document.createElement('span');
+    statusSpan.textContent = 'RUNNING';
+    head.append(titleSpan, statusSpan);
+
+    const io = document.createElement('div');
+    io.className = 'agent-step-card__io';
+    const textNode = document.createTextNode('');
+    const caretEl = this.createStreamingCaret();
+    io.append(textNode, caretEl);
+
+    card.append(head, io);
+    this.agentStepsListEl.appendChild(card);
+
+    this.liveAgentStepDoms.set(trace.id, {
+      cardEl: card,
+      statusEl: statusSpan,
+      ioEl: io,
+      textNode,
+      caretEl,
+      pendingAppend: ''
+    });
+
+    if (this.openNodeId === 'AGENT_OPS') {
+      this.setTelemetryValueDirect(this.podNodeBadgeEl, `${this.currentAgentSteps.length} OPS`);
+    }
+    this.agentAutoScroll.scheduleScroll();
+  }
+
+  public appendIncrementalAgentStepText(callId: string, chunk: string): void {
+    if (!chunk) return;
+    const dom = this.liveAgentStepDoms.get(callId);
+    if (!dom) return;
+    dom.pendingAppend += chunk;
+  }
+
+  public markIncrementalAgentStepExecPause(callId: string, statusLabel = 'EXEC...'): void {
+    const dom = this.liveAgentStepDoms.get(callId);
+    if (!dom) return;
+    if (dom.pendingAppend) {
+      dom.textNode.appendData(dom.pendingAppend);
+      dom.pendingAppend = '';
+      dom.ioEl.scrollTop = dom.ioEl.scrollHeight;
+    }
+    dom.statusEl.textContent = statusLabel;
+  }
+
+  public completeIncrementalAgentStep(
+    callId: string,
+    result: Record<string, unknown>,
+    durationMs: number,
+    isErr = false
+  ): void {
+    const dom = this.liveAgentStepDoms.get(callId);
+    if (dom) {
+      if (dom.pendingAppend) {
+        dom.textNode.appendData(dom.pendingAppend);
+        dom.pendingAppend = '';
+        dom.ioEl.scrollTop = dom.ioEl.scrollHeight;
+      }
+      dom.caretEl.remove();
+      dom.cardEl.classList.remove('is-running');
+      dom.statusEl.textContent = `${durationMs}ms · ${isErr ? 'ERR' : 'DONE'}`;
+      this.liveAgentStepDoms.delete(callId);
+    }
+
+    const found = this.currentAgentSteps.find((s) => s.id === callId);
+    if (found) {
+      found.result = result;
+      found.durationMs = durationMs;
+      found.status = isErr ? 'ERR' : 'DONE';
+    }
+    this.agentAutoScroll.scheduleScroll();
+  }
+
+  public stageArtifact(
+    artifact: OrbitalArtifact,
+    opts: { select?: boolean; preserveScroll?: boolean } = {}
+  ): void {
+    const shouldSelect = opts.select ?? true;
     this.currentArtifacts.push(artifact);
-    this.selectedArtifactId = artifact.id;
-    this.liveFenceCodeNode = null;
-    this.liveFenceHeaderLangEl = null;
-    this.renderArtifactBay(this.openNodeId === 'ARTIFACT_BAY', true);
+    if (shouldSelect) {
+      this.selectedArtifactId = artifact.id;
+      this.liveFenceCodeNode = null;
+      this.liveFenceCaretEl?.remove();
+      this.liveFenceCaretEl = null;
+      this.liveFenceHeaderLangEl = null;
+      this.renderArtifactBay(this.openNodeId === 'ARTIFACT_BAY', !opts.preserveScroll);
+    } else {
+      const idx = this.currentArtifacts.length - 1;
+      this.artifactEmptyDeckEl.hidden = true;
+      const tab = document.createElement('button');
+      tab.type = 'button';
+      tab.className = 'artifact-tab';
+      tab.textContent = `[${idx + 1}] ${artifact.title}`;
+      tab.title = artifact.title;
+      tab.addEventListener('click', () => {
+        audioEngine.playClickPulse();
+        this.selectedArtifactId = artifact.id;
+        this.renderArtifactBay(true, true);
+      });
+      this.artifactTabsEl.appendChild(tab);
+    }
     if (this.openNodeId === 'ARTIFACT_BAY') {
       kineticText.morphLabel(this.podNodeBadgeEl, `${this.currentArtifacts.length} READY`);
+    }
+    this.callbacks.onArtifactStaged?.([...this.currentArtifacts]);
+  }
+
+  public beginIncrementalArtifact(meta: {
+    id?: string;
+    title: string;
+    kind: OrbitalArtifact['kind'];
+    language: string;
+  }): OrbitalArtifact {
+    const cleanLang = (meta.language || 'code').replace(/[^a-zA-Z0-9_+-]/g, '') || 'code';
+    const art: OrbitalArtifact = {
+      id: meta.id ?? `art_live_${Date.now()}_${this.currentArtifacts.length}`,
+      title: meta.title,
+      kind: meta.kind,
+      language: cleanLang,
+      content: '',
+      renderedHtml: '',
+      lines: 0,
+      bytes: 0,
+      createdAt: Date.now()
+    };
+    this.liveFenceArtifact = art;
+    this.pendingArtifactCodeAppend = '';
+    this.currentArtifacts.push(art);
+    this.selectedArtifactId = art.id;
+    this.artifactTabsEl.replaceChildren();
+    this.artifactEmptyDeckEl.hidden = true;
+
+    this.currentArtifacts.forEach((a, idx) => {
+      const tab = document.createElement('button');
+      tab.type = 'button';
+      tab.className = `artifact-tab${a.id === art.id ? ' is-active' : ''}`;
+      tab.textContent = `[${idx + 1}] ${a.title}`;
+      tab.title = a.title;
+      tab.addEventListener('click', () => {
+        audioEngine.playClickPulse();
+        this.selectedArtifactId = a.id;
+        this.renderArtifactBay(true, true);
+      });
+      this.artifactTabsEl.appendChild(tab);
+    });
+
+    this.artifactAutoScroll.resume(false);
+    if (this.artifactRawMode) {
+      this.liveFenceCodeNode = this.mountRawCodeArtifactDom(cleanLang, '', true);
+    } else {
+      this.liveFenceCodeNode = null;
+      this.liveFenceCaretEl = null;
+      this.liveFenceHeaderLangEl = null;
+    }
+    this.setTelemetryValueDirect(
+      this.artifactMetaEl,
+      `${art.kind} // ${cleanLang.toUpperCase()} · STREAMING`
+    );
+    if (this.openNodeId === 'ARTIFACT_BAY') {
+      this.setTelemetryValueDirect(this.podNodeBadgeEl, `${this.currentArtifacts.length} LIVE`);
+    }
+    this.callbacks.onArtifactStaged?.([...this.currentArtifacts]);
+    return art;
+  }
+
+  public appendArtifactChunk(chunk: string): void {
+    if (!chunk || !this.liveFenceArtifact) return;
+    this.liveFenceArtifact.content += chunk;
+    this.pendingArtifactCodeAppend += chunk;
+  }
+
+  public finishIncrementalArtifact(): void {
+    this.flushPendingArtifactAppend();
+    this.finishLiveFenceArtifact();
+    if (this.openNodeId === 'ARTIFACT_BAY') {
+      this.setTelemetryValueDirect(this.podNodeBadgeEl, `${this.currentArtifacts.length} READY`);
     }
     this.callbacks.onArtifactStaged?.([...this.currentArtifacts]);
   }
@@ -1092,8 +1394,13 @@ export class ReadoutView {
     );
   }
 
-  private mountRawCodeArtifactDom(language: string, initialContent: string): Text {
+  private mountRawCodeArtifactDom(
+    language: string,
+    initialContent: string,
+    showCaret = false
+  ): Text {
     kineticText.clearElement(this.artifactViewerEl);
+    this.liveFenceCaretEl = null;
 
     const block = document.createElement('div');
     block.className = 'hud-codeblock';
@@ -1119,6 +1426,11 @@ export class ReadoutView {
     const code = document.createElement('code');
     const textNode = document.createTextNode(initialContent);
     code.appendChild(textNode);
+    if (showCaret) {
+      const caret = this.createStreamingCaret();
+      code.appendChild(caret);
+      this.liveFenceCaretEl = caret;
+    }
     pre.appendChild(code);
 
     block.append(bar, pre);
@@ -1169,8 +1481,9 @@ export class ReadoutView {
     kineticText.morphLabel(this.artifactMetaEl, meta);
 
     if (this.artifactRawMode) {
-      const codeNode = this.mountRawCodeArtifactDom(active.language, active.content);
-      if (this.liveFenceArtifact && active.id === this.liveFenceArtifact.id) {
+      const isLiveActive = Boolean(this.liveFenceArtifact && active.id === this.liveFenceArtifact.id);
+      const codeNode = this.mountRawCodeArtifactDom(active.language, active.content, isLiveActive);
+      if (isLiveActive) {
         this.liveFenceCodeNode = codeNode;
       } else {
         this.liveFenceCodeNode = null;
@@ -1356,11 +1669,17 @@ export class ReadoutView {
   private renderRawThoughtDirect(rawText: string, appendMode: boolean): void {
     kineticText.clearElement(this.cognitionEl);
     this.liveThoughtBlocks = [];
+    this.liveThoughtCaretEl = null;
     this.cognitionEl.classList.remove('is-synthetic');
     const pre = document.createElement('pre');
     pre.className = 'thought-raw-stream';
     const textNode = document.createTextNode(rawText);
     pre.appendChild(textNode);
+    if (appendMode) {
+      const caret = this.createStreamingCaret();
+      pre.appendChild(caret);
+      this.liveThoughtCaretEl = caret;
+    }
     this.cognitionEl.appendChild(pre);
     this.liveThoughtTextNode = appendMode ? textNode : null;
     this.pendingThoughtAppend = '';
@@ -1403,9 +1722,10 @@ export class ReadoutView {
 
     this.artifactAutoScroll.resume(false);
     if (this.artifactRawMode) {
-      this.liveFenceCodeNode = this.mountRawCodeArtifactDom(cleanLang, '');
+      this.liveFenceCodeNode = this.mountRawCodeArtifactDom(cleanLang, '', true);
     } else {
       this.liveFenceCodeNode = null;
+      this.liveFenceCaretEl = null;
       this.liveFenceHeaderLangEl = null;
     }
     this.artifactMetaEl.textContent = `${art.kind} // ${cleanLang.toUpperCase()} · STREAMING`;
@@ -1422,6 +1742,8 @@ export class ReadoutView {
     art.content = art.content.replace(/\n$/, '');
     art.lines = art.content ? art.content.split('\n').length : 0;
     art.bytes = new TextEncoder().encode(art.content).length;
+    this.liveFenceCaretEl?.remove();
+    this.liveFenceCaretEl = null;
     if (!this.artifactRawMode) {
       art.renderedHtml = renderArtifactSafe('CODE', art.language, art.content);
       if (this.selectedArtifactId === art.id) {
@@ -1431,9 +1753,10 @@ export class ReadoutView {
       this.liveFenceHeaderLangEl.textContent = `RAW SOURCE // ${art.language.toUpperCase()} // ${art.lines}L`;
     }
     if (this.selectedArtifactId === art.id) {
-      this.artifactMetaEl.textContent = `${art.kind} // ${art.language.toUpperCase()} · ${art.lines}L · ${(
-        art.bytes / 1024
-      ).toFixed(1)}KB`;
+      this.setTelemetryValueDirect(
+        this.artifactMetaEl,
+        `${art.kind} // ${art.language.toUpperCase()} · ${art.lines}L · ${(art.bytes / 1024).toFixed(1)}KB`
+      );
     }
     this.liveFenceArtifact = null;
     this.liveFenceCodeNode = null;
@@ -1586,7 +1909,7 @@ export class ReadoutView {
   }
 
   /**
-   * Flushes batched append-only deltas once per RAF frame across COGNITION, ARTIFACT_BAY, and live MEMORY.
+   * Flushes batched append-only deltas once per RAF frame across COGNITION, AGENT_OPS, ARTIFACT_BAY, TELEMETRY, and MEMORY.
    */
   public flushRawStreams(): void {
     if (this.pendingThoughtAppend && this.cogRawViewMode) {
@@ -1601,6 +1924,39 @@ export class ReadoutView {
     }
 
     this.flushPendingArtifactAppend();
+
+    if (this.liveAgentStepDoms.size > 0) {
+      let stepUpdated = false;
+      for (const dom of this.liveAgentStepDoms.values()) {
+        if (dom.pendingAppend) {
+          dom.textNode.appendData(dom.pendingAppend);
+          dom.pendingAppend = '';
+          dom.ioEl.scrollTop = dom.ioEl.scrollHeight;
+          stepUpdated = true;
+        }
+      }
+      if (stepUpdated) {
+        this.agentAutoScroll.scheduleScroll();
+      }
+    }
+
+    if (this.pendingTelemetryJsonAppend && this.telemetryJsonStreamActive) {
+      const chunk = this.pendingTelemetryJsonAppend;
+      this.pendingTelemetryJsonAppend = '';
+      if (this.liveTelemetryJsonNode && this.liveTelemetryJsonNode.isConnected) {
+        this.liveTelemetryJsonNode.appendData(chunk);
+        this.wireJsonAutoScroll.scheduleScroll();
+      }
+    }
+
+    if (this.pendingMemoryLogAppend && this.memoryLogStreamActive) {
+      const chunk = this.pendingMemoryLogAppend;
+      this.pendingMemoryLogAppend = '';
+      if (this.liveMemoryLogNode && this.liveMemoryLogNode.isConnected) {
+        this.liveMemoryLogNode.appendData(chunk);
+        this.memoryLogAutoScroll.scheduleScroll();
+      }
+    }
 
     if (this.pendingAnswerRawAppend && this.activeTurnId === null) {
       const chunk = this.pendingAnswerRawAppend;
@@ -1618,6 +1974,87 @@ export class ReadoutView {
       }
       this.memoryScrollAutoScroll.scheduleScroll();
     }
+  }
+
+  public beginTelemetryJsonStream(initialPrefix = ''): void {
+    this.telemetryJsonStreamActive = true;
+    this.pendingTelemetryJsonAppend = '';
+    kineticText.clearElement(this.podInlineWiretapJsonEl);
+    this.wireJsonAutoScroll.resume(false);
+    const node = document.createTextNode(initialPrefix);
+    const caret = this.createStreamingCaret();
+    this.podInlineWiretapJsonEl.append(node, caret);
+    this.liveTelemetryJsonNode = node;
+    this.liveTelemetryCaretEl = caret;
+  }
+
+  public appendTelemetryJsonChunk(chunk: string): void {
+    if (!chunk || !this.telemetryJsonStreamActive) return;
+    this.pendingTelemetryJsonAppend += chunk;
+  }
+
+  public finishTelemetryJsonStream(): void {
+    if (this.pendingTelemetryJsonAppend && this.liveTelemetryJsonNode?.isConnected) {
+      this.liveTelemetryJsonNode.appendData(this.pendingTelemetryJsonAppend);
+      this.pendingTelemetryJsonAppend = '';
+      this.wireJsonAutoScroll.scheduleScroll();
+    }
+    this.telemetryJsonStreamActive = false;
+    this.liveTelemetryCaretEl?.remove();
+    this.liveTelemetryCaretEl = null;
+    this.liveTelemetryJsonNode = null;
+  }
+
+  public beginMemoryLiveStream(initialPrefix = ''): void {
+    this.memoryLogStreamActive = true;
+    this.pendingMemoryLogAppend = '';
+    this.podMemoryLiveLogEl.hidden = false;
+    kineticText.clearElement(this.podMemoryLiveLogEl);
+    this.memoryLogAutoScroll.resume(false);
+    const node = document.createTextNode(initialPrefix);
+    const caret = this.createStreamingCaret();
+    this.podMemoryLiveLogEl.append(node, caret);
+    this.liveMemoryLogNode = node;
+    this.liveMemoryCaretEl = caret;
+  }
+
+  public appendMemoryLiveChunk(chunk: string): void {
+    if (!chunk || !this.memoryLogStreamActive) return;
+    this.pendingMemoryLogAppend += chunk;
+  }
+
+  public finishMemoryLiveStream(): void {
+    if (this.pendingMemoryLogAppend && this.liveMemoryLogNode?.isConnected) {
+      this.liveMemoryLogNode.appendData(this.pendingMemoryLogAppend);
+      this.pendingMemoryLogAppend = '';
+      this.memoryLogAutoScroll.scheduleScroll();
+    }
+    this.memoryLogStreamActive = false;
+    this.liveMemoryCaretEl?.remove();
+    this.liveMemoryCaretEl = null;
+    this.liveMemoryLogNode = null;
+  }
+
+  public setDemoMemoryDossierRecap(
+    seqLabel: string,
+    metaLabel: string,
+    directive: string,
+    summaryMarkdown: string
+  ): void {
+    this.setTelemetryValueDirect(this.seqTitleEl, seqLabel);
+    this.setTelemetryValueDirect(this.seqMetaEl, metaLabel);
+    kineticText.clearElement(this.directiveEl);
+    this.directiveEl.textContent = directive;
+    this.mediaStripEl.replaceChildren();
+    kineticText.clearElement(this.responseEl);
+    kineticText.revealRichHtml(
+      this.responseEl,
+      renderArtifactSafe('DOCUMENT', 'markdown', summaryMarkdown),
+      {
+        showCaret: false,
+        onProgress: () => this.memoryScrollAutoScroll.scheduleScroll()
+      }
+    );
   }
 
   public beginLiveTurn(seq: number, userText: string): LiveTurnHandle {
@@ -1710,12 +2147,15 @@ export class ReadoutView {
     const prevSnapshot = this.lastThoughtSnapshot;
     const unchanged = fullThoughtText.trim() === prevSnapshot.trim();
     this.lastThoughtSnapshot = fullThoughtText;
+    this.demoThoughtStreamActive = false;
     this.cogLiveActive = false;
     this.podEl.classList.remove('is-thinking-live');
     kineticText.morphLabel(this.cognitionBadgeEl, isSynthetic ? 'SYNTHETIC' : 'LOCKED');
 
     if (this.cogRawViewMode) {
       this.flushRawStreams();
+      this.liveThoughtCaretEl?.remove();
+      this.liveThoughtCaretEl = null;
       if (!isSynthetic) {
         this.cognitionEl.classList.remove('is-synthetic');
       } else {
@@ -1918,7 +2358,7 @@ export class ReadoutView {
     exposure: number;
     bloomThreshold: number;
   }): void {
-    kineticText.morphLabel(
+    this.setTelemetryValueDirect(
       this.podTelHttpEl,
       params.httpStatus === -1
         ? 'PENDING'
@@ -1926,21 +2366,24 @@ export class ReadoutView {
           ? `HTTP ${params.httpStatus}`
           : 'IDLE'
     );
-    kineticText.morphLabel(
+    this.setTelemetryValueDirect(
       this.podTelTtfbEl,
       `${params.ttfbMs > 0 ? `${params.ttfbMs}ms` : '--ms'} · ${params.tokPerSec.toFixed(1)} t/s`
     );
-    kineticText.morphLabel(
+    this.setTelemetryValueDirect(
       this.podTelTokensEl,
       `${params.promptTokens} / ${params.thoughtsTokens} / ${params.outputTokens}`
     );
-    kineticText.morphLabel(
+    this.setTelemetryValueDirect(
       this.podTelGlEl,
       `EXP ${params.exposure.toFixed(2)} · THR ${params.bloomThreshold.toFixed(2)}`
     );
   }
 
-  public pushPodWiretapPreview(pkt: WiretapPacket): void {
+  public pushPodWiretapPreview(
+    pkt: WiretapPacket,
+    opts: { skipJsonReplace?: boolean } = {}
+  ): void {
     if (this.podWiretapPreviewEl.querySelector('.cognition-empty')) {
       this.podWiretapPreviewEl.replaceChildren();
     }
@@ -1975,7 +2418,11 @@ export class ReadoutView {
       removed?.remove();
     }
     this.wirePreviewAutoScroll.scheduleScroll();
-    if (this.podSelectedWireId === null || pkt.dir === 'TX' || pkt.kind === 'ERR') {
+    if (
+      !opts.skipJsonReplace &&
+      !this.telemetryJsonStreamActive &&
+      (this.podSelectedWireId === null || pkt.dir === 'TX' || pkt.kind === 'ERR')
+    ) {
       this.podSelectedWireId = pkt.id;
       if (this.selectedPodWireRowEl && this.selectedPodWireRowEl !== row) {
         this.selectedPodWireRowEl.classList.remove('is-selected');

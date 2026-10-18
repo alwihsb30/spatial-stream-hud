@@ -445,14 +445,17 @@ export class WingsController {
 
     const now = performance.now();
     const elapsed = now - this.lastTickerMorphPerf;
-    if (urgent || elapsed >= 280) {
+    if (urgent || elapsed >= 120) {
       this.lastTickerMorphPerf = now;
       this.pendingTickerText = null;
       if (this.pendingTickerTimer !== null) {
         window.clearTimeout(this.pendingTickerTimer);
         this.pendingTickerTimer = null;
       }
-      kineticText.morphLabel(this.liveTickerEl, text);
+      kineticText.clearElement(this.liveTickerEl);
+      if (this.liveTickerEl.textContent !== text) {
+        this.liveTickerEl.textContent = text;
+      }
     } else {
       this.pendingTickerText = text;
       if (this.pendingTickerTimer === null) {
@@ -462,9 +465,12 @@ export class WingsController {
             const next = this.pendingTickerText;
             this.pendingTickerText = null;
             this.lastTickerMorphPerf = performance.now();
-            kineticText.morphLabel(this.liveTickerEl, next);
+            kineticText.clearElement(this.liveTickerEl);
+            if (this.liveTickerEl.textContent !== next) {
+              this.liveTickerEl.textContent = next;
+            }
           }
-        }, Math.max(40, 280 - elapsed));
+        }, Math.max(30, 120 - elapsed));
       }
     }
   }
@@ -473,15 +479,26 @@ export class WingsController {
     if (m.status !== undefined) {
       const httpStr =
         m.status === -1 ? 'PENDING' : m.status === 0 ? 'NET_ERR' : `HTTP ${m.status}`;
-      kineticText.morphLabel(this.metricHttpEl, httpStr);
+      kineticText.clearElement(this.metricHttpEl);
+      if (this.metricHttpEl.textContent !== httpStr) {
+        this.metricHttpEl.textContent = httpStr;
+      }
     }
     if (m.ttfbMs !== undefined) {
       this.lastTtfb = m.ttfbMs;
-      kineticText.morphLabel(this.metricTtfbEl, `${m.ttfbMs} ms`);
+      const ttfbText = m.ttfbMs > 0 ? `${m.ttfbMs} ms` : '-- ms';
+      kineticText.clearElement(this.metricTtfbEl);
+      if (this.metricTtfbEl.textContent !== ttfbText) {
+        this.metricTtfbEl.textContent = ttfbText;
+      }
     }
     if (m.tokPerSec !== undefined) {
       this.lastTps = m.tokPerSec;
-      kineticText.morphLabel(this.metricTpsEl, `${m.tokPerSec.toFixed(1)} tok/s`);
+      const tpsText = `${m.tokPerSec.toFixed(1)} tok/s`;
+      kineticText.clearElement(this.metricTpsEl);
+      if (this.metricTpsEl.textContent !== tpsText) {
+        this.metricTpsEl.textContent = tpsText;
+      }
     }
     if (m.protocolUsed) {
       kineticText.morphLabel(this.metricProtoEl, m.protocolUsed);
