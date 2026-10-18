@@ -288,13 +288,13 @@ export class ReadoutView {
     this.timelineNodesEl = document.getElementById('timeline-nodes')!;
     this.standbyBtn = document.getElementById('btn-standby-view') as HTMLButtonElement;
 
-    this.cognitionAutoScroll = new SmartAutoFollow(this.cognitionEl, 32);
-    this.agentAutoScroll = new SmartAutoFollow(this.agentStepsListEl, 32);
-    this.artifactAutoScroll = new SmartAutoFollow(this.artifactViewerEl, 32);
-    this.memoryLogAutoScroll = new SmartAutoFollow(this.podMemoryLiveLogEl, 24);
-    this.memoryScrollAutoScroll = new SmartAutoFollow(this.podScrollEl, 32);
-    this.wirePreviewAutoScroll = new SmartAutoFollow(this.podWiretapPreviewEl, 24);
-    this.wireJsonAutoScroll = new SmartAutoFollow(this.podInlineWiretapJsonEl, 24);
+    this.cognitionAutoScroll = new SmartAutoFollow(this.cognitionEl, 28);
+    this.agentAutoScroll = new SmartAutoFollow(this.agentStepsListEl, 28);
+    this.artifactAutoScroll = new SmartAutoFollow(this.artifactViewerEl, 28);
+    this.memoryLogAutoScroll = new SmartAutoFollow(this.podMemoryLiveLogEl, 28);
+    this.memoryScrollAutoScroll = new SmartAutoFollow(this.podScrollEl, 28);
+    this.wirePreviewAutoScroll = new SmartAutoFollow(this.podWiretapPreviewEl, 28);
+    this.wireJsonAutoScroll = new SmartAutoFollow(this.podInlineWiretapJsonEl, 28);
 
     this.initSynapseNetwork();
     this.bindEvents();

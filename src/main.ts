@@ -151,6 +151,9 @@ class AegisApp {
   private moodPill = document.getElementById('mood-pill')!;
   private cmdStatusLeft = document.getElementById('cmd-status-left')!;
   private cmdStatusRight = document.getElementById('cmd-status-right')!;
+  private voiceToast = document.getElementById('voice-toast')!;
+  private voiceBasePrefix = '';
+  private voiceToastTimer: number | null = null;
 
   private vaultModal = document.getElementById('vault-modal')!;
   private vaultInput = document.getElementById('vault-key-input') as HTMLInputElement;
@@ -699,6 +702,21 @@ class AegisApp {
         if (!this.activeRequestId && !this.director.isManualOverride()) {
           this.director.returnToIdle();
         }
+      } else if (
+        this.presentationActive &&
+        this.speechGateOpen &&
+        !this.activeRequestId &&
+        !this.corePulse.isActive() &&
+        !audioEngine.hasPendingOrActiveSpeech()
+      ) {
+        this.presentationActive = false;
+        this.demoActive = false;
+        if (this.state === 'SYNTHESIS_STREAM' || this.state === 'COGNITION_STREAM') {
+          this.setState('STANDBY');
+        }
+        if (!this.director.isManualOverride()) {
+          this.director.returnToIdle();
+        }
       }
 
       const combinedVocalPulse = Math.max(vocal.pulse, pulseSnap.syntheticPulse);
@@ -960,10 +978,13 @@ class AegisApp {
     window.addEventListener(
       'wheel',
       (e) => {
-        const target = e.target as HTMLElement | null;
+        const targetEl =
+          e.target instanceof Element
+            ? e.target
+            : ((e.target as Node | null)?.parentElement ?? null);
         if (
-          target?.closest(
-            '#orbital-inspector-pod, .proj-scroll, .cognition-stream, .artifact-viewer, .agent-steps-list, .pod-memory-turns, .pod-memory-live-log, .pod-system-card, .pod-wiretap-preview, .pod-inline-json, .timeline-nodes, #timeline-rail, #command-crosshair, #command-bar, #command-input, .hud-drawer, .hud-drawer__body, .wiretap-list, .wiretap-inspector, .stack-list, .hud-modal, #slash-popover'
+          targetEl?.closest(
+            '#orbital-inspector-pod, .hud-drawer, #command-crosshair, #command-bar, .timeline-nodes, #timeline-rail, .proj-scroll, .cognition-stream, .artifact-viewer, .agent-steps-list, .pod-memory-turns, .pod-memory-live-log, .pod-system-card, .pod-wiretap-preview, .pod-inline-json, #command-input, .hud-drawer__body, .wiretap-list, .wiretap-inspector, .stack-list, .hud-modal, #slash-popover'
           )
         ) {
           return;
@@ -1126,21 +1147,52 @@ class AegisApp {
     const micBtn = document.getElementById('btn-voice-in')!;
     micBtn.addEventListener('click', () => {
       audioEngine.playClickPulse();
+      if (!audioEngine.isVoiceActive()) {
+        this.voiceBasePrefix = this.commandInput.value.trim();
+        this.hideVoiceToast();
+      }
       void audioEngine.startVoiceInput({
-        onTranscript: (text, isFinal) => {
-          if (isFinal) {
-            const sep = this.commandInput.value.trim() ? ' ' : '';
-            this.commandInput.value = `${this.commandInput.value.trim()}${sep}${text}`;
-            this.resizeCommandInput();
-            this.updateTxStatus();
-          } else {
-            this.cmdStatusLeft.textContent = `VOICE_RX // ${text.slice(-46)}`;
+        onTranscript: ({ committed, interim }) => {
+          const combined = [this.voiceBasePrefix, committed, interim].filter(Boolean).join(' ');
+          this.commandInput.value = combined;
+          this.resizeCommandInput();
+          this.updateTxStatus();
+          if (this.state === 'STANDBY' || this.state === 'ARMED_INPUT') {
+            this.setState(combined.trim() ? 'ARMED_INPUT' : 'STANDBY');
           }
         },
-        onStatus: (status, active) => {
+        onStatus: (status, active, isError) => {
           this.cmdStatusLeft.textContent = status;
+          this.cmdStatusLeft.classList.toggle('is-error', Boolean(isError));
           micBtn.classList.toggle('is-cognition-active', active);
+          micBtn.classList.toggle('is-voice-error', Boolean(isError));
           micBtn.textContent = active ? 'MIC:LIVE' : 'MIC';
+          if (isError) {
+            this.showVoiceToast(status, true);
+          } else if (active) {
+            this.hideVoiceToast();
+          }
+        },
+        onComplete: (finalText, hadError) => {
+          if (finalText) {
+            const combined = [this.voiceBasePrefix, finalText].filter(Boolean).join(' ');
+            this.commandInput.value = combined;
+            this.resizeCommandInput();
+            this.updateTxStatus();
+            if (this.state === 'STANDBY' || this.state === 'ARMED_INPUT') {
+              this.setState('ARMED_INPUT');
+            }
+            this.commandInput.focus();
+            const len = this.commandInput.value.length;
+            this.commandInput.setSelectionRange(len, len);
+          } else if (!hadError) {
+            this.commandInput.value = this.voiceBasePrefix;
+            this.resizeCommandInput();
+            this.updateTxStatus();
+            if (this.state === 'STANDBY' || this.state === 'ARMED_INPUT') {
+              this.setState(this.commandInput.value.trim() ? 'ARMED_INPUT' : 'STANDBY');
+            }
+          }
         }
       });
     });
@@ -1154,6 +1206,9 @@ class AegisApp {
     });
 
     this.commandInput.addEventListener('input', (e) => {
+      this.hideVoiceToast();
+      this.cmdStatusLeft.classList.remove('is-error');
+      micBtn.classList.remove('is-voice-error');
       if (this.suppressLineBreak) {
         this.suppressLineBreak = false;
         if (this.commandInput.value === '\n') {
@@ -1795,8 +1850,36 @@ class AegisApp {
     await this.switchSession(this.activeSessionId, true);
   }
 
+  private showVoiceToast(message: string, isError = true): void {
+    this.voiceToast.textContent = message;
+    this.voiceToast.classList.toggle('is-error', isError);
+    this.voiceToast.hidden = false;
+    if (this.voiceToastTimer !== null) {
+      window.clearTimeout(this.voiceToastTimer);
+    }
+    this.voiceToastTimer = window.setTimeout(() => {
+      this.voiceToastTimer = null;
+      this.voiceToast.hidden = true;
+    }, 5500);
+  }
+
+  private hideVoiceToast(): void {
+    if (this.voiceToastTimer !== null) {
+      window.clearTimeout(this.voiceToastTimer);
+      this.voiceToastTimer = null;
+    }
+    this.voiceToast.hidden = true;
+  }
+
   private async handleTransmit(): Promise<void> {
     if (this.activeRequestId) return;
+    if (audioEngine.isVoiceActive()) {
+      audioEngine.stopVoiceInput({ reason: 'manual' });
+    }
+    this.hideVoiceToast();
+    this.cmdStatusLeft.classList.remove('is-error');
+    document.getElementById('btn-voice-in')?.classList.remove('is-voice-error');
+
     const rawText = this.commandInput.value.trim();
 
     if (rawText.startsWith('/')) {
@@ -2185,7 +2268,7 @@ class AegisApp {
 
         if (this.speechGateOpen) {
           audioEngine.flushStreamingSpeech();
-          if (!this.corePulse.isActive()) {
+          if (!this.corePulse.isActive() && !audioEngine.hasPendingOrActiveSpeech()) {
             this.presentationActive = false;
             this.setState('STANDBY');
           }

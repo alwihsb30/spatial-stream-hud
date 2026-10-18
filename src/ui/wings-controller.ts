@@ -105,7 +105,7 @@ export class WingsController {
     this.kernel = { ...initialKernel };
     this.callbacks = callbacks;
 
-    this.wiretapAutoScroll = new SmartAutoFollow(this.wiretapListEl, 32);
+    this.wiretapAutoScroll = new SmartAutoFollow(this.wiretapListEl, 28);
     this.initEncoders();
     this.renderPersonaGrid();
     this.bindEvents();

@@ -1225,7 +1225,10 @@ export class NeuralCoreScene {
         uniform float uTime;
         varying float vAmp;
         void main() {
-          float fft = texture2D(uFftTex, vec2(aProgress, 0.5)).r;
+          // Symmetric 4-quadrant mirror across full 0..2π circle focused on vocal bins (~3%..45%)
+          float sym = 1.0 - abs(fract(aProgress * 2.0) * 2.0 - 1.0);
+          float fftU = mix(0.03, 0.45, sym);
+          float fft = texture2D(uFftTex, vec2(fftU, 0.5)).r;
           vAmp = fft;
           float baseR = 2.18 + 0.032 * sin(aProgress * 12.566 + uTime * 2.4);
           float r = baseR + fft * (0.20 + uAudioLevel * 0.18);

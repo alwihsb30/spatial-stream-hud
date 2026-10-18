@@ -16,6 +16,8 @@ export class SmartAutoFollow {
   private lastKnownScrollTop = 0;
   private lastProgrammaticTop = -1;
   private lastProgrammaticPerf = 0;
+  private lastObservedScrollHeight = 0;
+  private forceNextScroll = false;
   private lastTouchY: number | null = null;
 
   private readonly onWheelBound: (e: WheelEvent) => void;
@@ -26,9 +28,9 @@ export class SmartAutoFollow {
   private readonly onTouchEndBound: () => void;
   private readonly onScrollBound: () => void;
 
-  constructor(el: HTMLElement, nearBottomPx = 32) {
+  constructor(el: HTMLElement, nearBottomPx = 28) {
     this.el = el;
-    this.nearBottomPx = nearBottomPx;
+    this.nearBottomPx = Math.max(28, nearBottomPx);
 
     this.onWheelBound = (e) => {
       if (e.deltaY < 0) {
@@ -68,25 +70,29 @@ export class SmartAutoFollow {
     this.onScrollBound = () => {
       const curTop = this.el.scrollTop;
       const now = performance.now();
+      const movedUp = curTop < this.lastKnownScrollTop - 0.5;
+      const movedDown = curTop > this.lastKnownScrollTop + 0.5;
+
       if (
+        !movedUp &&
         now - this.lastProgrammaticPerf < 48 &&
-        Math.abs(curTop - this.lastProgrammaticTop) <= 2
+        Math.abs(curTop - this.lastProgrammaticTop) <= 1.5
       ) {
         this.lastKnownScrollTop = curTop;
         return;
       }
 
-      const dist = this.el.scrollHeight - this.el.clientHeight - curTop;
-      if (curTop < this.lastKnownScrollTop - 2) {
-        this.following = false;
-        this.lastUpIntentPerf = now;
-        dirtyTrackers.delete(this);
+      if (movedUp && (!this.following || curTop < this.lastProgrammaticTop - 0.5 || now - this.lastProgrammaticPerf >= 48)) {
+        this.pause();
       } else if (
-        dist <= this.nearBottomPx &&
-        now - this.lastUpIntentPerf > 140 &&
-        !this.pointerHold
+        movedDown &&
+        !this.pointerHold &&
+        now - this.lastUpIntentPerf > 140
       ) {
-        this.following = true;
+        const dist = this.el.scrollHeight - this.el.clientHeight - curTop;
+        if (dist <= this.nearBottomPx) {
+          this.following = true;
+        }
       }
       this.lastKnownScrollTop = curTop;
     };
@@ -113,6 +119,7 @@ export class SmartAutoFollow {
 
   public pause(): void {
     this.following = false;
+    this.forceNextScroll = false;
     this.lastUpIntentPerf = performance.now();
     dirtyTrackers.delete(this);
   }
@@ -120,6 +127,8 @@ export class SmartAutoFollow {
   public resume(scrollNow = false): void {
     this.following = true;
     this.lastUpIntentPerf = 0;
+    this.lastObservedScrollHeight = 0;
+    this.forceNextScroll = scrollNow;
     if (scrollNow) {
       dirtyTrackers.add(this);
     }
@@ -127,17 +136,29 @@ export class SmartAutoFollow {
 
   public resetToTop(): void {
     this.following = false;
+    this.forceNextScroll = false;
     this.lastUpIntentPerf = 0;
     dirtyTrackers.delete(this);
     this.el.scrollTop = 0;
     this.lastKnownScrollTop = 0;
     this.lastProgrammaticTop = 0;
+    this.lastObservedScrollHeight = this.el.scrollHeight;
     this.lastProgrammaticPerf = performance.now();
   }
 
   public readTargetMetrics(): { targetTop: number; curTop: number } | null {
     if (!this.following || this.pointerHold || !this.el.isConnected) return null;
-    const maxScroll = Math.max(0, this.el.scrollHeight - this.el.clientHeight);
+    const scrollHeight = this.el.scrollHeight;
+    if (scrollHeight < this.lastObservedScrollHeight) {
+      this.lastObservedScrollHeight = scrollHeight;
+    }
+    const hasNewContent = scrollHeight > this.lastObservedScrollHeight + 0.5;
+    if (!hasNewContent && !this.forceNextScroll) {
+      return null;
+    }
+    this.forceNextScroll = false;
+    this.lastObservedScrollHeight = scrollHeight;
+    const maxScroll = Math.max(0, scrollHeight - this.el.clientHeight);
     const curTop = this.el.scrollTop;
     return { targetTop: maxScroll, curTop };
   }
