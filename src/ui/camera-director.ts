@@ -18,7 +18,8 @@ export interface DirectorCallbacks {
     target: DirectorTarget,
     zone: PodZone | null,
     microText?: string,
-    profile?: KineticProfile
+    profile?: KineticProfile,
+    presentationWindowSec?: number
   ) => void;
   onMicroTextUpdate: (nodeId: OrbitalNodeId, microText: string, profile?: KineticProfile) => void;
   isTargetTextDone: (nodeId: OrbitalNodeId) => boolean;
@@ -45,16 +46,13 @@ interface PendingTransit {
   leadSec: number;
 }
 
-const STATE_A_MIN_DWELL_SEC = 0.72;
 const STATE_A_POST_HOLD_SEC = 0.38;
-const STATE_B_MIN_DWELL_SEC = 0.40;
 const STATE_B_POST_HOLD_SEC = 0.18;
-const ACTIVE_PHASE_MIN_DWELL_SEC = 1.5;
+const ACTIVE_PHASE_MIN_DWELL_SEC = 3.0;
 const STATE_B_MULTIPLIER = 2.35;
 const STATE_A_TRANSIT_LEAD_SEC = 0.14;
 const STATE_B_TRANSIT_LEAD_SEC = 0.095;
 const CORE_SPEAK_IMPLOSION_LEAD_SEC = 0.22;
-const SAFETY_DRAIN_CEILING_SEC = 18.0;
 
 /**
  * Drain-Gated Two-Gear Autonomous Full-Pod & Camera Director:
@@ -79,6 +77,7 @@ export class CinematicDirector {
   private manualFocusNode: OrbitalNodeId | null = null;
   private manualOrbitOrWheelUsed = false;
   private pendingTransit: PendingTransit | null = null;
+  private stageWindowIndex = 0;
 
   constructor(callbacks: DirectorCallbacks) {
     this.callbacks = callbacks;
@@ -124,6 +123,7 @@ export class CinematicDirector {
     this.dwellElapsedSec = 0;
     this.postTextHoldElapsedSec = 0;
     this.activeCustomMinDwell = undefined;
+    this.stageWindowIndex = 0;
     this.answerStaged = false;
     this.callbacks.onPreSpeakImplosion?.(0);
     this.recomputeGear();
@@ -152,6 +152,16 @@ export class CinematicDirector {
 
   public isAnswerStaged(): boolean {
     return this.answerStaged;
+  }
+
+  private nextOrganicStageWindow(): number {
+    this.stageWindowIndex += 1;
+    const jitter = ((this.stageWindowIndex * 37) % 11) / 10;
+    return 3.75 + jitter * 0.4;
+  }
+
+  private normalizeStageWindow(durationSec: number): number {
+    return Math.max(3.75, Math.min(4.2, durationSec));
   }
 
   public hasActiveSatelliteDrain(): boolean {
@@ -186,9 +196,15 @@ export class CinematicDirector {
     this.lastBand = resolvedZone.endsWith('upper') ? 'upper' : 'lower';
     this.dwellElapsedSec = 0;
     this.postTextHoldElapsedSec = 0;
-    this.activeCustomMinDwell = undefined;
+    this.activeCustomMinDwell = this.nextOrganicStageWindow();
     this.recomputeGear();
-    this.callbacks.onTargetChange(nodeId, resolvedZone);
+    this.callbacks.onTargetChange(
+      nodeId,
+      resolvedZone,
+      undefined,
+      undefined,
+      this.activeCustomMinDwell
+    );
   }
 
   public touchActiveSatellite(nodeId: OrbitalNodeId): void {
@@ -518,7 +534,9 @@ export class CinematicDirector {
         this.currentZone = tr.zone;
         this.dwellElapsedSec = 0;
         this.postTextHoldElapsedSec = 0;
-        this.activeCustomMinDwell = tr.minDwellSec;
+        this.activeCustomMinDwell = this.normalizeStageWindow(
+          tr.minDwellSec ?? this.nextOrganicStageWindow()
+        );
         if (tr.target === 'CORE_SPEAK') {
           this.callbacks.onPreSpeakImplosion?.(0);
           this.answerStaged = false;
@@ -530,7 +548,13 @@ export class CinematicDirector {
         } else {
           this.recomputeGear();
           tr.onEnter?.();
-          this.callbacks.onTargetChange(tr.target, tr.zone, tr.microText, tr.profile);
+          this.callbacks.onTargetChange(
+            tr.target,
+            tr.zone,
+            tr.microText,
+            tr.profile,
+            this.activeCustomMinDwell
+          );
         }
       }
       return;
@@ -555,16 +579,14 @@ export class CinematicDirector {
       this.currentTarget !== 'IDLE' && this.currentTarget !== 'CORE_SPEAK';
 
     if (isSatelliteActive) {
-      const configuredMinDwell = this.answerStaged
-        ? Math.min(this.activeCustomMinDwell ?? STATE_B_MIN_DWELL_SEC, 0.48)
-        : (this.activeCustomMinDwell ?? STATE_A_MIN_DWELL_SEC);
-      const minDwell = Math.max(ACTIVE_PHASE_MIN_DWELL_SEC, configuredMinDwell);
+      const configuredMinDwell = this.activeCustomMinDwell ?? 3.75;
+      const minDwell = Math.max(
+        ACTIVE_PHASE_MIN_DWELL_SEC,
+        Math.min(4.2, configuredMinDwell)
+      );
       const reqPostHold = this.answerStaged ? STATE_B_POST_HOLD_SEC : STATE_A_POST_HOLD_SEC;
       const textDone = this.callbacks.isTargetTextDone(this.currentTarget as OrbitalNodeId);
-      const safetyTimedOut = this.dwellElapsedSec >= SAFETY_DRAIN_CEILING_SEC;
-
       if (
-        !safetyTimedOut &&
         (!textDone || this.dwellElapsedSec < minDwell || this.postTextHoldElapsedSec < reqPostHold)
       ) {
         return;
@@ -585,7 +607,9 @@ export class CinematicDirector {
         zone: nextZone,
         microText: next.microText,
         profile: next.profile,
-        minDwellSec: next.minDwellSec,
+        minDwellSec: this.normalizeStageWindow(
+          next.minDwellSec ?? this.nextOrganicStageWindow()
+        ),
         onEnter: next.onEnter,
         elapsedSec: 0,
         leadSec: this.answerStaged ? STATE_B_TRANSIT_LEAD_SEC : STATE_A_TRANSIT_LEAD_SEC

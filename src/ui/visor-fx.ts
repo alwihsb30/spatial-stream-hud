@@ -1133,6 +1133,10 @@ export class VisorFxController {
       const isBrakedNode = this.lockedBrakeNodeId === c.id;
       const isFocused = this.autoBloomNodeId === c.id || this.activePodNodeId === c.id;
       const isRackDimmed = rackFocusId !== null && c.id !== rackFocusId && !isBrakedNode;
+      c.dom.anchor.classList.toggle(
+        'is-decluttered',
+        podOpen && c.id !== this.activePodNodeId
+      );
       const lerpSmooth = isBrakedNode ? 1 - Math.exp(-20 * clampedDt) : 1 - Math.exp(-15 * clampedDt);
       c.dom.x += (c.x - c.dom.x) * lerpSmooth;
       c.dom.y += (c.y - c.dom.y) * lerpSmooth;
@@ -1143,7 +1147,7 @@ export class VisorFxController {
       c.dom.finalScale = finalScale;
       const occ = isFocused || isBrakedNode ? 0 : c.dom.occlusion;
       let alpha = Math.max(0.38, 1 - occ * 0.58);
-      if (isRackDimmed) {
+      if (isRackDimmed && !podOpen) {
         alpha *= 0.72;
       }
 

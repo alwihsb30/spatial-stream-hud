@@ -134,6 +134,7 @@ export class ReadoutView {
   private synapseCtx: CanvasRenderingContext2D | null;
   private scopeElapsed = 0;
   private scopeImpulse = 0;
+  private latencySamples: number[] = [];
   private synNodes: SynapseNode[] = [];
   private synEdges: Array<[number, number]> = [];
   private synPulses: SynapsePulse[] = [];
@@ -175,7 +176,17 @@ export class ReadoutView {
   private podSystemCardEl: HTMLElement;
   private podWiretapPreviewEl: HTMLElement;
   private podInlineWiretapJsonEl: HTMLElement;
+  private podLiveWireEl: HTMLElement;
+  private podLiveWireBodyEl: HTMLElement;
+  private podLiveWireLinesEl: HTMLElement;
+  private podLiveWireCountEl: HTMLElement;
+  private podLiveWireLedEl: HTMLElement;
+  private podLiveWireToggleBtn: HTMLButtonElement;
   private podWiretapPackets: WiretapPacket[] = [];
+  private pendingPodLiveWirePackets: WiretapPacket[] = [];
+  private podLiveWirePacketCount = 0;
+  private podLiveWireCollapsed = false;
+  private podLiveWireLedTimer: number | null = null;
   private podSelectedWireId: number | null = null;
   private podGfxBtn: HTMLButtonElement;
   private podVocalBtn: HTMLButtonElement;
@@ -202,6 +213,9 @@ export class ReadoutView {
   private memoryScrollAutoScroll!: SmartAutoFollow;
   private wirePreviewAutoScroll!: SmartAutoFollow;
   private wireJsonAutoScroll!: SmartAutoFollow;
+  private podLiveWireAutoScroll!: SmartAutoFollow;
+  private podResizeObserver: ResizeObserver | null = null;
+  private podResizeTimer: number | null = null;
   private selectedPodWireRowEl: HTMLElement | null = null;
   private objectUrls: string[] = [];
 
@@ -303,6 +317,14 @@ export class ReadoutView {
     this.podSystemCardEl = document.getElementById('pod-system-card')!;
     this.podWiretapPreviewEl = document.getElementById('pod-wiretap-preview')!;
     this.podInlineWiretapJsonEl = document.getElementById('pod-inline-wiretap-json')!;
+    this.podLiveWireEl = document.getElementById('pod-live-wire')!;
+    this.podLiveWireBodyEl = document.getElementById('pod-live-wire-body')!;
+    this.podLiveWireLinesEl = document.getElementById('pod-live-wire-lines')!;
+    this.podLiveWireCountEl = document.getElementById('pod-live-wire-count')!;
+    this.podLiveWireLedEl = document.getElementById('pod-live-wire-led')!;
+    this.podLiveWireToggleBtn = document.getElementById(
+      'btn-pod-live-wire-toggle'
+    ) as HTMLButtonElement;
     this.podGfxBtn = document.getElementById('btn-pod-gfx') as HTMLButtonElement;
     this.podVocalBtn = document.getElementById('btn-pod-vocal') as HTMLButtonElement;
     this.podSfxBtn = document.getElementById('btn-pod-sfx') as HTMLButtonElement;
@@ -319,9 +341,79 @@ export class ReadoutView {
     this.memoryScrollAutoScroll = new SmartAutoFollow(this.podScrollEl, 28);
     this.wirePreviewAutoScroll = new SmartAutoFollow(this.podWiretapPreviewEl, 28);
     this.wireJsonAutoScroll = new SmartAutoFollow(this.podInlineWiretapJsonEl, 28);
+    this.podLiveWireAutoScroll = new SmartAutoFollow(this.podLiveWireBodyEl, 28);
 
     this.initSynapseNetwork();
     this.bindEvents();
+    this.initPodSizingObserver();
+  }
+
+  private initPodSizingObserver(): void {
+    if (typeof ResizeObserver !== 'undefined') {
+      this.podResizeObserver = new ResizeObserver(() => this.schedulePodResize());
+    }
+    window.addEventListener('resize', () => this.schedulePodResize(), { passive: true });
+  }
+
+  private observeActivePodContent(): void {
+    if (!this.podResizeObserver || !this.openNodeId) return;
+    this.podResizeObserver.disconnect();
+    const pane = this.podPanes.get(this.openNodeId);
+    if (!pane) return;
+    const observed = pane.querySelectorAll<HTMLElement>(
+      '.pod-pane-header, .thought-entry, .agent-step-card, .hud-codeblock, .pod-turn-item'
+    );
+    observed.forEach((el) => this.podResizeObserver?.observe(el));
+  }
+
+  private schedulePodResize(): void {
+    if (this.podResizeTimer !== null) return;
+    this.podResizeTimer = window.setTimeout(() => {
+      this.podResizeTimer = null;
+      this.resizePodToContent();
+    }, 120);
+  }
+
+  private resizePodToContent(): void {
+    if (!this.podEl.classList.contains('is-open') || !this.openNodeId) return;
+    const pane = this.podPanes.get(this.openNodeId);
+    if (!pane) return;
+
+    const chromeHeight = this.podEl.querySelector<HTMLElement>('.orbital-pod__chrome')?.scrollHeight ?? 0;
+    const headerHeight = pane.querySelector<HTMLElement>('.pod-pane-header')?.scrollHeight ?? 0;
+    const contentHeightByNode: Record<OrbitalNodeId, number> = {
+      COGNITION: this.cognitionEl.scrollHeight,
+      AGENT_OPS: this.agentStepsListEl.scrollHeight,
+      ARTIFACT_BAY: this.artifactViewerEl.scrollHeight,
+      MEMORY: Math.max(this.podScrollEl.scrollHeight, this.podMemoryLiveLogEl.scrollHeight),
+      TELEMETRY: this.podEl.querySelector<HTMLElement>('.pod-tel-content')?.scrollHeight ?? 0
+    };
+    const wireHeight = this.podLiveWireEl.classList.contains('is-visible')
+      ? 32 + (this.podLiveWireCollapsed ? 0 : Math.max(184, Math.min(224, window.innerHeight * 0.28)))
+      : 0;
+    const maxHeight = Math.max(244, window.innerHeight - 176);
+    const fixedHeight = chromeHeight + headerHeight + wireHeight + 28;
+    const availableContent = Math.max(96, maxHeight - fixedHeight);
+    const contentHeight = Math.max(96, Math.min(contentHeightByNode[this.openNodeId], availableContent));
+    const targetHeight = Math.max(244, Math.min(maxHeight, fixedHeight + contentHeight));
+    this.podEl.style.height = `${Math.round(targetHeight)}px`;
+  }
+
+  private syncLiveWireVisibility(): void {
+    const visible =
+      this.openNodeId === 'COGNITION' ||
+      this.openNodeId === 'AGENT_OPS' ||
+      this.openNodeId === 'ARTIFACT_BAY' ||
+      this.openNodeId === 'MEMORY';
+    this.podLiveWireEl.classList.toggle('is-visible', visible);
+    this.podLiveWireEl.classList.toggle('is-collapsed', this.podLiveWireCollapsed);
+    this.podLiveWireEl.setAttribute('aria-hidden', String(!visible));
+    this.podLiveWireToggleBtn.setAttribute(
+      'aria-expanded',
+      String(visible && !this.podLiveWireCollapsed)
+    );
+    this.podLiveWireToggleBtn.textContent = this.podLiveWireCollapsed ? 'EXPAND' : 'COLLAPSE';
+    this.schedulePodResize();
   }
 
   public setPaletteColors(primaryHex: string, cognitionHex: string, faultHex: string): void {
@@ -643,6 +735,12 @@ export class ReadoutView {
       this.wirePreviewAutoScroll.resume(false);
     });
 
+    this.podLiveWireToggleBtn.addEventListener('click', () => {
+      audioEngine.playClickPulse();
+      this.podLiveWireCollapsed = !this.podLiveWireCollapsed;
+      this.syncLiveWireVisibility();
+    });
+
     this.podWiretapPreviewEl.addEventListener('click', (e) => {
       const row = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-pod-pkt-id]');
       if (!row?.dataset.podPktId) return;
@@ -811,6 +909,8 @@ export class ReadoutView {
     this.podEl.classList.add('is-open');
     document.body.classList.add('has-projection');
     this.standbyBtn.classList.remove('is-active');
+    this.syncLiveWireVisibility();
+    this.observeActivePodContent();
     this.renderTimelineNodes();
     if (nodeId === 'TELEMETRY') {
       this.selectLatestPodWiretapPacket();
@@ -862,6 +962,8 @@ export class ReadoutView {
         this.renderAgentSteps(true);
       }
     }
+    this.observeActivePodContent();
+    this.schedulePodResize();
   }
 
   public closePod(opts: { source?: 'manual' | 'director' } = {}): void {
@@ -869,6 +971,7 @@ export class ReadoutView {
     if (!this.openNodeId && !this.podEl.classList.contains('is-open')) return;
     this.openNodeId = null;
     this.podEl.classList.remove('is-open');
+    this.syncLiveWireVisibility();
     document.body.classList.remove('has-projection');
     this.standbyBtn.classList.add('is-active');
     this.renderTimelineNodes();
@@ -1157,6 +1260,7 @@ export class ReadoutView {
       empty.className = 'cognition-empty';
       empty.textContent = '// Autonomous tools armed. Zero calls dispatched in active turn.';
       this.agentStepsListEl.appendChild(empty);
+      if (this.openNodeId === 'AGENT_OPS') this.schedulePodResize();
       return;
     }
 
@@ -1202,6 +1306,10 @@ export class ReadoutView {
 
     this.agentStepsListEl.appendChild(frag);
     this.agentAutoScroll.scheduleScroll();
+    if (this.openNodeId === 'AGENT_OPS') {
+      this.observeActivePodContent();
+      this.schedulePodResize();
+    }
   }
 
   public beginIncrementalAgentStep(trace: AgentStepTrace): void {
@@ -1243,6 +1351,10 @@ export class ReadoutView {
       this.setTelemetryValueDirect(this.podNodeBadgeEl, `${this.currentAgentSteps.length} OPS`);
     }
     this.agentAutoScroll.scheduleScroll();
+    if (this.openNodeId === 'AGENT_OPS') {
+      this.observeActivePodContent();
+      this.schedulePodResize();
+    }
   }
 
   public appendIncrementalAgentStepText(callId: string, chunk: string): void {
@@ -1250,6 +1362,7 @@ export class ReadoutView {
     const dom = this.liveAgentStepDoms.get(callId);
     if (!dom) return;
     dom.pendingAppend += chunk;
+    if (this.openNodeId === 'AGENT_OPS') this.schedulePodResize();
   }
 
   public markIncrementalAgentStepExecPause(callId: string, statusLabel = 'EXEC...'): void {
@@ -1387,6 +1500,7 @@ export class ReadoutView {
     if (!chunk || !this.liveFenceArtifact) return;
     this.liveFenceArtifact.content += chunk;
     this.pendingArtifactCodeAppend += chunk;
+    if (this.openNodeId === 'ARTIFACT_BAY') this.schedulePodResize();
   }
 
   public finishIncrementalArtifact(): void {
@@ -2002,6 +2116,7 @@ export class ReadoutView {
   public appendTelemetryJsonChunk(chunk: string): void {
     if (!chunk || !this.telemetryJsonStreamActive) return;
     this.pendingTelemetryJsonAppend += chunk;
+    if (this.openNodeId === 'TELEMETRY') this.schedulePodResize();
   }
 
   public finishTelemetryJsonStream(): void {
@@ -2032,6 +2147,7 @@ export class ReadoutView {
   public appendMemoryLiveChunk(chunk: string): void {
     if (!chunk || !this.memoryLogStreamActive) return;
     this.pendingMemoryLogAppend += chunk;
+    if (this.openNodeId === 'MEMORY') this.schedulePodResize();
   }
 
   public finishMemoryLiveStream(): void {
@@ -2156,6 +2272,7 @@ export class ReadoutView {
     } else {
       this.streamThoughtBlocksIncremental(fullThoughtText);
     }
+    if (this.openNodeId === 'COGNITION') this.schedulePodResize();
   }
 
   public finalizeCognition(fullThoughtText: string, isSynthetic: boolean): void {
@@ -2400,10 +2517,123 @@ export class ReadoutView {
     );
   }
 
+  private queuePodLiveWirePacket(pkt: WiretapPacket): void {
+    this.podLiveWirePacketCount += 1;
+    this.pendingPodLiveWirePackets.push(pkt);
+    this.podLiveWireCountEl.textContent = `PACKETS: ${this.podLiveWirePacketCount}`;
+    this.podLiveWireLedEl.classList.remove('is-rx', 'is-tx', 'is-sys');
+    this.podLiveWireLedEl.classList.add(
+      pkt.dir === 'RX' ? 'is-rx' : pkt.dir === 'TX' ? 'is-tx' : 'is-sys'
+    );
+    if (this.podLiveWireLedTimer !== null) window.clearTimeout(this.podLiveWireLedTimer);
+    this.podLiveWireLedTimer = window.setTimeout(() => {
+      this.podLiveWireLedTimer = null;
+      this.podLiveWireLedEl.classList.remove('is-rx', 'is-tx', 'is-sys');
+    }, 180);
+  }
+
+  private flushPendingPodLiveWirePackets(): void {
+    if (this.pendingPodLiveWirePackets.length === 0) return;
+    const fragment = document.createDocumentFragment();
+    const packets = this.pendingPodLiveWirePackets.splice(0);
+
+    for (const pkt of packets) {
+      const header = document.createElement('div');
+      header.className = 'pod-live-wire__line pod-live-wire__line--header';
+      header.dataset.dir = pkt.dir;
+      const headerText = document.createTextNode('');
+      headerText.appendData(
+        `${pkt.dir}#${String(pkt.id).padStart(3, '0')} ${pkt.kind} Δ${pkt.deltaMs}ms · ${pkt.bytes}B · ${(pkt.summary || pkt.rawLine).slice(0, 180)}`
+      );
+      header.appendChild(headerText);
+      fragment.appendChild(header);
+
+      let raw = pkt.rawJson;
+      try {
+        raw = JSON.stringify(JSON.parse(raw), null, 2);
+      } catch {
+        // Keep non-JSON protocol text exactly as received.
+      }
+      if (raw.length > 16000) raw = `${raw.slice(0, 16000)}\n// FRAME VIEW TRUNCATED`;
+
+      for (const line of raw.split('\n')) {
+        const row = document.createElement('div');
+        row.className = 'pod-live-wire__line';
+        if (/^\s*"(?:\\.|[^"\\])*"\s*:/.test(line)) {
+          row.classList.add('pod-live-wire__line--key');
+        } else if (/^\s*"(?:\\.|[^"\\])*"\s*,?$/.test(line)) {
+          row.classList.add('pod-live-wire__line--string');
+        } else if (/^\s*(?:-?\d|true\b|false\b|null\b)/.test(line)) {
+          row.classList.add('pod-live-wire__line--number');
+        }
+        const lineText = document.createTextNode('');
+        lineText.appendData(line);
+        row.appendChild(lineText);
+        fragment.appendChild(row);
+      }
+    }
+
+    this.podLiveWireLinesEl.appendChild(fragment);
+    while (this.podLiveWireLinesEl.childElementCount > 220) {
+      this.podLiveWireLinesEl.firstElementChild?.remove();
+    }
+    this.podLiveWireAutoScroll.scheduleScroll();
+  }
+
+  public resetLiveWirePane(): void {
+    this.pendingPodLiveWirePackets = [];
+    this.podLiveWirePacketCount = 0;
+    this.podLiveWireLinesEl.replaceChildren();
+    this.podLiveWireCountEl.textContent = 'PACKETS: 0';
+    this.podLiveWireLedEl.classList.remove('is-rx', 'is-tx', 'is-sys');
+    this.podLiveWireCollapsed = false;
+    this.podLiveWireEl.classList.remove('is-collapsed');
+    if (this.podLiveWireLedTimer !== null) {
+      window.clearTimeout(this.podLiveWireLedTimer);
+      this.podLiveWireLedTimer = null;
+    }
+    this.podLiveWireAutoScroll.resume(false);
+    this.syncLiveWireVisibility();
+  }
+
+  public clearWiretapHistory(): void {
+    this.podWiretapPackets = [];
+    this.podSelectedWireId = null;
+    this.selectedPodWireRowEl = null;
+    this.podWiretapPreviewEl.replaceChildren();
+    const empty = document.createElement('div');
+    empty.className = 'cognition-empty';
+    empty.textContent = '// Awaiting live wire packets.';
+    this.podWiretapPreviewEl.appendChild(empty);
+    this.podInlineWiretapJsonEl.textContent =
+      '// Click any packet row above to inspect full raw JSON payload.';
+    this.wirePreviewAutoScroll.resume(false);
+    this.resetLiveWirePane();
+  }
+
+  public clearTransientFault(): void {
+    if (!this.lastSystemCardHtml.includes('fault-banner')) return;
+    this.lastSystemCardHtml = '';
+    kineticText.clearElement(this.podSystemCardEl);
+  }
+
+  public setPhaseRevealWindow(nodeId: OrbitalNodeId, durationSec: number): void {
+    const targetByNode: Partial<Record<OrbitalNodeId, HTMLElement>> = {
+      COGNITION: this.cognitionEl,
+      AGENT_OPS: this.agentStepsListEl,
+      ARTIFACT_BAY: this.artifactViewerEl,
+      MEMORY: this.podMemoryLiveLogEl,
+      TELEMETRY: this.podInlineWiretapJsonEl
+    };
+    const target = targetByNode[nodeId];
+    if (target) kineticText.setAdaptiveRevealWindow(target, durationSec);
+  }
+
   public pushPodWiretapPreview(
     pkt: WiretapPacket,
     opts: { skipJsonReplace?: boolean } = {}
   ): void {
+    this.queuePodLiveWirePacket(pkt);
     if (this.podWiretapPreviewEl.querySelector('.cognition-empty')) {
       this.podWiretapPreviewEl.replaceChildren();
     }
@@ -2518,8 +2748,12 @@ export class ReadoutView {
     kineticText.revealRichHtml(this.podSystemCardEl, sysErr, { showCaret: true });
   }
 
-  public pushScopeImpulse(bytes: number, aggressive = false): void {
+  public pushScopeImpulse(bytes: number, aggressive = false, deltaMs = 0): void {
     this.scopeImpulse = Math.min(1.6, this.scopeImpulse + 0.28 + Math.min(0.6, bytes / 800));
+    if (deltaMs > 0) {
+      this.latencySamples.push(Math.max(1, Math.min(2000, deltaMs)));
+      if (this.latencySamples.length > 56) this.latencySamples.shift();
+    }
     const burst = aggressive ? 3 : 1;
     for (let i = 0; i < burst; i++) {
       if (this.synEdges.length > 0 && this.synPulses.length < 28) {
@@ -2537,6 +2771,7 @@ export class ReadoutView {
 
   public updateScope(dt: number, state: SystemState): void {
     const clampedDt = Math.min(dt, 0.05);
+    this.flushPendingPodLiveWirePackets();
     const now = performance.now();
     this.scopeElapsed += clampedDt;
     this.scopeImpulse *= Math.exp(-5.5 * clampedDt);
@@ -2656,6 +2891,21 @@ export class ReadoutView {
         sctx.beginPath();
         sctx.arc(n.x, n.y, n.energy > 0.6 ? 2.6 : 1.7, 0, Math.PI * 2);
         sctx.fill();
+      }
+
+      if (this.latencySamples.length > 1) {
+        sctx.globalAlpha = 0.86;
+        sctx.strokeStyle = strokeHex;
+        sctx.lineWidth = 1.25;
+        sctx.beginPath();
+        this.latencySamples.forEach((latency, index) => {
+          const x = (index / Math.max(1, this.latencySamples.length - 1)) * (sw - 4) + 2;
+          const normalized = Math.min(1, latency / 450);
+          const y = sh - 2 - normalized * (sh * 0.58);
+          if (index === 0) sctx.moveTo(x, y);
+          else sctx.lineTo(x, y);
+        });
+        sctx.stroke();
       }
       sctx.globalAlpha = 1;
     }
