@@ -3,6 +3,7 @@ uniform vec2 uWaveCenter;
 uniform float uWaveProgress;
 uniform float uWaveStrength;
 uniform float uImpactBurst;
+uniform float uSpeakTransition;
 uniform float uFaultIntensity;
 uniform float uTime;
 
@@ -19,7 +20,9 @@ void main() {
     uv -= centered * barrel;
   }
 
-  float aberration = uFaultIntensity * 0.012 + uImpactBurst * (0.0035 + edgeDist * 0.011);
+  float splitScale = mix(1.0, 0.58, clamp(uSpeakTransition, 0.0, 1.0));
+  float aberration =
+    (uFaultIntensity * 0.012 + uImpactBurst * (0.0035 + edgeDist * 0.011)) * splitScale;
 
   // Radial Shockwave UV distortion
   if (uWaveStrength > 0.001) {
@@ -29,7 +32,7 @@ void main() {
     float band = exp(-pow((dist - radius) * 13.0, 2.0));
     vec2 offset = normalize(dir + vec2(0.0001)) * band * uWaveStrength * 0.036;
     uv -= offset;
-    aberration += band * uWaveStrength * 0.013;
+    aberration += band * uWaveStrength * 0.013 * splitScale;
   }
 
   // Chromatic RGB dispersion along radial vector + subtle horizontal split

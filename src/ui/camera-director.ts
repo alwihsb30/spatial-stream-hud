@@ -49,6 +49,7 @@ const STATE_A_MIN_DWELL_SEC = 0.72;
 const STATE_A_POST_HOLD_SEC = 0.38;
 const STATE_B_MIN_DWELL_SEC = 0.40;
 const STATE_B_POST_HOLD_SEC = 0.18;
+const ACTIVE_PHASE_MIN_DWELL_SEC = 1.5;
 const STATE_B_MULTIPLIER = 2.35;
 const STATE_A_TRANSIT_LEAD_SEC = 0.14;
 const STATE_B_TRANSIT_LEAD_SEC = 0.095;
@@ -176,17 +177,18 @@ export class CinematicDirector {
 
   public promoteImmediateSatellite(nodeId: OrbitalNodeId, zone: PodZone = 'left-upper'): void {
     if (this.manualOverride || this.manualFocusNode) return;
+    const resolvedZone: PodZone = nodeId === 'TELEMETRY' ? 'right-upper' : zone;
     this.pendingTransit = null;
     this.satelliteQueue = this.satelliteQueue.filter((item) => item.nodeId !== nodeId);
     this.currentTarget = nodeId;
-    this.currentZone = zone;
-    this.lastSide = zone.startsWith('left') ? 'left' : 'right';
-    this.lastBand = zone.endsWith('upper') ? 'upper' : 'lower';
+    this.currentZone = resolvedZone;
+    this.lastSide = resolvedZone.startsWith('left') ? 'left' : 'right';
+    this.lastBand = resolvedZone.endsWith('upper') ? 'upper' : 'lower';
     this.dwellElapsedSec = 0;
     this.postTextHoldElapsedSec = 0;
     this.activeCustomMinDwell = undefined;
     this.recomputeGear();
-    this.callbacks.onTargetChange(nodeId, zone);
+    this.callbacks.onTargetChange(nodeId, resolvedZone);
   }
 
   public touchActiveSatellite(nodeId: OrbitalNodeId): void {
@@ -411,6 +413,10 @@ export class CinematicDirector {
     dockSide: 'left' | 'right',
     zone?: PodZone
   ): void {
+    if (nodeId === 'TELEMETRY') {
+      dockSide = 'right';
+      zone = 'right-upper';
+    }
     const transitCbs =
       this.pendingTransit?.target === 'CORE_SPEAK' && this.pendingTransit.coreSpeakCbs
         ? this.pendingTransit.coreSpeakCbs
@@ -549,9 +555,10 @@ export class CinematicDirector {
       this.currentTarget !== 'IDLE' && this.currentTarget !== 'CORE_SPEAK';
 
     if (isSatelliteActive) {
-      const minDwell = this.answerStaged
+      const configuredMinDwell = this.answerStaged
         ? Math.min(this.activeCustomMinDwell ?? STATE_B_MIN_DWELL_SEC, 0.48)
         : (this.activeCustomMinDwell ?? STATE_A_MIN_DWELL_SEC);
+      const minDwell = Math.max(ACTIVE_PHASE_MIN_DWELL_SEC, configuredMinDwell);
       const reqPostHold = this.answerStaged ? STATE_B_POST_HOLD_SEC : STATE_A_POST_HOLD_SEC;
       const textDone = this.callbacks.isTargetTextDone(this.currentTarget as OrbitalNodeId);
       const safetyTimedOut = this.dwellElapsedSec >= SAFETY_DRAIN_CEILING_SEC;
@@ -566,7 +573,12 @@ export class CinematicDirector {
 
     if (this.satelliteQueue.length > 0) {
       const next = this.satelliteQueue.shift()!;
-      const nextZone = this.pickNextSafeZone();
+      const nextZone =
+        next.nodeId === 'TELEMETRY' ? 'right-upper' : this.pickNextSafeZone();
+      if (next.nodeId === 'TELEMETRY') {
+        this.lastSide = 'right';
+        this.lastBand = 'upper';
+      }
       this.callbacks.onSignalDispatch?.(this.currentTarget, next.nodeId);
       this.pendingTransit = {
         target: next.nodeId,
