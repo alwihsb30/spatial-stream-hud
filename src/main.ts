@@ -74,10 +74,10 @@ const DEFAULT_CMD_STATUS_HINT = 'CLICK ORBITAL NODES • DRAG/HOLD CORE • SPAC
 function resolveThoughtTokenCount(
   reportedCount: number | undefined,
   thoughtText: string,
-  hasNativeThought: boolean
+  _hasNativeThought = true
 ): number {
   if ((reportedCount ?? 0) > 0) return reportedCount!;
-  if (hasNativeThought && thoughtText.length > 0) {
+  if (thoughtText.trim().length > 0) {
     return Math.max(1, Math.ceil(thoughtText.length / 4));
   }
   return Math.max(0, reportedCount ?? 0);
@@ -149,6 +149,7 @@ class AegisApp {
   private gatedSpeechFlush = false;
   private presentationActive = false;
   private demoActive = false;
+  private turnGenId = 0;
   private demoRunId = 0;
   private demoTimers: number[] = [];
 
@@ -264,8 +265,8 @@ class AegisApp {
 
         if (target !== 'IDLE' && target !== 'CORE_SPEAK') {
           const activeZone: PodZone = zone ?? 'right-upper';
-          this.core3D.triggerEnergyShockwaveRing(1.0, false);
-          this.core3D.triggerCameraSnapFx(ndc.x, ndc.y, 0.72, 11.0, 185);
+          this.core3D.triggerEnergyShockwaveRing(0.52, false, 0.72);
+          this.core3D.triggerCameraSnapFx(ndc.x, ndc.y, 0.36, 4.5, 165);
           audioEngine.playCameraSnap(panX, 1.05, false);
 
           this.visorFx.setAutoBloomNode(target);
@@ -280,7 +281,7 @@ class AegisApp {
         } else if (target === 'CORE_SPEAK') {
           this.visorFx.setAutoBloomNode(null);
           this.readout.closePod({ source: 'director' });
-          this.core3D.triggerCameraSnapFx(0, 0, 0.62, 9.0, 180);
+          this.core3D.triggerCameraSnapFx(0, 0, 0.34, 4.2, 160);
           audioEngine.playCameraSnap(0, 1.15, true);
           this.directorTargetLabel.textContent = 'CORE_SPEAK';
         } else {
@@ -323,8 +324,8 @@ class AegisApp {
           this.visorFx.setAutoBloomNode(null);
           this.core3D.setManualPodFocus(nodeId, dockSide, zone);
           const ndc = this.core3D.getNodeWorldNdc(nodeId);
-          this.core3D.triggerEnergyShockwaveRing(0.85, false);
-          this.core3D.triggerCameraSnapFx(ndc.x, ndc.y, 0.62, 10.5, 175);
+          this.core3D.triggerEnergyShockwaveRing(0.46, false, 0.68);
+          this.core3D.triggerCameraSnapFx(ndc.x, ndc.y, 0.34, 4.2, 160);
           audioEngine.playCameraSnap(this.visorFx.getNodePanX(nodeId), 0.95, false);
         } else {
           this.core3D.resetCameraToDefault();
@@ -408,17 +409,13 @@ class AegisApp {
       onCognitionStageBeat: (stageLabel, stageCount) => {
         this.visorFx.setNodeStatus('COGNITION', {
           status: `BEAT #${stageCount}`,
-          detail: stageLabel,
-          cognitionActive: true
+          detail: `${this.liveThoughtsTokens} TOK · ${stageLabel}`,
+          cognitionActive: true,
+          instant: true
         });
         this.visorFx.spawnOrbitalPulse('COGNITION', 'CORE', 'cognition');
         this.core3D.launchSignalPulse('COGNITION', 'CORE', 'cognition');
-        this.core3D.triggerEnergyShockwaveRing(0.82, false);
-        audioEngine.playDataStreamTick(
-          this.visorFx.getNodePanX('COGNITION'),
-          this.director.getGearState() === 'STATE_B',
-          'stage'
-        );
+        this.core3D.triggerEnergyShockwaveRing(0.42, false, 0.65);
         if (!this.activeThoughtAccum.trim()) {
           this.director.enqueueSatellite(
             'COGNITION',
@@ -732,11 +729,15 @@ class AegisApp {
 
       if (pulseSnap.finishedAll) {
         this.presentationActive = false;
+        this.readout.setTurnPresentationActive(false);
         if (this.demoActive) {
           this.demoActive = false;
+          this.readout.exitDemoSandbox({ keepArtifacts: true });
           if (this.cmdStatusLeft.textContent?.startsWith('DEMO //')) {
             this.cmdStatusLeft.textContent = DEFAULT_CMD_STATUS_HINT;
           }
+        } else if (!this.activeRequestId) {
+          this.readout.setSessionTurns(this.activeTurns, false);
         }
         if (!this.activeRequestId && (this.state === 'SYNTHESIS_STREAM' || this.state === 'COGNITION_STREAM')) {
           this.setState('STANDBY');
@@ -752,11 +753,15 @@ class AegisApp {
         !audioEngine.hasPendingOrActiveSpeech()
       ) {
         this.presentationActive = false;
+        this.readout.setTurnPresentationActive(false);
         if (this.demoActive) {
           this.demoActive = false;
+          this.readout.exitDemoSandbox({ keepArtifacts: true });
           if (this.cmdStatusLeft.textContent?.startsWith('DEMO //')) {
             this.cmdStatusLeft.textContent = DEFAULT_CMD_STATUS_HINT;
           }
+        } else {
+          this.readout.setSessionTurns(this.activeTurns, false);
         }
         if (this.state === 'SYNTHESIS_STREAM' || this.state === 'COGNITION_STREAM') {
           this.setState('STANDBY');
@@ -1488,7 +1493,9 @@ class AegisApp {
     this.demoRunId += 1;
     this.clearDemoTimers();
     this.demoActive = false;
+    this.readout.setTurnPresentationActive(false);
     this.readout.abortIncrementalStreams();
+    this.readout.exitDemoSandbox({ keepArtifacts: false });
     kineticText.abortAllStreams();
     audioEngine.cancelSpeech();
     this.speechGateOpen = false;
@@ -1502,6 +1509,7 @@ class AegisApp {
       this.cmdStatusLeft.textContent = DEFAULT_CMD_STATUS_HINT;
     }
     if (!this.activeRequestId) {
+      this.turnGenId += 1;
       this.presentationActive = false;
       if (opts.returnDirector ?? true) {
         this.director.returnToIdle();
@@ -1512,6 +1520,43 @@ class AegisApp {
         this.setState('STANDBY');
       }
     }
+  }
+
+  private syncThoughtTokensAllSurfaces(
+    tokens: number,
+    badgeState: string,
+    cardDetail?: string,
+    locked = false
+  ): void {
+    const safeTok = Math.max(0, Math.round(tokens));
+    this.liveThoughtsTokens = safeTok;
+    this.readout.updateCognitionTokenHud(safeTok, badgeState);
+    this.wings.updateTelemetry({
+      status: this.liveHttpStatus,
+      ttfbMs: this.liveTtfbMs,
+      tokPerSec: this.currentTokPerSec,
+      promptTokens: this.livePromptTokens,
+      thoughtsTokens: safeTok,
+      outputTokens: this.liveOutputTokens,
+      finishReason: locked ? 'STOP' : undefined
+    });
+    const diag = this.core3D.getDiagnostics();
+    this.readout.updatePodTelemetry({
+      httpStatus: this.liveHttpStatus,
+      ttfbMs: this.liveTtfbMs,
+      tokPerSec: this.currentTokPerSec,
+      promptTokens: this.livePromptTokens,
+      thoughtsTokens: safeTok,
+      outputTokens: this.liveOutputTokens,
+      exposure: diag.exposure,
+      bloomThreshold: diag.bloomThreshold
+    });
+    this.visorFx.setNodeStatus('COGNITION', {
+      status: badgeState,
+      detail: cardDetail ?? `${safeTok} TOK · ${locked ? 'TRACED' : 'STREAM'}`,
+      cognitionActive: !locked,
+      instant: true
+    });
   }
 
   private sleepDemo(ms: number, runId: number): Promise<boolean> {
@@ -1531,6 +1576,9 @@ class AegisApp {
   private syncDemoMetrics(tokPerSec: number, velocityTokPerSec = tokPerSec): void {
     this.currentTokPerSec = tokPerSec;
     this.core3D.setTokenVelocity(velocityTokPerSec);
+    if (this.liveThoughtsTokens > 0) {
+      this.readout.updateCognitionTokenHud(this.liveThoughtsTokens);
+    }
     this.wings.updateTelemetry({
       status: this.liveHttpStatus,
       ttfbMs: this.liveTtfbMs,
@@ -1600,11 +1648,7 @@ class AegisApp {
     this.setLiveSignature(DEMO_THOUGHT_SIGNATURE);
     this.readout.updateSignatureMatrix(DEMO_THOUGHT_SIGNATURE, 386);
     this.readout.finalizeCognition(DEMO_COGNITION_TEXT, false);
-    this.visorFx.setNodeStatus('COGNITION', {
-      status: 'LOCKED',
-      detail: '386 TOK · TRACED',
-      cognitionActive: false
-    });
+    this.syncThoughtTokensAllSurfaces(386, 'LOCKED', '386 TOK · TRACED', true);
     this.visorFx.setNodeStatus('AGENT_OPS', {
       status: '4 OPS',
       detail: 'STAGED_READY · 0 DROPS',
@@ -2163,7 +2207,9 @@ class AegisApp {
     this.clearStagedMedia(false);
 
     const requestId = `req_${Date.now()}`;
+    const turnGen = ++this.turnGenId;
     this.clearDemoTimers();
+    this.readout.exitDemoSandbox({ keepArtifacts: false });
     kineticText.abortAllStreams();
     this.demoActive = false;
     this.presentationActive = true;
@@ -2198,26 +2244,15 @@ class AegisApp {
     });
     this.visorFx.setArtifactQuickVisible(false);
 
-    // Pure Event-Driven Turn Start: only focus MEMORY if active session actually has vault history
+    // Record vault context pulse on orbital badge without hijacking opening Pod stage ahead of COGNITION
     const storedTurnCount = this.readout.getStoredTurnCount();
     if (storedTurnCount > 0) {
-      const latestTurn = this.activeTurns[this.activeTurns.length - 1];
       this.visorFx.setNodeStatus('MEMORY', {
         status: 'CONTEXT',
         detail: `${storedTurnCount} TURNS INJECTED`
       });
-      this.director.enqueueSatellite(
-        'MEMORY',
-        [
-          `CTX_INJECT // idb://aegis_mk85_vault/turns (${this.activeTurns.length} turns)`,
-          `LATEST SEQ_${String(latestTurn.seq).padStart(2, '0')} > ${(latestTurn.userText || '[OPTICAL]').slice(0, 120)}`
-        ].join('\n'),
-        () => {
-          this.visorFx.spawnOrbitalPulse('MEMORY', 'CORE', 'accent');
-        },
-        0.42,
-        'telemetry'
-      );
+      this.visorFx.spawnOrbitalPulse('MEMORY', 'CORE', 'accent');
+      this.core3D.launchSignalPulse('MEMORY', 'CORE', 'accent');
     }
 
     // Fix UPLINK false-positive ERR: status=-1 represents active PENDING handshake
@@ -2230,8 +2265,9 @@ class AegisApp {
     this.setLiveSignature(undefined);
 
     const nextSeq = (this.activeTurns[this.activeTurns.length - 1]?.seq ?? 0) + 1;
-    this.activeLiveTurn = this.readout.beginLiveTurn(nextSeq, rawText);
+    this.activeLiveTurn = this.readout.beginLiveTurn(nextSeq, rawText, turnGen);
 
+    this.wings.clearWiretap();
     this.wings.resetTickerForStream();
     this.wings.updateTelemetry({ status: -1, ttfbMs: 0, tokPerSec: 0 });
     this.setState('UPLINK_WAIT');
@@ -2309,39 +2345,23 @@ class AegisApp {
     this.visorFx.pushWireTickerFrame(
       `${packet.dir}#${String(packet.id).padStart(2, '0')} Δ${packet.deltaMs}ms ${packet.bytes}B${sigPart}`
     );
-    if (this.director.getCurrentTarget() === 'TELEMETRY') {
-      this.director.updateSatelliteMicro(
-        'TELEMETRY',
-        [
-          `HTTP ${this.liveHttpStatus || 200} │ #${packet.id} Δ${packet.deltaMs}ms │ ${packet.bytes}B │ ${this.currentTokPerSec.toFixed(1)}t/s`,
-          (packet.rawLine || packet.summary).slice(0, 260)
-        ].join('\n')
-      );
-    }
     this.readout.pushScopeImpulse(packet.bytes, packet.kind === 'THOUGHT', packet.deltaMs);
   }
 
   private handleWorkerMessage(msg: WorkerOutMessage): void {
     if (msg.requestId !== this.activeRequestId) return;
+    const expectedTurnGen = this.turnGenId;
 
     switch (msg.type) {
       case 'STREAM_OPEN': {
         this.liveHttpStatus = msg.status;
         this.wings.updateTelemetry({ status: msg.status, protocolUsed: msg.protocolUsed });
-        if (!this.activeThoughtAccum.trim()) {
-          this.director.enqueueSatellite(
-            'TELEMETRY',
-            [
-              `HTTP/${msg.status} OPEN // ${msg.protocolUsed}`,
-              `UPLINK > generativelanguage.googleapis.com SSE stream active`
-            ].join('\n'),
-            () => {
-              this.visorFx.spawnOrbitalPulse('CORE', 'TELEMETRY', 'accent');
-            },
-            0.38,
-            'telemetry'
-          );
-        }
+        this.visorFx.setNodeStatus('TELEMETRY', {
+          status: String(msg.status),
+          detail: `${msg.protocolUsed} · STREAM`,
+          instant: true
+        });
+        this.visorFx.spawnOrbitalPulse('CORE', 'TELEMETRY', 'accent');
         break;
       }
       case 'PROTOCOL_FALLBACK': {
@@ -2359,23 +2379,17 @@ class AegisApp {
         break;
       }
       case 'AGENT_COMPILE_PROGRESS': {
+        this.readout.setPhaseSourceStreaming('COGNITION', false);
         const kb = (msg.bufferedBytes / 1024).toFixed(1);
-        const hexOff = msg.bufferedBytes.toString(16).toUpperCase().padStart(4, '0');
         const isArtifact = msg.toolName === 'deploy_orbital_artifact';
         const targetNode: OrbitalNodeId = isArtifact ? 'ARTIFACT_BAY' : 'AGENT_OPS';
-        const microMsg = [
-          `PIPE // ${msg.toolName} [BUF 0x0000..0x${hexOff}]`,
-          isArtifact
-            ? `> compiling artifact buffer (+${kb}KB) | ${msg.bufferedBytes}B streamed`
-            : `> assembling JSON call args (+${kb}KB) | ${msg.bufferedBytes}B`
-        ].join('\n');
         this.visorFx.setNodeStatus(targetNode, {
           status: 'COMPILING',
           detail: `${msg.toolName} · +${kb}KB`,
           toolActive: !isArtifact,
-          artifactReady: isArtifact
+          artifactReady: isArtifact,
+          instant: true
         });
-        this.director.enqueueSatellite(targetNode, microMsg, undefined, undefined, 'telemetry');
         this.visorFx.spawnOrbitalPulse('CORE', targetNode, 'compile');
         this.core3D.launchSignalPulse('CORE', targetNode, 'compile');
         break;
@@ -2388,7 +2402,8 @@ class AegisApp {
           msg.step,
           msg.name,
           msg.args,
-          msg.rawBytes
+          msg.rawBytes,
+          expectedTurnGen
         );
         break;
       }
@@ -2404,6 +2419,7 @@ class AegisApp {
         if (msg.phase === 'COGNITION') {
           this.setState('COGNITION_STREAM');
         } else {
+          this.readout.setPhaseSourceStreaming('COGNITION', false);
           if (this.speechGateOpen) {
             this.setState('SYNTHESIS_STREAM');
           } else {
@@ -2429,31 +2445,27 @@ class AegisApp {
         }
 
         if (msg.thoughtDelta || msg.hasNativeThought) {
+          this.readout.setPhaseSourceStreaming('COGNITION', msg.phase === 'COGNITION');
           if (!this.openedCognitionForTurn) {
             this.openedCognitionForTurn = true;
             if (!this.director.isManualOverride()) {
-              this.director.promoteImmediateSatellite('COGNITION', 'left-upper');
+              this.director.enqueueSatellite(
+                'COGNITION',
+                msg.thoughtDelta || '// Acquiring native cognition stream...',
+                undefined,
+                undefined,
+                'prose'
+              );
             } else if (!this.readout.getOpenNodeId()) {
               this.readout.openPod('COGNITION', { source: 'director', zone: 'left-upper' });
             }
           }
           if (msg.thoughtDelta) {
-            const isFirstNativeThoughtChunk =
-              !this.cognitionStreamPreviewSet &&
-              Boolean(msg.hasNativeThought) &&
-              Boolean(msg.thoughtDelta.trim());
             this.activeThoughtAccum += msg.thoughtDelta;
             this.director.touchActiveSatellite('COGNITION');
             this.readout.updateLiveThought(this.activeThoughtAccum, msg.thoughtDelta);
-            if (isFirstNativeThoughtChunk) {
+            if (!this.cognitionStreamPreviewSet && Boolean(msg.thoughtDelta.trim())) {
               this.cognitionStreamPreviewSet = true;
-              const preview = this.activeThoughtAccum.replace(/\s+/g, ' ').trim().slice(0, 44);
-              this.visorFx.setNodeStatus('COGNITION', {
-                status: 'STREAMING',
-                detail: `STREAMING · ${preview}`,
-                cognitionActive: true,
-                instant: true
-              });
             }
           }
         }
@@ -2461,14 +2473,22 @@ class AegisApp {
         this.liveTtfbMs = msg.ttfbMs;
         if (msg.metrics.modelVersion) this.liveModelVersion = msg.metrics.modelVersion;
         if (msg.metrics.promptTokens !== undefined) this.livePromptTokens = msg.metrics.promptTokens;
-        if (msg.metrics.thoughtsTokens !== undefined) {
-          this.liveThoughtsTokens = resolveThoughtTokenCount(
-            msg.metrics.thoughtsTokens,
-            this.activeThoughtAccum,
-            Boolean(msg.hasNativeThought)
-          );
-        }
         if (msg.metrics.outputTokens !== undefined) this.liveOutputTokens = msg.metrics.outputTokens;
+
+        const liveThoughtTok = resolveThoughtTokenCount(
+          msg.metrics.thoughtsTokens,
+          this.activeThoughtAccum,
+          Boolean(msg.hasNativeThought)
+        );
+        const thoughtPreview = this.activeThoughtAccum
+          ? `${liveThoughtTok} TOK · ${this.activeThoughtAccum.replace(/\s+/g, ' ').trim().slice(0, 32)}`
+          : `${liveThoughtTok} TOK`;
+        this.syncThoughtTokensAllSurfaces(
+          liveThoughtTok,
+          msg.phase === 'COGNITION' ? 'STREAMING' : 'TRACED',
+          thoughtPreview,
+          false
+        );
 
         this.core3D.setTokenVelocity(msg.tokPerSec);
         this.wings.updateTelemetry({
@@ -2480,6 +2500,10 @@ class AegisApp {
         break;
       }
       case 'STREAM_DONE': {
+        this.readout.setPhaseSourceStreaming('COGNITION', false);
+        this.readout.setPhaseSourceStreaming('AGENT_OPS', false);
+        this.readout.setPhaseSourceStreaming('ARTIFACT_BAY', false);
+
         const finalThoughtsTokens = resolveThoughtTokenCount(
           msg.metrics.thoughtsTokens,
           msg.thoughtText,
@@ -2492,27 +2516,26 @@ class AegisApp {
           this.setLiveSignature(msg.thoughtSignature);
         }
         this.readout.updateSignatureMatrix(msg.thoughtSignature, finalMetrics.totalTokens);
-        this.readout.finalizeCognition(msg.thoughtText, msg.usedSyntheticThought);
-        this.visorFx.setNodeStatus('COGNITION', {
-          status: msg.usedSyntheticThought ? 'SYNTHETIC' : 'LOCKED',
-          detail: msg.usedSyntheticThought
-            ? 'SYNTHETIC TRACE'
+        this.liveHttpStatus = msg.metrics.status;
+        this.liveModelVersion = msg.metrics.modelVersion || this.liveModelVersion;
+        this.livePromptTokens = msg.metrics.promptTokens;
+        this.liveOutputTokens = msg.metrics.outputTokens;
+        this.liveTtfbMs = msg.metrics.ttfbMs;
+        this.currentTokPerSec = msg.metrics.tokPerSec;
+        this.syncThoughtTokensAllSurfaces(
+          finalThoughtsTokens,
+          msg.usedSyntheticThought ? 'SYNTHETIC' : 'LOCKED',
+          msg.usedSyntheticThought
+            ? `${finalThoughtsTokens} TOK · SYNTH`
             : `${finalThoughtsTokens} TOK · TRACED`,
-          cognitionActive: false,
-          instant: true
-        });
+          true
+        );
+        this.readout.finalizeCognition(msg.thoughtText, msg.usedSyntheticThought);
         this.visorFx.setNodeStatus('AGENT_OPS', {
           status: `${this.readout.getActiveTurnAgentSteps().length} OPS`,
           detail: `${this.activeMood} · ${this.activeFocusTopic}`,
           toolActive: false
         });
-        this.liveHttpStatus = msg.metrics.status;
-        this.liveModelVersion = msg.metrics.modelVersion || this.liveModelVersion;
-        this.livePromptTokens = msg.metrics.promptTokens;
-        this.liveThoughtsTokens = finalThoughtsTokens;
-        this.liveOutputTokens = msg.metrics.outputTokens;
-        this.liveTtfbMs = msg.metrics.ttfbMs;
-        this.currentTokPerSec = msg.metrics.tokPerSec;
         this.wings.updateTelemetry(finalMetrics);
         this.core3D.setTokenVelocity(0);
         this.activeLiveTurn?.finalize(msg.fullRenderedHtml, finalMetrics, false);
@@ -2538,7 +2561,7 @@ class AegisApp {
             () => {
               this.visorFx.spawnOrbitalPulse('CORE', 'TELEMETRY', 'accent');
             },
-            0.35,
+            undefined,
             'telemetry'
           );
         }
@@ -2547,6 +2570,7 @@ class AegisApp {
           audioEngine.flushStreamingSpeech();
           if (!this.corePulse.isActive() && !audioEngine.hasPendingOrActiveSpeech()) {
             this.presentationActive = false;
+            this.readout.setTurnPresentationActive(false);
             this.setState('STANDBY');
           }
         } else {
@@ -2557,6 +2581,8 @@ class AegisApp {
       }
       case 'STREAM_ABORTED': {
         this.presentationActive = false;
+        this.readout.setTurnPresentationActive(false);
+        this.readout.abortIncrementalStreams();
         audioEngine.cancelSpeech();
         this.speechGateOpen = false;
         this.gatedTtsBuffer = '';
@@ -2593,6 +2619,8 @@ class AegisApp {
       }
       case 'STREAM_ERROR': {
         this.presentationActive = false;
+        this.readout.setTurnPresentationActive(false);
+        this.readout.abortIncrementalStreams();
         audioEngine.cancelSpeech();
         audioEngine.playFault();
         this.speechGateOpen = false;
@@ -2630,8 +2658,12 @@ class AegisApp {
     step: number,
     name: AgentToolName,
     args: Record<string, unknown>,
-    rawBytes: number
+    rawBytes: number,
+    expectedTurnGen: number
   ): Promise<void> {
+    if (expectedTurnGen !== this.turnGenId || requestId !== this.activeRequestId) return;
+    this.readout.setPhaseSourceStreaming('COGNITION', false);
+    this.readout.setPhaseSourceStreaming('AGENT_OPS', true);
     const t0 = performance.now();
     const trace: AgentStepTrace = {
       id: callId,
@@ -2673,6 +2705,7 @@ class AegisApp {
             String(args.query || ''),
             Number(args.limit || 5)
           );
+          if (expectedTurnGen !== this.turnGenId || requestId !== this.activeRequestId) return;
           const rawMem = JSON.stringify(res.matches[0] ?? { indexed: res.totalTurns, matches: 0 });
           this.director.enqueueSatellite(
             'MEMORY',
@@ -2710,7 +2743,7 @@ class AegisApp {
               vb.classList.toggle('is-active', enable);
             }
           } else if (action === 'set_sfx_mute') {
-            const mute = val === 'on' || val === 'true' || val === '1' || val === 'mute';
+            const mute = val === 'on' || val.includes('true') || val === '1' || val === 'mute';
             audioEngine.setMuted(mute);
             const ab = document.getElementById('btn-audio-mute');
             if (ab) ab.textContent = mute ? 'SFX: MUTED' : 'SFX: ON';
@@ -2753,7 +2786,6 @@ class AegisApp {
             bytes,
             createdAt: Date.now()
           };
-          // Stage into NODE 03 with badge glow + [OPEN ARTIFACT] button WITHOUT auto-opening pod
           this.readout.stageArtifact(artifact);
           this.visorFx.spawnOrbitalPulse('CORE', 'ARTIFACT_BAY', 'compile');
           this.core3D.launchSignalPulse('CORE', 'ARTIFACT_BAY', 'compile');
@@ -2832,6 +2864,7 @@ class AegisApp {
       result = { error: err instanceof Error ? err.message : 'Tool execution error' };
     }
 
+    if (expectedTurnGen !== this.turnGenId) return;
     const durationMs = Math.max(1, Math.round(performance.now() - t0));
     this.readout.finishAgentStep(callId, result, durationMs, isErr);
 
@@ -2991,17 +3024,16 @@ class AegisApp {
   private startDynamicDemo(): void {
     this.stopDemo({ returnDirector: false });
     this.readout.closePod();
-    this.readout.clearTransientFault();
-    this.readout.clearWiretapHistory();
     this.wings.clearWiretap();
     this.cmdStatusLeft.classList.remove('is-error');
     this.resetTurnAndSatelliteFaults();
-    this.readout.resetTurnAgentAndArtifacts();
+    this.readout.enterDemoSandbox();
     if (this.state === 'FAULT_RECOVERY') {
       this.setState('STANDBY');
     }
 
     const runId = ++this.demoRunId;
+    const turnGen = ++this.turnGenId;
     this.demoActive = true;
     this.presentationActive = true;
     this.phaseLockPlayed = false;
@@ -3028,14 +3060,14 @@ class AegisApp {
     this.readout.setCognitionRawMode(true);
     this.readout.setArtifactRawMode(true);
 
-    const nextSeq = (this.activeTurns[this.activeTurns.length - 1]?.seq ?? 0) + 1;
-    this.readout.beginLiveTurn(nextSeq, DEMO_DIRECTIVE);
+    this.readout.beginLiveTurn(1, DEMO_DIRECTIVE, turnGen, true);
     this.cmdStatusLeft.textContent = `DEMO // ${DEMO_DIRECTIVE}`;
 
     this.visorFx.setNodeStatus('COGNITION', {
       status: 'ARMED',
-      detail: 'AWAITING STREAM',
-      cognitionActive: false
+      detail: '0 TOK · AWAITING STREAM',
+      cognitionActive: false,
+      instant: true
     });
     this.visorFx.setNodeStatus('AGENT_OPS', {
       status: 'ARMED',
@@ -3048,8 +3080,8 @@ class AegisApp {
       artifactReady: false
     });
     this.visorFx.setNodeStatus('MEMORY', {
-      status: `${this.readout.getStoredTurnCount()}T`,
-      detail: `${this.readout.getStoredTurnCount()} TURNS · VAULT READY`
+      status: 'SANDBOX',
+      detail: 'TRANSIENT DEMO AUDIT'
     });
     this.visorFx.setNodeStatus('TELEMETRY', {
       status: 'UPLINK',
@@ -3064,12 +3096,29 @@ class AegisApp {
     // Gently revolve 3D Core so satellites sweep smoothly across depth planes
     this.core3D.nudgeOrbit(0.68, 0.14);
 
-    void this.runDemoSequence(runId);
+    void this.runDemoSequence(runId, turnGen);
   }
 
-  private async runDemoSequence(runId: number): Promise<void> {
+  private async waitDemoPaneDrain(
+    runId: number,
+    turnGen: number,
+    nodeId: OrbitalNodeId,
+    maxWaitMs = 4500
+  ): Promise<boolean> {
+    const startPerf = performance.now();
+    while (!this.readout.isPaneStreamDone(nodeId)) {
+      if (!this.demoActive || runId !== this.demoRunId || turnGen !== this.turnGenId) return false;
+      if (performance.now() - startPerf >= maxWaitMs) break;
+      if (!(await this.sleepDemo(40, runId))) return false;
+    }
+    return this.demoActive && runId === this.demoRunId && turnGen === this.turnGenId;
+  }
+
+  private async runDemoSequence(runId: number, turnGen: number): Promise<void> {
     let pktSeq = 0;
     let lastDemoPacketPerf = performance.now();
+    const isCurrentDemo = (): boolean =>
+      this.demoActive && runId === this.demoRunId && turnGen === this.turnGenId;
     const makePacket = (
       dir: WiretapPacket['dir'],
       kind: WiretapPacket['kind'],
@@ -3093,6 +3142,7 @@ class AegisApp {
     };
 
     const pushPacket = (pkt: WiretapPacket) => {
+      if (!isCurrentDemo()) return;
       this.wings.pushWiretapPacket(pkt);
       this.readout.pushPodWiretapPreview(pkt, { skipJsonReplace: true });
       const sigPart = this.liveSigPreview
@@ -3141,11 +3191,8 @@ class AegisApp {
       const frac = (idx + 1) / Math.max(1, total);
       const tps = Number((22.0 + frac * 29.4).toFixed(1));
       this.syncDemoMetrics(tps);
-      if (idx % 3 === 0) {
-        audioEngine.playDataStreamTick(this.visorFx.getNodePanX('TELEMETRY'), false, 'telemetry');
-      }
     });
-    if (!txOk) return;
+    if (!txOk || !isCurrentDemo()) return;
 
     this.liveHttpStatus = 200;
     this.liveTtfbMs = 118;
@@ -3169,16 +3216,14 @@ class AegisApp {
       const frac = (idx + 1) / Math.max(1, total);
       const tps = Number((51.4 + frac * 8.4 + Math.sin(idx * 0.6) * 1.6).toFixed(1));
       this.syncDemoMetrics(tps);
-      if (idx % 3 === 0) {
-        audioEngine.playDataStreamTick(this.visorFx.getNodePanX('TELEMETRY'), false, 'telemetry');
-      }
     });
-    if (!rxOk) return;
+    if (!rxOk || !isCurrentDemo()) return;
 
     this.readout.finishTelemetryJsonStream();
-    if (!(await this.sleepDemo(320, runId))) return;
+    if (!(await this.waitDemoPaneDrain(runId, turnGen, 'TELEMETRY', 2200))) return;
+    if (!(await this.sleepDemo(280, runId))) return;
 
-    // ACT 2 — 01 // COGNITION (~5.9s)
+    // ACT 2 — 01 // COGNITION
     this.switchDemoPod('COGNITION', 'left-upper', 'TELEMETRY', 'cognition');
     this.setState('COGNITION_STREAM');
     this.setMoodState('ANALYTICAL', 'PHASE_DRIFT_AUDIT');
@@ -3187,36 +3232,25 @@ class AegisApp {
     this.readout.setCognitionRawMode(true);
     this.readout.setDemoThoughtStreaming(true);
 
-    this.visorFx.setNodeStatus('COGNITION', {
-      status: 'STREAMING',
-      detail: 'PHASE SKEW +14.8ms',
-      cognitionActive: true
-    });
-
-    const cogSteps = buildDemoChunks(DEMO_COGNITION_TEXT, { targetTotalMs: 5350 });
+    const cogSteps = buildDemoChunks(DEMO_COGNITION_TEXT, { targetTotalMs: 4200 });
     const cogOk = await this.streamDemoChunks(runId, cogSteps, (chunk, idx, total) => {
       this.activeThoughtAccum += chunk;
       this.readout.updateLiveThought(this.activeThoughtAccum, chunk);
       this.director.touchActiveSatellite('COGNITION');
       const frac = (idx + 1) / Math.max(1, total);
-      this.liveThoughtsTokens = Math.min(386, Math.max(14, Math.round(frac * 386)));
+      const tokNow = Math.min(386, Math.max(14, Math.round(frac * 386)));
       const tps = Number(
         (63.4 + Math.sin(idx * 0.45) * 8.2 + Math.cos(idx * 0.21) * 2.4).toFixed(1)
       );
-      this.syncDemoMetrics(tps);
-      if (idx === Math.floor(total * 0.36)) {
-        this.visorFx.setNodeStatus('COGNITION', {
-          status: 'STREAMING',
-          detail: 'REJECT HARD RESET',
-          cognitionActive: true
-        });
-      } else if (idx === Math.floor(total * 0.7)) {
-        this.visorFx.setNodeStatus('COGNITION', {
-          status: 'STREAMING',
-          detail: 'STAGING 4-TOOL CHAIN',
-          cognitionActive: true
-        });
-      }
+      this.currentTokPerSec = tps;
+      this.core3D.setTokenVelocity(tps);
+      const detailText =
+        frac >= 0.7
+          ? `${tokNow} TOK · STAGING 4-TOOL CHAIN`
+          : frac >= 0.36
+            ? `${tokNow} TOK · REJECT HARD RESET`
+            : `${tokNow} TOK · PHASE SKEW +14.8ms`;
+      this.syncThoughtTokensAllSurfaces(tokNow, 'STREAMING', detailText, false);
       if (idx % 3 === 0) {
         const thoughtFrame = {
           modelVersion: this.liveModelVersion,
@@ -3246,29 +3280,23 @@ class AegisApp {
           `data: ${JSON.stringify(thoughtFrame)}`,
           thoughtFrame
         );
-        audioEngine.playDataStreamTick(this.visorFx.getNodePanX('COGNITION'), false, 'prose');
       }
     });
-    if (!cogOk) return;
+    if (!cogOk || !isCurrentDemo()) return;
 
     this.readout.setDemoThoughtStreaming(false);
-    this.liveThoughtsTokens = 386;
-    this.syncDemoMetrics(67.8);
-    this.visorFx.setNodeStatus('COGNITION', {
-      status: 'LOCKED',
-      detail: '386 TOK · TRACED',
-      cognitionActive: false,
-      instant: true
-    });
-    if (!(await this.sleepDemo(550, runId))) return;
+    this.currentTokPerSec = 67.8;
+    this.syncThoughtTokensAllSurfaces(386, 'LOCKED', '386 TOK · TRACED', true);
+    if (!(await this.waitDemoPaneDrain(runId, turnGen, 'COGNITION', 3200))) return;
+    if (!(await this.sleepDemo(360, runId))) return;
 
-    // ACT 3 — 02 // AGENT_OPS + Wiretap [TAP] (~7.5s)
+    // ACT 3 — 02 // AGENT_OPS + Wiretap [TAP]
     this.switchDemoPod('AGENT_OPS', 'right-upper', 'COGNITION', 'tool');
     this.setMoodState('TACTICAL_ALERT', 'BUFFER_ISOLATION');
     this.visorFx.triggerSonarPing();
 
     for (const tool of DEMO_TOOL_STEPS) {
-      if (!this.demoActive || runId !== this.demoRunId) return;
+      if (!isCurrentDemo()) return;
 
       const callId = `call_demo_${runId}_${tool.step}_${tool.idSuffix}`;
       this.visorFx.setNodeStatus('AGENT_OPS', {
@@ -3308,7 +3336,7 @@ class AegisApp {
       });
 
       const txJsonStr = `TX_CALL > ${JSON.stringify(txCallPayload, null, 2)}\n`;
-      const txToolSteps = buildDemoChunks(txJsonStr, { targetTotalMs: 620 });
+      const txToolSteps = buildDemoChunks(txJsonStr, { targetTotalMs: 560 });
       const txStepOk = await this.streamDemoChunks(runId, txToolSteps, (chunk, idx) => {
         this.readout.appendIncrementalAgentStepText(callId, chunk);
         const tps = Number((58.0 + ((idx + tool.step * 3) % 15) * 1.1).toFixed(1));
@@ -3344,10 +3372,9 @@ class AegisApp {
             `data: ${JSON.stringify(toolFrame)}`,
             toolFrame
           );
-          audioEngine.playDataStreamTick(this.visorFx.getNodePanX('AGENT_OPS'), false, 'telemetry');
         }
       });
-      if (!txStepOk) return;
+      if (!txStepOk || !isCurrentDemo()) return;
 
       this.readout.markIncrementalAgentStepExecPause(callId, 'EXEC...');
       if (tool.pulseTarget) {
@@ -3404,7 +3431,7 @@ class AegisApp {
       pushPacket(rxToolPkt);
 
       const rxJsonStr = `RX_RESP < ${JSON.stringify(rxRespPayload, null, 2)}`;
-      const rxToolSteps = buildDemoChunks(rxJsonStr, { targetTotalMs: 700 });
+      const rxToolSteps = buildDemoChunks(rxJsonStr, { targetTotalMs: 620 });
       const rxStepOk = await this.streamDemoChunks(runId, rxToolSteps, (chunk, idx) => {
         this.readout.appendIncrementalAgentStepText(callId, chunk);
         const tps = Number((63.5 + Math.sin((idx + tool.step) * 0.65) * 9.5).toFixed(1));
@@ -3440,13 +3467,12 @@ class AegisApp {
             `data: ${JSON.stringify(responseFrame)}`,
             responseFrame
           );
-          audioEngine.playDataStreamTick(this.visorFx.getNodePanX('AGENT_OPS'), false, 'telemetry');
         }
       });
-      if (!rxStepOk) return;
+      if (!rxStepOk || !isCurrentDemo()) return;
 
       this.readout.completeIncrementalAgentStep(callId, tool.result, tool.execPauseMs, false);
-      if (!(await this.sleepDemo(150, runId))) return;
+      if (!(await this.sleepDemo(140, runId))) return;
     }
 
     this.visorFx.setNodeStatus('AGENT_OPS', {
@@ -3454,9 +3480,10 @@ class AegisApp {
       detail: 'STAGED_READY · 0 DROPS',
       toolActive: false
     });
-    if (!(await this.sleepDemo(320, runId))) return;
+    if (!(await this.waitDemoPaneDrain(runId, turnGen, 'AGENT_OPS', 3600))) return;
+    if (!(await this.sleepDemo(300, runId))) return;
 
-    // ACT 4 — 03 // ARTIFACT_BAY (~7.05s)
+    // ACT 4 — 03 // ARTIFACT_BAY ([1] patch.ts + paced [2] manifest.json)
     this.setMoodState('RESOLUTE', 'CONTAINMENT_PATCH');
     this.readout.setArtifactRawMode(true);
     this.switchDemoPod('ARTIFACT_BAY', 'right-lower', 'AGENT_OPS', 'compile');
@@ -3473,7 +3500,7 @@ class AegisApp {
       artifactReady: true
     });
 
-    const artSteps = buildDemoChunks(DEMO_ARTIFACT_PATCH_TS, { targetTotalMs: 6200 });
+    const artSteps = buildDemoChunks(DEMO_ARTIFACT_PATCH_TS, { targetTotalMs: 4200 });
     const artOk = await this.streamDemoChunks(runId, artSteps, (chunk, idx, total) => {
       this.readout.appendArtifactChunk(chunk);
       const frac = (idx + 1) / Math.max(1, total);
@@ -3506,12 +3533,13 @@ class AegisApp {
           `data: ${JSON.stringify(artifactFrame)}`,
           artifactFrame
         );
-        audioEngine.playDataStreamTick(this.visorFx.getNodePanX('ARTIFACT_BAY'), false, 'telemetry');
       }
     });
-    if (!artOk) return;
+    if (!artOk || !isCurrentDemo()) return;
 
     this.readout.finishIncrementalArtifact();
+    if (!(await this.waitDemoPaneDrain(runId, turnGen, 'ARTIFACT_BAY', 3600))) return;
+
     this.readout.stageArtifact(
       {
         id: `art_demo_manifest_${runId}`,
@@ -3526,39 +3554,32 @@ class AegisApp {
       },
       { select: true }
     );
+    if (!(await this.waitDemoPaneDrain(runId, turnGen, 'ARTIFACT_BAY', 4200))) return;
+    if (!(await this.sleepDemo(420, runId))) return;
 
-    if (!(await this.sleepDemo(3600, runId))) return;
-
-    // ACT 5A — 04 // MEMORY_VAULT (full recap reveal + reading pause)
-    const vaultRes = await searchVaultMemory('', 3).catch(() => ({
-      totalSessions: this.sessions.length,
-      totalTurns: this.activeTurns.length,
-      matches: []
-    }));
-    if (!this.demoActive || runId !== this.demoRunId) return;
-
+    // ACT 5A — 04 // MEMORY_VAULT (isolated sandbox recap + reading pause)
     this.switchDemoPod('MEMORY', 'left-lower', 'ARTIFACT_BAY', 'accent');
     const memoryStageStartedAt = performance.now();
 
     this.visorFx.setNodeStatus('MEMORY', {
-      status: `${this.readout.getStoredTurnCount()}T`,
-      detail: `${this.readout.getStoredTurnCount()} TURNS · SECTOR_04 PATCH LOGGED`
+      status: 'SANDBOX',
+      detail: 'TRANSIENT RECAP LOGGED'
     });
     this.readout.setDemoMemoryDossierRecap(
-      'LIVE // COMMIT',
+      'SANDBOX // COMMIT',
       `HTTP 200 • TTFB 118ms • ${this.currentTokPerSec.toFixed(1)}t/s • 1216T`,
       DEMO_DIRECTIVE,
       DEMO_MEMORY_RECAP_SUMMARY
     );
 
     const memRecapLines = [
-      `VAULT_INDEX // idb://aegis_mk85_vault/turns (${vaultRes.totalSessions} SES · ${vaultRes.totalTurns} PRIOR)`,
-      'AUDIT_TRACE // PHASE +14.8ms ISOLATED · SLOTS 0x4F2A & 0x4F2B QUARANTINED',
-      'QUORUM_LOCK // uplink-b1, uplink-b2, uplink-b3 READY (0 UPLINK DROPS)',
-      'STAGED_OUT  // relay-containment-patch.ts (39L) + relay-patch-manifest.json'
+      'SANDBOX_VAULT // transient://relay-sector-04/audit (ISOLATED)',
+      'AUDIT_TRACE   // PHASE +14.8ms ISOLATED · SLOTS 0x4F2A & 0x4F2B QUARANTINED',
+      'QUORUM_LOCK   // uplink-b1, uplink-b2, uplink-b3 READY (0 UPLINK DROPS)',
+      'STAGED_OUT    // relay-containment-patch.ts (39L) + relay-patch-manifest.json'
     ].join('\n');
 
-    this.readout.beginMemoryLiveStream('// COMMITTING TURN RECAP TO MEMORY VAULT...\n');
+    this.readout.beginMemoryLiveStream('// COMMITTING SANDBOX RECAP...\n');
     const memSteps = buildDemoChunks(memRecapLines, { targetTotalMs: 1180 });
     const memOk = await this.streamDemoChunks(runId, memSteps, (chunk, idx) => {
       this.readout.appendMemoryLiveChunk(chunk);
@@ -3568,7 +3589,7 @@ class AegisApp {
         const memoryFrame = {
           metadata: {
             key: 'relay-sector-04/containment-audit',
-            operation: 'MEMORY_VAULT_COMMIT',
+            operation: 'SANDBOX_RECAP_COMMIT',
             chunk
           },
           usageMetadata: {
@@ -3581,39 +3602,34 @@ class AegisApp {
         pushDemoTrace(
           'RX',
           'META',
-          'MEMORY_VAULT dossier commit delta',
+          'MEMORY_VAULT sandbox recap delta',
           `data: ${JSON.stringify(memoryFrame)}`,
           memoryFrame
         );
-        audioEngine.playDataStreamTick(this.visorFx.getNodePanX('MEMORY'), false, 'telemetry');
       }
     });
-    if (!memOk) return;
+    if (!memOk || !isCurrentDemo()) return;
 
     this.readout.finishMemoryLiveStream();
-    while (!this.readout.isDemoMemoryRecapRevealDone()) {
+    while (!this.readout.isDemoMemoryRecapRevealDone() || !this.readout.isPaneStreamDone('MEMORY')) {
       if (!(await this.sleepDemo(50, runId))) return;
     }
-    const memoryDwellRemainingMs = Math.max(0, 3200 - (performance.now() - memoryStageStartedAt));
+    const memoryDwellRemainingMs = Math.max(0, 3100 - (performance.now() - memoryStageStartedAt));
     if (memoryDwellRemainingMs > 0 && !(await this.sleepDemo(memoryDwellRemainingMs, runId))) return;
 
-    // ACT 5B — 05 // TELEMETRY Final Usage Lock (~1.54s)
+    // ACT 5B — 05 // TELEMETRY Final Usage Lock
     this.switchDemoPod('TELEMETRY', 'right-upper', 'MEMORY', 'accent');
     this.setMoodState('RESOLUTE', 'WIRE_LOCKED');
     this.readout.finalizeCognition(this.activeThoughtAccum, false);
-    this.visorFx.setNodeStatus('COGNITION', {
-      status: 'LOCKED',
-      detail: '386 TOK · TRACED',
-      cognitionActive: false
-    });
 
     const finalTokPerSec = 68.4;
     this.liveHttpStatus = 200;
     this.liveTtfbMs = 118;
     this.liveLastDeltaMs = 11;
     this.livePromptTokens = 512;
-    this.liveThoughtsTokens = 386;
     this.liveOutputTokens = 318;
+    this.currentTokPerSec = finalTokPerSec;
+    this.syncThoughtTokensAllSurfaces(386, 'LOCKED', '386 TOK · TRACED', true);
     this.syncDemoMetrics(finalTokPerSec);
 
     const finalUsagePayload = {
@@ -3643,16 +3659,14 @@ class AegisApp {
       `// RX#${String(finalPkt.id).padStart(2, '0')} FINAL SSE usageMetadata LOCK\n`
     );
     const finalSteps = buildDemoChunks(finalPkt.rawJson, { targetTotalMs: 1260 });
-    const finalOk = await this.streamDemoChunks(runId, finalSteps, (chunk, idx) => {
+    const finalOk = await this.streamDemoChunks(runId, finalSteps, (chunk) => {
       this.readout.appendTelemetryJsonChunk(chunk);
       this.syncDemoMetrics(finalTokPerSec);
-      if (idx % 3 === 0) {
-        audioEngine.playDataStreamTick(this.visorFx.getNodePanX('TELEMETRY'), true, 'telemetry');
-      }
     });
-    if (!finalOk) return;
+    if (!finalOk || !isCurrentDemo()) return;
 
     this.readout.finishTelemetryJsonStream();
+    if (!(await this.waitDemoPaneDrain(runId, turnGen, 'TELEMETRY', 3000))) return;
     if (!(await this.sleepDemo(280, runId))) return;
 
     // ACT 6 — CORE_SPEAK (English TTS + Core Pulse Word Sync)
@@ -3661,7 +3675,7 @@ class AegisApp {
     this.gatedTtsBuffer = DEMO_SPEECH;
     this.gatedSpeechFlush = true;
     this.director.enqueueCoreSpeak(() => {
-      if (!this.demoActive || runId !== this.demoRunId) return;
+      if (!isCurrentDemo()) return;
       this.syncDemoMetrics(finalTokPerSec, 0);
       audioEngine.prepareVocalTurn(DEMO_SPEECH, 'en-US');
       this.openSpeechAndCoreGate();

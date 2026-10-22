@@ -2,8 +2,8 @@ const dirtyTrackers = new Set<SmartAutoFollow>();
 
 /**
  * Unified frame-batched auto-follow scroller:
- * - Pauses automatically when user scrolls up via wheel, scrollbar pointerdown, or touchmove.
- * - Resumes when user scrolls back near the bottom or when a new turn begins.
+ * - Pins follow state strictly to explicit user scroll intent (wheel, scrollbar drag, touch, keyboard).
+ * - Programmatic DOM writes, Pod height transitions, or row eviction NEVER falsely pause auto-follow.
  * - Batches at most 1 scrollTop write per RAF frame with all DOM reads executed before writes.
  */
 export class SmartAutoFollow {
@@ -11,13 +11,11 @@ export class SmartAutoFollow {
   private readonly nearBottomPx: number;
 
   private following = true;
-  private pointerHold = false;
+  private scrollbarDragActive = false;
   private lastUpIntentPerf = 0;
+  private lastDownIntentPerf = 0;
   private lastKnownScrollTop = 0;
-  private lastProgrammaticTop = -1;
-  private lastProgrammaticPerf = 0;
-  private lastObservedScrollHeight = 0;
-  private forceNextScroll = false;
+  private pendingAnchorEl: HTMLElement | null = null;
   private lastTouchY: number | null = null;
 
   private readonly onWheelBound: (e: WheelEvent) => void;
@@ -26,6 +24,7 @@ export class SmartAutoFollow {
   private readonly onTouchStartBound: (e: TouchEvent) => void;
   private readonly onTouchMoveBound: (e: TouchEvent) => void;
   private readonly onTouchEndBound: () => void;
+  private readonly onKeyDownBound: (e: KeyboardEvent) => void;
   private readonly onScrollBound: () => void;
 
   constructor(el: HTMLElement, nearBottomPx = 28) {
@@ -33,21 +32,34 @@ export class SmartAutoFollow {
     this.nearBottomPx = Math.max(28, nearBottomPx);
 
     this.onWheelBound = (e) => {
-      if (e.deltaY < 0) {
+      if (e.deltaY < -0.5) {
         this.pause();
+      } else if (e.deltaY > 0.5) {
+        this.lastDownIntentPerf = performance.now();
       }
     };
 
     this.onPointerDownBound = (e) => {
-      this.pointerHold = true;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, a, input, select, textarea')) return;
+      if (this.el.scrollHeight <= this.el.clientHeight + 2) return;
       const rect = this.el.getBoundingClientRect();
-      if (this.el.clientWidth > 0 && e.clientX >= rect.left + this.el.clientWidth - 18) {
-        this.pause();
+      const onScrollbar =
+        e.clientX >= rect.left + this.el.clientLeft + this.el.clientWidth ||
+        rect.right - e.clientX <= 14;
+      if (onScrollbar) {
+        this.scrollbarDragActive = true;
       }
     };
 
     this.onPointerUpBound = () => {
-      this.pointerHold = false;
+      if (!this.scrollbarDragActive) return;
+      this.scrollbarDragActive = false;
+      const dist = this.el.scrollHeight - this.el.clientHeight - this.el.scrollTop;
+      if (dist <= this.nearBottomPx) {
+        this.following = true;
+        this.lastUpIntentPerf = 0;
+      }
     };
 
     this.onTouchStartBound = (e) => {
@@ -57,8 +69,12 @@ export class SmartAutoFollow {
     this.onTouchMoveBound = (e) => {
       const y = e.touches[0]?.clientY;
       if (y === undefined) return;
-      if (this.lastTouchY !== null && y > this.lastTouchY + 2) {
-        this.pause();
+      if (this.lastTouchY !== null) {
+        if (y > this.lastTouchY + 3) {
+          this.pause();
+        } else if (y < this.lastTouchY - 3) {
+          this.lastDownIntentPerf = performance.now();
+        }
       }
       this.lastTouchY = y;
     };
@@ -67,27 +83,30 @@ export class SmartAutoFollow {
       this.lastTouchY = null;
     };
 
+    this.onKeyDownBound = (e) => {
+      const activeEl = document.activeElement;
+      const activeTag = activeEl?.tagName;
+      if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return;
+      if (!this.el.contains(activeEl) && !this.el.matches(':hover')) return;
+      if (e.key === 'ArrowUp' || e.key === 'PageUp' || e.key === 'Home') {
+        this.pause();
+      } else if (e.key === 'End') {
+        this.resume(true);
+      } else if (e.key === 'ArrowDown' || e.key === 'PageDown' || e.key === ' ') {
+        this.lastDownIntentPerf = performance.now();
+      }
+    };
+
     this.onScrollBound = () => {
       const curTop = this.el.scrollTop;
       const now = performance.now();
-      const movedUp = curTop < this.lastKnownScrollTop - 0.5;
-      const movedDown = curTop > this.lastKnownScrollTop + 0.5;
 
-      if (
-        !movedUp &&
-        now - this.lastProgrammaticPerf < 48 &&
-        Math.abs(curTop - this.lastProgrammaticTop) <= 1.5
-      ) {
-        this.lastKnownScrollTop = curTop;
-        return;
-      }
-
-      if (movedUp && (!this.following || curTop < this.lastProgrammaticTop - 0.5 || now - this.lastProgrammaticPerf >= 48)) {
+      if (this.scrollbarDragActive && curTop < this.lastKnownScrollTop - 1.5) {
         this.pause();
       } else if (
-        movedDown &&
-        !this.pointerHold &&
-        now - this.lastUpIntentPerf > 140
+        !this.following &&
+        now - this.lastUpIntentPerf > 120 &&
+        (this.scrollbarDragActive || now - this.lastDownIntentPerf < 650)
       ) {
         const dist = this.el.scrollHeight - this.el.clientHeight - curTop;
         if (dist <= this.nearBottomPx) {
@@ -105,21 +124,25 @@ export class SmartAutoFollow {
     this.el.addEventListener('touchmove', this.onTouchMoveBound, { passive: true });
     this.el.addEventListener('touchend', this.onTouchEndBound, { passive: true });
     this.el.addEventListener('touchcancel', this.onTouchEndBound, { passive: true });
+    window.addEventListener('keydown', this.onKeyDownBound, { passive: true });
     this.el.addEventListener('scroll', this.onScrollBound, { passive: true });
   }
 
   public isFollowing(): boolean {
-    return this.following && !this.pointerHold;
+    return this.following && !this.scrollbarDragActive;
   }
 
-  public scheduleScroll(): void {
-    if (!this.following || this.pointerHold) return;
+  public scheduleScroll(anchorEl?: HTMLElement | null): void {
+    if (!this.following || this.scrollbarDragActive) return;
+    if (anchorEl !== undefined) {
+      this.pendingAnchorEl = anchorEl;
+    }
     dirtyTrackers.add(this);
   }
 
   public pause(): void {
     this.following = false;
-    this.forceNextScroll = false;
+    this.pendingAnchorEl = null;
     this.lastUpIntentPerf = performance.now();
     dirtyTrackers.delete(this);
   }
@@ -127,8 +150,7 @@ export class SmartAutoFollow {
   public resume(scrollNow = false): void {
     this.following = true;
     this.lastUpIntentPerf = 0;
-    this.lastObservedScrollHeight = 0;
-    this.forceNextScroll = scrollNow;
+    this.pendingAnchorEl = null;
     if (scrollNow) {
       dirtyTrackers.add(this);
     }
@@ -136,38 +158,59 @@ export class SmartAutoFollow {
 
   public resetToTop(): void {
     this.following = false;
-    this.forceNextScroll = false;
+    this.pendingAnchorEl = null;
     this.lastUpIntentPerf = 0;
     dirtyTrackers.delete(this);
     this.el.scrollTop = 0;
     this.lastKnownScrollTop = 0;
-    this.lastProgrammaticTop = 0;
-    this.lastObservedScrollHeight = this.el.scrollHeight;
-    this.lastProgrammaticPerf = performance.now();
   }
 
-  public readTargetMetrics(): { targetTop: number; curTop: number } | null {
-    if (!this.following || this.pointerHold || !this.el.isConnected) return null;
+  public adjustForEvictedHeight(removedPx: number): void {
+    if (this.following || removedPx <= 0) return;
+    const nextTop = Math.max(0, this.el.scrollTop - removedPx);
+    this.el.scrollTop = nextTop;
+    this.lastKnownScrollTop = nextTop;
+  }
+
+  public readTargetMetrics(): {
+    targetTop: number;
+    curTop: number;
+    needsMoreFrames: boolean;
+  } | null {
+    if (!this.following || this.scrollbarDragActive || !this.el.isConnected) return null;
+    const clientHeight = this.el.clientHeight;
+    if (clientHeight <= 0) return null;
     const scrollHeight = this.el.scrollHeight;
-    if (scrollHeight < this.lastObservedScrollHeight) {
-      this.lastObservedScrollHeight = scrollHeight;
+    const maxScroll = Math.max(0, scrollHeight - clientHeight);
+    const curTop = this.el.scrollTop;
+
+    let desiredTop = maxScroll;
+    if (this.pendingAnchorEl && this.pendingAnchorEl.isConnected && this.el.contains(this.pendingAnchorEl)) {
+      const elRect = this.el.getBoundingClientRect();
+      const anchorRect = this.pendingAnchorEl.getBoundingClientRect();
+      const anchorBottom = curTop + (anchorRect.bottom - elRect.top);
+      desiredTop = Math.max(0, Math.min(maxScroll, anchorBottom - clientHeight + 36));
+    } else {
+      this.pendingAnchorEl = null;
     }
-    const hasNewContent = scrollHeight > this.lastObservedScrollHeight + 0.5;
-    if (!hasNewContent && !this.forceNextScroll) {
+
+    const delta = desiredTop - curTop;
+    if (Math.abs(delta) <= 0.75) {
       return null;
     }
-    this.forceNextScroll = false;
-    this.lastObservedScrollHeight = scrollHeight;
-    const maxScroll = Math.max(0, scrollHeight - this.el.clientHeight);
-    const curTop = this.el.scrollTop;
-    return { targetTop: maxScroll, curTop };
+    if (Math.abs(delta) > 32) {
+      return {
+        targetTop: curTop + delta * 0.42,
+        curTop,
+        needsMoreFrames: true
+      };
+    }
+    return { targetTop: desiredTop, curTop, needsMoreFrames: false };
   }
 
   public applyProgrammaticScroll(targetTop: number): void {
     this.el.scrollTop = targetTop;
     this.lastKnownScrollTop = targetTop;
-    this.lastProgrammaticTop = targetTop;
-    this.lastProgrammaticPerf = performance.now();
   }
 
   public destroy(): void {
@@ -180,6 +223,7 @@ export class SmartAutoFollow {
     this.el.removeEventListener('touchmove', this.onTouchMoveBound);
     this.el.removeEventListener('touchend', this.onTouchEndBound);
     this.el.removeEventListener('touchcancel', this.onTouchEndBound);
+    window.removeEventListener('keydown', this.onKeyDownBound);
     this.el.removeEventListener('scroll', this.onScrollBound);
   }
 }
@@ -192,15 +236,18 @@ export function flushSmartScrollFrame(): void {
   const batch = Array.from(dirtyTrackers);
   dirtyTrackers.clear();
 
-  const writes: Array<{ tracker: SmartAutoFollow; targetTop: number }> = [];
+  const writes: Array<{ tracker: SmartAutoFollow; targetTop: number; needsMoreFrames: boolean }> = [];
   for (const tracker of batch) {
     const m = tracker.readTargetMetrics();
-    if (m && Math.abs(m.curTop - m.targetTop) > 1) {
-      writes.push({ tracker, targetTop: m.targetTop });
+    if (m && Math.abs(m.curTop - m.targetTop) > 0.75) {
+      writes.push({ tracker, targetTop: m.targetTop, needsMoreFrames: m.needsMoreFrames });
     }
   }
 
   for (const item of writes) {
     item.tracker.applyProgrammaticScroll(item.targetTop);
+    if (item.needsMoreFrames) {
+      dirtyTrackers.add(item.tracker);
+    }
   }
 }

@@ -524,7 +524,7 @@ export class WingsController {
       this.gaugeOutBar.style.width = `${Math.min(100, (out / scaleMax) * 100)}%`;
     }
 
-    this.renderLiveTicker(m.status === -1);
+    this.renderLiveTicker(m.status === -1 || m.finishReason !== undefined);
   }
 
   public renderSessions(sessions: SessionRecord[], activeId: string): void {

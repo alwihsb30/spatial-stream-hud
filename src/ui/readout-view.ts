@@ -82,9 +82,14 @@ interface LiveAgentStepDom {
   cardEl: HTMLElement;
   statusEl: HTMLElement;
   ioEl: HTMLElement;
-  textNode: Text;
-  caretEl: HTMLSpanElement;
-  pendingAppend: string;
+  fullText: string;
+}
+
+interface LiveWireQueuedLine {
+  kind: 'header' | 'body';
+  text: string;
+  lineClass?: 'key' | 'string' | 'number';
+  dir?: WiretapPacket['dir'];
 }
 
 const POD_HEADERS: Record<OrbitalNodeId, string> = {
@@ -94,6 +99,15 @@ const POD_HEADERS: Record<OrbitalNodeId, string> = {
   MEMORY: 'NODE 04 // MEMORY_VAULT',
   TELEMETRY: 'NODE 05 // TELEMETRY'
 };
+
+function countWrappedLines(text: string, cols = 64): number {
+  if (!text) return 1;
+  let lines = 0;
+  for (const raw of text.split('\n')) {
+    lines += Math.max(1, Math.ceil(raw.length / cols));
+  }
+  return lines;
+}
 
 function formatSecBadge(ms: number): string {
   return `+${(Math.max(0, ms) / 1000).toFixed(2)}s`;
@@ -183,7 +197,8 @@ export class ReadoutView {
   private podLiveWireLedEl: HTMLElement;
   private podLiveWireToggleBtn: HTMLButtonElement;
   private podWiretapPackets: WiretapPacket[] = [];
-  private pendingPodLiveWirePackets: WiretapPacket[] = [];
+  private liveWireLineQueue: LiveWireQueuedLine[] = [];
+  private liveWireLineAccum = 0;
   private podLiveWirePacketCount = 0;
   private podLiveWireCollapsed = false;
   private podLiveWireLedTimer: number | null = null;
@@ -197,13 +212,25 @@ export class ReadoutView {
   private cogViewModeBtn: HTMLButtonElement;
   private cogRawViewMode = true;
   private lastThoughtSnapshot = '';
+  private lastThoughtTokenCount = 0;
+  private lastThoughtBadgeState = 'IDLE';
 
   // Timeline Rail
   private timelineNodesEl: HTMLElement;
   private standbyBtn: HTMLButtonElement;
 
   private turns: TurnRecord[] = [];
+  private cachedSessions: SessionRecord[] = [];
+  private cachedActiveSessionId = '';
   private activeTurnId: string | null = null;
+  private activeTurnGenId = 0;
+  private turnPresentationActive = false;
+  private phaseSourceStreaming = new Set<OrbitalNodeId>();
+  private revealedArtifactIds = new Set<string>();
+  private activeStreamingArtifactId: string | null = null;
+  private demoSandboxActive = false;
+  private demoSavedCogRawMode: boolean | null = null;
+  private demoSavedArtifactRawMode: boolean | null = null;
   private openNodeId: OrbitalNodeId | null = null;
   private activePodZone: PodZone = 'right-upper';
   private cognitionAutoScroll!: SmartAutoFollow;
@@ -214,8 +241,15 @@ export class ReadoutView {
   private wirePreviewAutoScroll!: SmartAutoFollow;
   private wireJsonAutoScroll!: SmartAutoFollow;
   private podLiveWireAutoScroll!: SmartAutoFollow;
-  private podResizeObserver: ResizeObserver | null = null;
-  private podResizeTimer: number | null = null;
+  private podHeightFloorForStage = 0;
+  private podHeightTransitionSec = 0;
+  private sideSwitchState: 'IDLE' | 'EXITING' | 'REPOSITIONED' = 'IDLE';
+  private sideSwitchElapsedSec = 0;
+  private pendingSideSwitchOpen: {
+    nodeId: OrbitalNodeId;
+    zone: PodZone;
+    source: 'manual' | 'director';
+  } | null = null;
   private selectedPodWireRowEl: HTMLElement | null = null;
   private objectUrls: string[] = [];
 
@@ -224,8 +258,10 @@ export class ReadoutView {
   private paletteCognitionHex = '#38bdf8';
   private paletteFaultHex = '#ef4444';
   private lastStopwatchText = '';
+  private scopeSampleAccum = 0;
+  private lastScopePushPerf = 0;
 
-  // Live Append-Only Raw Stream Buffers (batched once per RAF frame)
+  // Unified Paced Stream States
   private cogStartTime: number | null = null;
   private cogLiveActive = false;
   private demoThoughtStreamActive = false;
@@ -233,9 +269,7 @@ export class ReadoutView {
   private liveThoughtBlocks: LiveThoughtBlockDom[] = [];
   private stageBeatEmitted = new Set<number>();
   private lastSystemCardHtml = '';
-  private liveThoughtTextNode: Text | null = null;
-  private liveThoughtCaretEl: HTMLSpanElement | null = null;
-  private pendingThoughtAppend = '';
+  private liveThoughtRawEl: HTMLPreElement | null = null;
 
   // Incremental Append-Only Live Code Fence State for 03 // ARTIFACT_BAY & #pod-response
   private answerCarry = '';
@@ -244,23 +278,17 @@ export class ReadoutView {
   private answerFenceLangPending = false;
   private answerFenceLangBuf = '';
   private liveFenceArtifact: OrbitalArtifact | null = null;
-  private liveFenceCodeNode: Text | null = null;
-  private liveFenceCaretEl: HTMLSpanElement | null = null;
+  private liveFenceCodeEl: HTMLElement | null = null;
   private liveFenceHeaderLangEl: HTMLElement | null = null;
-  private pendingArtifactCodeAppend = '';
-  private liveAnswerRawNode: Text | null = null;
-  private pendingAnswerRawAppend = '';
+  private liveAnswerRawEl: HTMLPreElement | null = null;
+  private liveAnswerRawText = '';
 
-  // Incremental Agent Ops, Wiretap JSON, and Memory Log Stream Buffers (used by /demo)
+  // Incremental Agent Ops, Wiretap JSON, and Memory Log Stream Buffers
   private liveAgentStepDoms = new Map<string, LiveAgentStepDom>();
-  private liveTelemetryJsonNode: Text | null = null;
-  private liveTelemetryCaretEl: HTMLSpanElement | null = null;
-  private pendingTelemetryJsonAppend = '';
   private telemetryJsonStreamActive = false;
-  private liveMemoryLogNode: Text | null = null;
-  private liveMemoryCaretEl: HTMLSpanElement | null = null;
-  private pendingMemoryLogAppend = '';
+  private telemetryJsonStreamText = '';
   private memoryLogStreamActive = false;
+  private memoryLiveStreamText = '';
   private directTelemetryEls = new WeakSet<HTMLElement>();
 
   private callbacks: ReadoutCallbacks;
@@ -349,57 +377,106 @@ export class ReadoutView {
   }
 
   private initPodSizingObserver(): void {
-    if (typeof ResizeObserver !== 'undefined') {
-      this.podResizeObserver = new ResizeObserver(() => this.schedulePodResize());
-    }
-    window.addEventListener('resize', () => this.schedulePodResize(), { passive: true });
-  }
-
-  private observeActivePodContent(): void {
-    if (!this.podResizeObserver || !this.openNodeId) return;
-    this.podResizeObserver.disconnect();
-    const pane = this.podPanes.get(this.openNodeId);
-    if (!pane) return;
-    const observed = pane.querySelectorAll<HTMLElement>(
-      '.pod-pane-header, .thought-entry, .agent-step-card, .hud-codeblock, .pod-turn-item'
+    window.addEventListener(
+      'resize',
+      () => this.updatePodHeightDeterministically({ allowShrink: true }),
+      { passive: true }
     );
-    observed.forEach((el) => this.podResizeObserver?.observe(el));
   }
 
-  private schedulePodResize(): void {
-    if (this.podResizeTimer !== null) return;
-    this.podResizeTimer = window.setTimeout(() => {
-      this.podResizeTimer = null;
-      this.resizePodToContent();
-    }, 120);
+  private estimatePrimaryContentPx(nodeId: OrbitalNodeId): number {
+    switch (nodeId) {
+      case 'COGNITION': {
+        const snap = this.lastThoughtSnapshot.trim();
+        if (!snap) return 124;
+        const lines =
+          countWrappedLines(snap, 64) +
+          (this.cogRawViewMode ? 0 : Math.max(1, this.liveThoughtBlocks.length) * 2);
+        return Math.min(480, Math.max(132, lines * 20 + 20));
+      }
+      case 'AGENT_OPS': {
+        if (this.currentAgentSteps.length === 0) return 124;
+        let totalPx = 8;
+        for (const step of this.currentAgentSteps) {
+          const dom = this.liveAgentStepDoms.get(step.id);
+          const textLen = dom?.fullText
+            ? dom.fullText
+            : JSON.stringify({ args: step.args, res: step.result ?? null }, null, 2);
+          totalPx += 44 + countWrappedLines(textLen, 62) * 18;
+        }
+        return Math.min(500, Math.max(160, totalPx));
+      }
+      case 'ARTIFACT_BAY': {
+        const art = this.getSelectedArtifact();
+        if (!art) return 124;
+        const lines = Math.max(art.lines || 1, countWrappedLines(art.content, 64));
+        return Math.min(500, Math.max(160, lines * 19 + 48));
+      }
+      case 'MEMORY': {
+        if (!this.demoSandboxActive && !this.activeTurnId && !this.memoryLogStreamActive && this.turns.length === 0) {
+          return 156;
+        }
+        const respText = this.responseEl.textContent || this.liveAnswerRawText || '';
+        const dirText = this.directiveEl.textContent || '';
+        const logBonus = this.podMemoryLiveLogEl.hidden ? 0 : 76;
+        const lines = countWrappedLines(dirText, 58) + countWrappedLines(respText, 62) + 4;
+        return Math.min(490, Math.max(196, lines * 20 + logBonus + 64));
+      }
+      case 'TELEMETRY': {
+        const jsonLines = countWrappedLines(
+          this.telemetryJsonStreamText || this.podInlineWiretapJsonEl.textContent || '',
+          64
+        );
+        const rows = Math.min(8, this.podWiretapPackets.length);
+        return Math.min(520, Math.max(260, 140 + rows * 22 + Math.min(18, jsonLines) * 18));
+      }
+    }
   }
 
-  private resizePodToContent(): void {
+  private updatePodHeightDeterministically(opts: { allowShrink?: boolean } = {}): void {
+    const liveWireVisible =
+      this.openNodeId === 'COGNITION' ||
+      this.openNodeId === 'AGENT_OPS' ||
+      this.openNodeId === 'ARTIFACT_BAY' ||
+      this.openNodeId === 'MEMORY';
+    const liveWireExpanded = liveWireVisible && !this.podLiveWireCollapsed;
+    this.podEl.classList.toggle('has-live-wire-expanded', liveWireExpanded);
+
     if (!this.podEl.classList.contains('is-open') || !this.openNodeId) return;
-    const pane = this.podPanes.get(this.openNodeId);
-    if (!pane) return;
 
-    const chromeHeight = this.podEl.querySelector<HTMLElement>('.orbital-pod__chrome')?.scrollHeight ?? 0;
-    const headerHeight = pane.querySelector<HTMLElement>('.pod-pane-header')?.scrollHeight ?? 0;
-    const contentHeightByNode: Record<OrbitalNodeId, number> = {
-      COGNITION: this.cognitionEl.scrollHeight,
-      AGENT_OPS: this.agentStepsListEl.scrollHeight,
-      ARTIFACT_BAY: this.artifactViewerEl.scrollHeight,
-      MEMORY: Math.max(this.podScrollEl.scrollHeight, this.podMemoryLiveLogEl.scrollHeight),
-      TELEMETRY: this.podEl.querySelector<HTMLElement>('.pod-tel-content')?.scrollHeight ?? 0
+    const chromeHeight = 64;
+    const headerHeights: Record<OrbitalNodeId, number> = {
+      COGNITION: 78,
+      AGENT_OPS: 80,
+      ARTIFACT_BAY: 78,
+      MEMORY: 96,
+      TELEMETRY: 108
     };
-    const wireHeight = this.podLiveWireEl.classList.contains('is-visible')
+    const headerHeight = headerHeights[this.openNodeId];
+    const wireHeight = liveWireVisible
       ? 32 + (this.podLiveWireCollapsed ? 0 : Math.max(184, Math.min(224, window.innerHeight * 0.28)))
       : 0;
-    const maxHeight = Math.max(244, window.innerHeight - 176);
+    const maxHeight = Math.max(300, window.innerHeight - 176);
     const fixedHeight = chromeHeight + headerHeight + wireHeight + 28;
-    const availableContent = Math.max(96, maxHeight - fixedHeight);
-    const contentHeight = Math.max(96, Math.min(contentHeightByNode[this.openNodeId], availableContent));
-    const targetHeight = Math.max(244, Math.min(maxHeight, fixedHeight + contentHeight));
-    this.podEl.style.height = `${Math.round(targetHeight)}px`;
+    const minPrimaryPx = liveWireExpanded ? (this.openNodeId === 'MEMORY' ? 236 : 220) : 124;
+    const availablePrimary = Math.max(minPrimaryPx, maxHeight - fixedHeight);
+    const estimatedPrimary = this.estimatePrimaryContentPx(this.openNodeId);
+    const contentHeight = Math.max(minPrimaryPx, Math.min(estimatedPrimary, availablePrimary));
+    let targetHeight = Math.round(Math.max(244, Math.min(maxHeight, fixedHeight + contentHeight)));
+
+    if (this.turnPresentationActive && !opts.allowShrink) {
+      targetHeight = Math.max(this.podHeightFloorForStage, targetHeight);
+    }
+    this.podHeightFloorForStage = targetHeight;
+
+    const nextStyle = `${targetHeight}px`;
+    if (this.podEl.style.height !== nextStyle) {
+      this.podEl.style.height = nextStyle;
+      this.podHeightTransitionSec = 0.36;
+    }
   }
 
-  private syncLiveWireVisibility(): void {
+  private syncLiveWireVisibility(allowShrink = false): void {
     const visible =
       this.openNodeId === 'COGNITION' ||
       this.openNodeId === 'AGENT_OPS' ||
@@ -413,7 +490,7 @@ export class ReadoutView {
       String(visible && !this.podLiveWireCollapsed)
     );
     this.podLiveWireToggleBtn.textContent = this.podLiveWireCollapsed ? 'EXPAND' : 'COLLAPSE';
-    this.schedulePodResize();
+    this.updatePodHeightDeterministically({ allowShrink });
   }
 
   public setPaletteColors(primaryHex: string, cognitionHex: string, faultHex: string): void {
@@ -593,17 +670,25 @@ export class ReadoutView {
       this.cogViewModeBtn.classList.toggle('is-active', this.cogRawViewMode);
       const snapshot = this.lastThoughtSnapshot;
       if (snapshot.trim()) {
-        if (this.cogRawViewMode) {
-          this.renderRawThoughtDirect(snapshot, this.cogLiveActive);
+        if (!this.turnPresentationActive) {
+          this.liveThoughtRawEl = null;
+          if (this.cogRawViewMode) {
+            this.renderRawThoughtDirect(snapshot, false);
+          } else {
+            this.renderHistoricalThoughtBlocks(snapshot, true);
+          }
+          this.cognitionAutoScroll.resetToTop();
+        } else if (this.cogRawViewMode) {
+          this.liveThoughtBlocks = [];
+          this.mountRawThoughtElement(snapshot, true);
         } else {
-          this.liveThoughtTextNode = null;
-          this.pendingThoughtAppend = '';
-          this.renderHistoricalThoughtBlocks(
-            snapshot,
-            !this.cogLiveActive && !this.demoThoughtStreamActive
-          );
+          this.liveThoughtRawEl = null;
+          this.liveThoughtBlocks = [];
+          kineticText.clearElement(this.cognitionEl);
+          this.streamThoughtBlocksIncremental(snapshot, false);
         }
       }
+      this.updatePodHeightDeterministically({ allowShrink: true });
     });
 
     document.getElementById('btn-cog-copy')?.addEventListener('click', (e) => {
@@ -652,7 +737,12 @@ export class ReadoutView {
       this.artifactRawMode = !this.artifactRawMode;
       this.artifactModeBtn.textContent = this.artifactRawMode ? 'SOURCE' : 'RENDER';
       this.artifactModeBtn.classList.toggle('is-active', this.artifactRawMode);
-      this.renderArtifactBay(true, true);
+      const active = this.getSelectedArtifact();
+      if (active) {
+        this.revealedArtifactIds.delete(active.id);
+      }
+      this.renderArtifactBay(this.turnPresentationActive, true);
+      this.updatePodHeightDeterministically({ allowShrink: true });
     });
 
     document.getElementById('btn-artifact-iterate')?.addEventListener('click', () => {
@@ -738,7 +828,7 @@ export class ReadoutView {
     this.podLiveWireToggleBtn.addEventListener('click', () => {
       audioEngine.playClickPulse();
       this.podLiveWireCollapsed = !this.podLiveWireCollapsed;
-      this.syncLiveWireVisibility();
+      this.syncLiveWireVisibility(true);
     });
 
     this.podWiretapPreviewEl.addEventListener('click', (e) => {
@@ -756,14 +846,6 @@ export class ReadoutView {
       row.classList.add('is-selected');
       this.selectedPodWireRowEl = row;
     });
-  }
-
-  private createStreamingCaret(): HTMLSpanElement {
-    const caret = document.createElement('span');
-    caret.className = 'kinetic-caret';
-    caret.textContent = '▍';
-    caret.setAttribute('aria-hidden', 'true');
-    return caret;
   }
 
   private setTelemetryValueDirect(el: HTMLElement, val: string): void {
@@ -790,6 +872,112 @@ export class ReadoutView {
 
   public setDemoThoughtStreaming(active: boolean): void {
     this.demoThoughtStreamActive = active;
+    this.setPhaseSourceStreaming('COGNITION', active);
+  }
+
+  public setTurnPresentationActive(active: boolean): void {
+    this.turnPresentationActive = active;
+    if (!active) {
+      this.phaseSourceStreaming.clear();
+      kineticText.setActivePhase(null);
+      kineticText.completeAllPhaseEntries();
+    }
+  }
+
+  public setPhaseSourceStreaming(nodeId: OrbitalNodeId, active: boolean): void {
+    if (active) {
+      this.phaseSourceStreaming.add(nodeId);
+    } else {
+      this.phaseSourceStreaming.delete(nodeId);
+    }
+    kineticText.setPhaseSourceComplete(nodeId, !active);
+  }
+
+  public updateCognitionTokenHud(tokens: number, badgeState?: string): void {
+    const safeTok = Math.max(0, Math.round(tokens));
+    this.lastThoughtTokenCount = safeTok;
+    if (badgeState) {
+      this.lastThoughtBadgeState = badgeState;
+    }
+    this.setTelemetryValueDirect(
+      this.cognitionBadgeEl,
+      `${this.lastThoughtBadgeState} · ${safeTok} TOK`
+    );
+    if (this.openNodeId === 'COGNITION') {
+      this.setTelemetryValueDirect(this.podNodeBadgeEl, `${safeTok} TOK`);
+    }
+  }
+
+  public enterDemoSandbox(): void {
+    if (!this.demoSandboxActive) {
+      this.demoSavedCogRawMode = this.cogRawViewMode;
+      this.demoSavedArtifactRawMode = this.artifactRawMode;
+    }
+    this.demoSandboxActive = true;
+    this.turnPresentationActive = true;
+    this.activeTurnId = null;
+    this.clearWiretapHistory();
+    this.clearTransientFault();
+    this.resetTurnAgentAndArtifacts();
+    this.currentArtifacts = [];
+    this.selectedArtifactId = null;
+    this.revealedArtifactIds.clear();
+    this.activeStreamingArtifactId = null;
+    this.renderArtifactBay(false, true);
+
+    this.podSessionSelectEl.replaceChildren();
+    const opt = document.createElement('option');
+    opt.value = '__demo_sandbox__';
+    opt.textContent = 'SANDBOX // RELAY_SECTOR_04 (TRANSIENT)';
+    opt.selected = true;
+    this.podSessionSelectEl.appendChild(opt);
+    this.podSessionSelectEl.disabled = true;
+    this.podMemorySearchEl.value = '';
+    this.podMemorySearchEl.disabled = true;
+
+    this.podMemoryTurnsEl.replaceChildren();
+    const note = document.createElement('div');
+    note.className = 'cognition-empty';
+    note.textContent = '// Isolated /demo sandbox active. Local Vault records are preserved untouched.';
+    this.podMemoryTurnsEl.appendChild(note);
+  }
+
+  public exitDemoSandbox(opts: { keepArtifacts?: boolean } = {}): void {
+    if (!this.demoSandboxActive) return;
+    this.demoSandboxActive = false;
+
+    if (this.demoSavedCogRawMode !== null) {
+      this.setCognitionRawMode(this.demoSavedCogRawMode);
+      this.demoSavedCogRawMode = null;
+    }
+    if (this.demoSavedArtifactRawMode !== null) {
+      this.setArtifactRawMode(this.demoSavedArtifactRawMode);
+      this.demoSavedArtifactRawMode = null;
+    }
+
+    this.podSessionSelectEl.disabled = false;
+    this.podMemorySearchEl.disabled = false;
+    this.podMemoryLiveLogEl.hidden = true;
+    kineticText.clearElement(this.podMemoryLiveLogEl);
+
+    if (!opts.keepArtifacts) {
+      this.currentArtifacts = [];
+      this.selectedArtifactId = null;
+      this.revealedArtifactIds.clear();
+      this.activeStreamingArtifactId = null;
+      this.currentAgentSteps = [];
+      this.liveAgentStepDoms.clear();
+      this.renderAgentSteps(false);
+      this.renderArtifactBay(false, true);
+      kineticText.clearElement(this.directiveEl);
+      kineticText.clearElement(this.responseEl);
+    }
+
+    if (this.cachedSessions.length > 0) {
+      this.renderSessionsInPod(this.cachedSessions, this.cachedActiveSessionId);
+    }
+    this.renderPodMemoryTurns();
+    this.renderTimelineNodes();
   }
 
   public syncThinkDepthHighlight(level: ThinkingLevel): void {
@@ -884,6 +1072,35 @@ export class ReadoutView {
     const zone: PodZone = nodeId === 'TELEMETRY' ? 'right-upper' : requestedZone;
     const dockSide: 'left' | 'right' = zone.startsWith('left') ? 'left' : 'right';
 
+    const isOpen = this.podEl.classList.contains('is-open');
+    const curDock = (this.podEl.dataset.dock as 'left' | 'right' | undefined) ?? dockSide;
+    if (isOpen && curDock !== dockSide && window.innerWidth > 820) {
+      this.pendingSideSwitchOpen = { nodeId, zone, source };
+      if (this.sideSwitchState !== 'EXITING') {
+        this.sideSwitchState = 'EXITING';
+        this.sideSwitchElapsedSec = 0;
+        this.podEl.classList.add('is-side-exit');
+      }
+      return;
+    }
+
+    this.pendingSideSwitchOpen = null;
+    this.sideSwitchState = 'IDLE';
+    this.podEl.classList.remove('is-side-exit', 'is-side-reposition');
+    this.applyPodOpenState(nodeId, zone, dockSide, source);
+  }
+
+  private applyPodOpenState(
+    nodeId: OrbitalNodeId,
+    zone: PodZone,
+    dockSide: 'left' | 'right',
+    source: 'manual' | 'director'
+  ): void {
+    const switchingPane = this.openNodeId !== nodeId;
+    if (switchingPane) {
+      this.podHeightFloorForStage = 0;
+    }
+
     this.openNodeId = nodeId;
     this.activePodZone = zone;
     this.podEl.dataset.dock = dockSide;
@@ -895,64 +1112,65 @@ export class ReadoutView {
       btn.classList.toggle('is-active', btn.dataset.podSwitch === nodeId);
     });
 
-    kineticText.morphLabel(this.podNodeTagEl, POD_HEADERS[nodeId], { showCaret: true });
+    kineticText.setActivePhase(this.turnPresentationActive ? nodeId : null);
+    kineticText.morphLabel(this.podNodeTagEl, POD_HEADERS[nodeId], { showCaret: false });
     const badgeStr =
-      nodeId === 'ARTIFACT_BAY'
-        ? `${this.currentArtifacts.length} READY`
-        : nodeId === 'MEMORY'
-          ? `${this.turns.length} TURNS`
-          : nodeId === 'AGENT_OPS'
-            ? `${this.currentAgentSteps.length} OPS`
-            : `${zone.toUpperCase()}`;
-    kineticText.morphLabel(this.podNodeBadgeEl, badgeStr);
+      nodeId === 'COGNITION' && this.turnPresentationActive
+        ? `${this.lastThoughtTokenCount} TOK`
+        : nodeId === 'ARTIFACT_BAY'
+          ? `${this.currentArtifacts.length} READY`
+          : nodeId === 'MEMORY'
+            ? this.demoSandboxActive
+              ? 'SANDBOX'
+              : `${this.turns.length} TURNS`
+            : nodeId === 'AGENT_OPS'
+              ? `${this.currentAgentSteps.length} OPS`
+              : `${zone.toUpperCase()}`;
+    this.setTelemetryValueDirect(this.podNodeBadgeEl, badgeStr);
 
     this.podEl.classList.add('is-open');
     document.body.classList.add('has-projection');
     this.standbyBtn.classList.remove('is-active');
-    this.syncLiveWireVisibility();
-    this.observeActivePodContent();
+    this.syncLiveWireVisibility(true);
     this.renderTimelineNodes();
     if (nodeId === 'TELEMETRY') {
       this.selectLatestPodWiretapPacket();
     }
     this.callbacks.onPodStateChange(nodeId, dockSide, zone, source);
 
-    if (source === 'manual') {
+    if (!this.turnPresentationActive) {
       if (nodeId === 'ARTIFACT_BAY') {
-        if (!this.inAnswerFence) {
-          this.renderArtifactBay(true, true);
-        }
+        this.renderArtifactBay(false, true);
       } else if (nodeId === 'AGENT_OPS') {
-        this.renderAgentSteps(true);
+        this.renderAgentSteps(false);
       } else if (nodeId === 'MEMORY') {
         const turn = this.turns.find((t) => t.id === this.activeTurnId);
         if (turn) {
-          this.memoryScrollAutoScroll.resume(false);
-          kineticText.streamText(this.directiveEl, turn.userText || '[OPTICAL DIRECTIVE]', {
-            showCaret: false
-          });
+          this.directiveEl.textContent = turn.userText || '[OPTICAL DIRECTIVE]';
           kineticText.clearElement(this.responseEl);
-          kineticText.revealRichHtml(this.responseEl, turn.renderedHtml, {
-            showCaret: true,
-            onProgress: () => this.memoryScrollAutoScroll.scheduleScroll()
-          });
+          this.responseEl.innerHTML = turn.renderedHtml;
+          this.memoryScrollAutoScroll.resetToTop();
         }
       } else if (nodeId === 'TELEMETRY' && this.lastSystemCardHtml) {
         kineticText.clearElement(this.podSystemCardEl);
-        kineticText.revealRichHtml(this.podSystemCardEl, this.lastSystemCardHtml, {
-          showCaret: true
-        });
+        this.podSystemCardEl.innerHTML = this.lastSystemCardHtml;
+      } else if (nodeId === 'COGNITION' && this.lastThoughtSnapshot.trim()) {
+        this.renderHistoricalThoughtBlocks(this.lastThoughtSnapshot, true);
+        this.cognitionAutoScroll.resetToTop();
       }
     } else {
-      // Director bloom: replay rich HTML stream if staged while pane was still queued in background
-      if (
-        nodeId === 'ARTIFACT_BAY' &&
-        this.currentArtifacts.length > 0 &&
-        !this.inAnswerFence &&
-        !this.liveFenceArtifact &&
-        kineticText.isDone(this.artifactViewerEl)
-      ) {
-        this.renderArtifactBay(true, true);
+      if (nodeId === 'ARTIFACT_BAY') {
+        const active = this.getSelectedArtifact();
+        const codeIdle = !this.liveFenceCodeEl?.isConnected || kineticText.isDone(this.liveFenceCodeEl);
+        if (
+          active &&
+          !this.revealedArtifactIds.has(active.id) &&
+          this.activeStreamingArtifactId !== active.id &&
+          codeIdle &&
+          kineticText.isDone(this.artifactViewerEl)
+        ) {
+          this.renderArtifactBay(true, true);
+        }
       } else if (
         nodeId === 'AGENT_OPS' &&
         this.currentAgentSteps.length > 0 &&
@@ -962,16 +1180,20 @@ export class ReadoutView {
         this.renderAgentSteps(true);
       }
     }
-    this.observeActivePodContent();
-    this.schedulePodResize();
+    this.updatePodHeightDeterministically({ allowShrink: switchingPane });
   }
 
   public closePod(opts: { source?: 'manual' | 'director' } = {}): void {
     const source = opts.source ?? 'manual';
+    this.pendingSideSwitchOpen = null;
+    this.sideSwitchState = 'IDLE';
+    this.podEl.classList.remove('is-side-exit', 'is-side-reposition');
+    kineticText.setActivePhase(null);
     if (!this.openNodeId && !this.podEl.classList.contains('is-open')) return;
     this.openNodeId = null;
+    this.podHeightFloorForStage = 0;
     this.podEl.classList.remove('is-open');
-    this.syncLiveWireVisibility();
+    this.syncLiveWireVisibility(true);
     document.body.classList.remove('has-projection');
     this.standbyBtn.classList.add('is-active');
     this.renderTimelineNodes();
@@ -991,11 +1213,13 @@ export class ReadoutView {
 
     switch (nodeId) {
       case 'MEMORY': {
-        if (this.memoryLogStreamActive || this.liveMemoryLogNode) break;
+        if (this.memoryLogStreamActive) break;
         this.podMemoryLiveLogEl.hidden = false;
+        this.memoryLogAutoScroll.resume(false);
         kineticText.streamText(this.podMemoryLiveLogEl, normalized, {
           showCaret: true,
           profile,
+          phaseKey: 'MEMORY',
           onProgress: () => {
             this.memoryLogAutoScroll.scheduleScroll();
           }
@@ -1003,10 +1227,12 @@ export class ReadoutView {
         break;
       }
       case 'TELEMETRY': {
-        if (this.telemetryJsonStreamActive || this.liveTelemetryJsonNode) break;
+        if (this.telemetryJsonStreamActive) break;
+        this.wireJsonAutoScroll.resume(false);
         kineticText.streamText(this.podInlineWiretapJsonEl, normalized, {
           showCaret: true,
           profile: 'telemetry',
+          phaseKey: 'TELEMETRY',
           onProgress: () => {
             this.wireJsonAutoScroll.scheduleScroll();
           }
@@ -1015,9 +1241,11 @@ export class ReadoutView {
       }
       case 'AGENT_OPS': {
         if (this.currentAgentSteps.length === 0 && this.liveAgentStepDoms.size === 0) {
+          this.agentAutoScroll.resume(false);
           kineticText.streamText(this.agentStepsListEl, normalized, {
             showCaret: true,
             profile: 'telemetry',
+            phaseKey: 'AGENT_OPS',
             onProgress: () => {
               this.agentAutoScroll.scheduleScroll();
             }
@@ -1026,11 +1254,18 @@ export class ReadoutView {
         break;
       }
       case 'ARTIFACT_BAY': {
-        if (this.currentArtifacts.length === 0 && !this.inAnswerFence && !this.liveFenceArtifact) {
+        if (
+          this.currentArtifacts.length === 0 &&
+          !this.inAnswerFence &&
+          !this.liveFenceArtifact &&
+          !this.activeStreamingArtifactId
+        ) {
           this.artifactEmptyDeckEl.hidden = true;
+          this.artifactAutoScroll.resume(false);
           kineticText.streamText(this.artifactViewerEl, normalized, {
             showCaret: true,
             profile: 'telemetry',
+            phaseKey: 'ARTIFACT_BAY',
             onProgress: () => {
               this.artifactAutoScroll.scheduleScroll();
             }
@@ -1041,12 +1276,14 @@ export class ReadoutView {
       case 'COGNITION': {
         if (
           this.liveThoughtBlocks.length === 0 &&
-          !this.liveThoughtTextNode &&
+          !this.liveThoughtRawEl &&
           !this.lastThoughtSnapshot.trim()
         ) {
+          this.cognitionAutoScroll.resume(false);
           kineticText.streamText(this.cognitionEl, normalized, {
             showCaret: true,
             profile: 'prose',
+            phaseKey: 'COGNITION',
             onProgress: () => {
               this.cognitionAutoScroll.scheduleScroll();
             }
@@ -1055,57 +1292,79 @@ export class ReadoutView {
         break;
       }
     }
+    if (this.openNodeId === nodeId) {
+      this.updatePodHeightDeterministically();
+    }
   }
 
   /**
    * Two-Gear Drain Gate completion check on the actual Full Inspector Pod pane
    */
   public isPaneStreamDone(nodeId: OrbitalNodeId): boolean {
+    if (this.phaseSourceStreaming.has(nodeId)) return false;
+    if (!kineticText.isPhaseDone(nodeId)) return false;
+
     switch (nodeId) {
       case 'COGNITION': {
-        if (this.demoThoughtStreamActive || this.pendingThoughtAppend.length > 0) return false;
+        if (this.demoThoughtStreamActive) return false;
         if (!kineticText.isDone(this.cognitionEl)) return false;
+        if (this.liveThoughtRawEl && !kineticText.isDone(this.liveThoughtRawEl)) return false;
         for (const blk of this.liveThoughtBlocks) {
           if (!kineticText.isDone(blk.bodyEl)) return false;
         }
         return true;
       }
       case 'MEMORY':
-        if (this.memoryLogStreamActive || this.pendingMemoryLogAppend.length > 0) return false;
-        return this.podMemoryLiveLogEl.hidden || kineticText.isDone(this.podMemoryLiveLogEl);
+        if (this.memoryLogStreamActive) return false;
+        return (
+          (this.podMemoryLiveLogEl.hidden || kineticText.isDone(this.podMemoryLiveLogEl)) &&
+          kineticText.isDone(this.responseEl)
+        );
       case 'AGENT_OPS':
-        return this.liveAgentStepDoms.size === 0 && kineticText.isDone(this.agentStepsListEl);
+        if (this.turnPresentationActive && this.currentAgentSteps.some((s) => s.status === 'RUNNING')) {
+          return false;
+        }
+        for (const dom of this.liveAgentStepDoms.values()) {
+          if (!kineticText.isDone(dom.ioEl)) return false;
+        }
+        return kineticText.isDone(this.agentStepsListEl);
       case 'ARTIFACT_BAY':
-        return (
-          this.liveFenceArtifact === null &&
-          !this.pendingArtifactCodeAppend &&
-          kineticText.isDone(this.artifactViewerEl)
-        );
+        if (this.liveFenceArtifact !== null || this.activeStreamingArtifactId !== null) {
+          return false;
+        }
+        if (this.liveFenceCodeEl?.isConnected && !kineticText.isDone(this.liveFenceCodeEl)) {
+          return false;
+        }
+        return kineticText.isDone(this.artifactViewerEl);
       case 'TELEMETRY':
-        return (
-          !this.telemetryJsonStreamActive &&
-          !this.pendingTelemetryJsonAppend &&
-          kineticText.isDone(this.podInlineWiretapJsonEl)
-        );
+        return !this.telemetryJsonStreamActive && kineticText.isDone(this.podInlineWiretapJsonEl);
     }
   }
 
   public forceCompletePaneStream(nodeId: OrbitalNodeId): void {
+    this.setPhaseSourceStreaming(nodeId, false);
+    kineticText.forceCompletePhase(nodeId);
     switch (nodeId) {
       case 'COGNITION':
         kineticText.forceCompleteElement(this.cognitionEl);
+        if (this.liveThoughtRawEl) kineticText.forceCompleteElement(this.liveThoughtRawEl);
         for (const blk of this.liveThoughtBlocks) {
           kineticText.forceCompleteElement(blk.bodyEl);
         }
         break;
       case 'MEMORY':
         kineticText.forceCompleteElement(this.podMemoryLiveLogEl);
+        kineticText.forceCompleteElement(this.responseEl);
         break;
       case 'AGENT_OPS':
         kineticText.forceCompleteElement(this.agentStepsListEl);
+        for (const dom of this.liveAgentStepDoms.values()) {
+          kineticText.forceCompleteElement(dom.ioEl);
+        }
         break;
       case 'ARTIFACT_BAY':
         kineticText.forceCompleteElement(this.artifactViewerEl);
+        if (this.liveFenceCodeEl) kineticText.forceCompleteElement(this.liveFenceCodeEl);
         break;
       case 'TELEMETRY':
         kineticText.forceCompleteElement(this.podInlineWiretapJsonEl);
@@ -1156,18 +1415,19 @@ export class ReadoutView {
   public resetTurnAgentAndArtifacts(): void {
     this.abortIncrementalStreams();
     this.currentAgentSteps = [];
+    this.liveAgentStepDoms.clear();
     this.renderAgentSteps(false);
     this.answerCarry = '';
     this.inAnswerFence = false;
     this.answerFenceLangPending = false;
     this.answerFenceLangBuf = '';
     this.liveFenceArtifact = null;
-    this.liveFenceCodeNode = null;
-    this.liveFenceCaretEl = null;
+    this.activeStreamingArtifactId = null;
+    this.liveFenceCodeEl = null;
     this.liveFenceHeaderLangEl = null;
-    this.pendingArtifactCodeAppend = '';
-    this.liveAnswerRawNode = null;
-    this.pendingAnswerRawAppend = '';
+    this.revealedArtifactIds.clear();
+    this.liveAnswerRawEl = null;
+    this.liveAnswerRawText = '';
     this.podMemoryLiveLogEl.hidden = true;
     kineticText.clearElement(this.podMemoryLiveLogEl);
   }
@@ -1175,15 +1435,18 @@ export class ReadoutView {
   public abortIncrementalStreams(): void {
     this.demoThoughtStreamActive = false;
     this.cogLiveActive = false;
+    this.phaseSourceStreaming.clear();
     this.podEl.classList.remove('is-thinking-live');
-    this.pendingThoughtAppend = '';
-    this.liveThoughtTextNode = null;
-    this.liveThoughtCaretEl?.remove();
-    this.liveThoughtCaretEl = null;
+    if (this.liveThoughtRawEl) {
+      kineticText.abortElement(this.liveThoughtRawEl);
+    }
+    for (const blk of this.liveThoughtBlocks) {
+      kineticText.abortElement(blk.bodyEl);
+    }
 
-    this.pendingArtifactCodeAppend = '';
-    this.liveFenceCaretEl?.remove();
-    this.liveFenceCaretEl = null;
+    if (this.liveFenceCodeEl) {
+      kineticText.abortElement(this.liveFenceCodeEl);
+    }
     if (this.liveFenceArtifact) {
       const art = this.liveFenceArtifact;
       art.lines = art.content ? art.content.split('\n').length : 0;
@@ -1192,34 +1455,26 @@ export class ReadoutView {
         this.liveFenceHeaderLangEl.textContent = `RAW SOURCE // ${art.language.toUpperCase()} // ${art.lines}L`;
       }
       this.liveFenceArtifact = null;
-      this.liveFenceCodeNode = null;
+      this.liveFenceCodeEl = null;
       this.liveFenceHeaderLangEl = null;
     }
+    this.activeStreamingArtifactId = null;
 
     for (const dom of this.liveAgentStepDoms.values()) {
-      if (dom.pendingAppend) {
-        dom.textNode.appendData(dom.pendingAppend);
-        dom.pendingAppend = '';
-      }
-      dom.caretEl.remove();
+      kineticText.abortElement(dom.ioEl);
       dom.cardEl.classList.remove('is-running');
       if (dom.statusEl.textContent === 'RUNNING' || dom.statusEl.textContent === 'EXEC...') {
         dom.statusEl.textContent = 'ABORTED';
       }
     }
-    this.liveAgentStepDoms.clear();
 
     this.telemetryJsonStreamActive = false;
-    this.pendingTelemetryJsonAppend = '';
-    this.liveTelemetryJsonNode = null;
-    this.liveTelemetryCaretEl?.remove();
-    this.liveTelemetryCaretEl = null;
+    this.telemetryJsonStreamText = '';
+    kineticText.abortElement(this.podInlineWiretapJsonEl);
 
     this.memoryLogStreamActive = false;
-    this.pendingMemoryLogAppend = '';
-    this.liveMemoryLogNode = null;
-    this.liveMemoryCaretEl?.remove();
-    this.liveMemoryCaretEl = null;
+    this.memoryLiveStreamText = '';
+    kineticText.abortElement(this.podMemoryLiveLogEl);
   }
 
   public getActiveTurnArtifacts(): OrbitalArtifact[] {
@@ -1230,11 +1485,62 @@ export class ReadoutView {
     return [...this.currentAgentSteps];
   }
 
+  private formatAgentCallText(trace: AgentStepTrace): string {
+    const txJson = JSON.stringify(
+      { functionCall: { id: trace.id, name: trace.toolName, args: trace.args } },
+      null,
+      2
+    );
+    return `TX_CALL > ${txJson}\n`;
+  }
+
+  private formatAgentRespText(
+    callId: string,
+    toolName: string,
+    result: Record<string, unknown>,
+    durationMs: number,
+    isErr: boolean
+  ): string {
+    const rxJson = JSON.stringify(
+      {
+        functionResponse: {
+          id: callId,
+          name: toolName,
+          status: isErr ? 'ERR' : 'DONE',
+          dtMs: durationMs,
+          response: result
+        }
+      },
+      null,
+      2
+    );
+    return `RX_RESP < ${rxJson}`;
+  }
+
   public startAgentStep(trace: AgentStepTrace): void {
-    this.currentAgentSteps.push(trace);
-    this.renderAgentSteps(this.openNodeId === 'AGENT_OPS');
+    if (!this.turnPresentationActive) {
+      this.currentAgentSteps.push(trace);
+      this.renderAgentSteps(false);
+      if (this.openNodeId === 'AGENT_OPS') {
+        this.setTelemetryValueDirect(this.podNodeBadgeEl, `${this.currentAgentSteps.length} OPS`);
+      }
+      return;
+    }
+
+    const dom = this.mountLiveAgentStepCard(trace);
+    dom.fullText = this.formatAgentCallText(trace);
+    this.setPhaseSourceStreaming('AGENT_OPS', true);
+    kineticText.streamText(dom.ioEl, dom.fullText, {
+      showCaret: true,
+      profile: 'telemetry',
+      phaseKey: 'AGENT_OPS',
+      sequentialInPhase: true,
+      onProgress: () => {
+        this.agentAutoScroll.scheduleScroll();
+      }
+    });
     if (this.openNodeId === 'AGENT_OPS') {
-      kineticText.morphLabel(this.podNodeBadgeEl, `${this.currentAgentSteps.length} OPS`);
+      this.updatePodHeightDeterministically();
     }
   }
 
@@ -1249,18 +1555,89 @@ export class ReadoutView {
       found.result = result;
       found.durationMs = durationMs;
       found.status = isErr ? 'ERR' : 'DONE';
-      this.renderAgentSteps(this.openNodeId === 'AGENT_OPS');
+    }
+
+    const dom = this.liveAgentStepDoms.get(callId);
+    if (this.turnPresentationActive && dom) {
+      dom.cardEl.classList.remove('is-running');
+      dom.statusEl.textContent = `${durationMs}ms · ${isErr ? 'ERR' : 'DONE'}`;
+      const rxText = this.formatAgentRespText(
+        callId,
+        found?.toolName ?? 'tool',
+        result,
+        durationMs,
+        isErr
+      );
+      dom.fullText = dom.fullText ? `${dom.fullText}${rxText}` : rxText;
+      kineticText.streamText(dom.ioEl, dom.fullText, {
+        showCaret: true,
+        profile: 'telemetry',
+        phaseKey: 'AGENT_OPS',
+        sequentialInPhase: true,
+        onProgress: () => {
+          this.agentAutoScroll.scheduleScroll();
+        }
+      });
+      if (!this.currentAgentSteps.some((s) => s.status === 'RUNNING')) {
+        this.setPhaseSourceStreaming('AGENT_OPS', false);
+      }
+      if (this.openNodeId === 'AGENT_OPS') {
+        this.updatePodHeightDeterministically();
+      }
+      return;
+    }
+
+    if (found) {
+      this.renderAgentSteps(false);
     }
   }
 
+  private mountLiveAgentStepCard(trace: AgentStepTrace): LiveAgentStepDom {
+    if (this.currentAgentSteps.length === 0) {
+      kineticText.clearElement(this.agentStepsListEl);
+    }
+    this.currentAgentSteps.push(trace);
+
+    const card = document.createElement('div');
+    card.className = 'agent-step-card is-running';
+
+    const head = document.createElement('div');
+    head.className = 'agent-step-card__head';
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = `STEP ${trace.step} // ${trace.toolName}`;
+    const statusSpan = document.createElement('span');
+    statusSpan.textContent = 'RUNNING';
+    head.append(titleSpan, statusSpan);
+
+    const io = document.createElement('div');
+    io.className = 'agent-step-card__io';
+
+    card.append(head, io);
+    this.agentStepsListEl.appendChild(card);
+
+    const dom: LiveAgentStepDom = {
+      cardEl: card,
+      statusEl: statusSpan,
+      ioEl: io,
+      fullText: ''
+    };
+    this.liveAgentStepDoms.set(trace.id, dom);
+
+    if (this.openNodeId === 'AGENT_OPS') {
+      this.setTelemetryValueDirect(this.podNodeBadgeEl, `${this.currentAgentSteps.length} OPS`);
+    }
+    return dom;
+  }
+
   private renderAgentSteps(_forceReplay = false): void {
+    this.liveAgentStepDoms.clear();
     kineticText.clearElement(this.agentStepsListEl);
     if (this.currentAgentSteps.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'cognition-empty';
       empty.textContent = '// Autonomous tools armed. Zero calls dispatched in active turn.';
       this.agentStepsListEl.appendChild(empty);
-      if (this.openNodeId === 'AGENT_OPS') this.schedulePodResize();
+      if (this.openNodeId === 'AGENT_OPS') this.updatePodHeightDeterministically({ allowShrink: true });
       return;
     }
 
@@ -1305,55 +1682,18 @@ export class ReadoutView {
     }
 
     this.agentStepsListEl.appendChild(frag);
-    this.agentAutoScroll.scheduleScroll();
+    this.agentAutoScroll.resetToTop();
     if (this.openNodeId === 'AGENT_OPS') {
-      this.observeActivePodContent();
-      this.schedulePodResize();
+      this.updatePodHeightDeterministically({ allowShrink: true });
     }
   }
 
   public beginIncrementalAgentStep(trace: AgentStepTrace): void {
-    if (this.currentAgentSteps.length === 0) {
-      kineticText.clearElement(this.agentStepsListEl);
-    }
-    this.currentAgentSteps.push(trace);
-
-    const card = document.createElement('div');
-    card.className = 'agent-step-card is-running';
-
-    const head = document.createElement('div');
-    head.className = 'agent-step-card__head';
-    const titleSpan = document.createElement('span');
-    titleSpan.textContent = `STEP ${trace.step} // ${trace.toolName}`;
-    const statusSpan = document.createElement('span');
-    statusSpan.textContent = 'RUNNING';
-    head.append(titleSpan, statusSpan);
-
-    const io = document.createElement('div');
-    io.className = 'agent-step-card__io';
-    const textNode = document.createTextNode('');
-    const caretEl = this.createStreamingCaret();
-    io.append(textNode, caretEl);
-
-    card.append(head, io);
-    this.agentStepsListEl.appendChild(card);
-
-    this.liveAgentStepDoms.set(trace.id, {
-      cardEl: card,
-      statusEl: statusSpan,
-      ioEl: io,
-      textNode,
-      caretEl,
-      pendingAppend: ''
-    });
-
+    this.mountLiveAgentStepCard(trace);
+    this.setPhaseSourceStreaming('AGENT_OPS', true);
+    this.agentAutoScroll.resume(false);
     if (this.openNodeId === 'AGENT_OPS') {
-      this.setTelemetryValueDirect(this.podNodeBadgeEl, `${this.currentAgentSteps.length} OPS`);
-    }
-    this.agentAutoScroll.scheduleScroll();
-    if (this.openNodeId === 'AGENT_OPS') {
-      this.observeActivePodContent();
-      this.schedulePodResize();
+      this.updatePodHeightDeterministically();
     }
   }
 
@@ -1361,18 +1701,24 @@ export class ReadoutView {
     if (!chunk) return;
     const dom = this.liveAgentStepDoms.get(callId);
     if (!dom) return;
-    dom.pendingAppend += chunk;
-    if (this.openNodeId === 'AGENT_OPS') this.schedulePodResize();
+    dom.fullText += chunk;
+    kineticText.streamText(dom.ioEl, dom.fullText, {
+      showCaret: true,
+      profile: 'telemetry',
+      phaseKey: 'AGENT_OPS',
+      sequentialInPhase: true,
+      onProgress: () => {
+        this.agentAutoScroll.scheduleScroll();
+      }
+    });
+    if (this.openNodeId === 'AGENT_OPS') {
+      this.updatePodHeightDeterministically();
+    }
   }
 
   public markIncrementalAgentStepExecPause(callId: string, statusLabel = 'EXEC...'): void {
     const dom = this.liveAgentStepDoms.get(callId);
     if (!dom) return;
-    if (dom.pendingAppend) {
-      dom.textNode.appendData(dom.pendingAppend);
-      dom.pendingAppend = '';
-      dom.ioEl.scrollTop = dom.ioEl.scrollHeight;
-    }
     dom.statusEl.textContent = statusLabel;
   }
 
@@ -1384,15 +1730,8 @@ export class ReadoutView {
   ): void {
     const dom = this.liveAgentStepDoms.get(callId);
     if (dom) {
-      if (dom.pendingAppend) {
-        dom.textNode.appendData(dom.pendingAppend);
-        dom.pendingAppend = '';
-        dom.ioEl.scrollTop = dom.ioEl.scrollHeight;
-      }
-      dom.caretEl.remove();
       dom.cardEl.classList.remove('is-running');
       dom.statusEl.textContent = `${durationMs}ms · ${isErr ? 'ERR' : 'DONE'}`;
-      this.liveAgentStepDoms.delete(callId);
     }
 
     const found = this.currentAgentSteps.find((s) => s.id === callId);
@@ -1400,6 +1739,9 @@ export class ReadoutView {
       found.result = result;
       found.durationMs = durationMs;
       found.status = isErr ? 'ERR' : 'DONE';
+    }
+    if (!this.currentAgentSteps.some((s) => s.status === 'RUNNING')) {
+      this.setPhaseSourceStreaming('AGENT_OPS', false);
     }
     this.agentAutoScroll.scheduleScroll();
   }
@@ -1412,11 +1754,10 @@ export class ReadoutView {
     this.currentArtifacts.push(artifact);
     if (shouldSelect) {
       this.selectedArtifactId = artifact.id;
-      this.liveFenceCodeNode = null;
-      this.liveFenceCaretEl?.remove();
-      this.liveFenceCaretEl = null;
+      this.liveFenceCodeEl = null;
       this.liveFenceHeaderLangEl = null;
-      this.renderArtifactBay(this.openNodeId === 'ARTIFACT_BAY', !opts.preserveScroll);
+      this.revealedArtifactIds.delete(artifact.id);
+      this.renderArtifactBay(this.turnPresentationActive, !opts.preserveScroll);
     } else {
       const idx = this.currentArtifacts.length - 1;
       this.artifactEmptyDeckEl.hidden = true;
@@ -1428,12 +1769,16 @@ export class ReadoutView {
       tab.addEventListener('click', () => {
         audioEngine.playClickPulse();
         this.selectedArtifactId = artifact.id;
-        this.renderArtifactBay(true, true);
+        this.renderArtifactBay(
+          this.turnPresentationActive && !this.revealedArtifactIds.has(artifact.id),
+          true
+        );
       });
       this.artifactTabsEl.appendChild(tab);
     }
     if (this.openNodeId === 'ARTIFACT_BAY') {
-      kineticText.morphLabel(this.podNodeBadgeEl, `${this.currentArtifacts.length} READY`);
+      this.setTelemetryValueDirect(this.podNodeBadgeEl, `${this.currentArtifacts.length} READY`);
+      this.updatePodHeightDeterministically();
     }
     this.callbacks.onArtifactStaged?.([...this.currentArtifacts]);
   }
@@ -1457,7 +1802,8 @@ export class ReadoutView {
       createdAt: Date.now()
     };
     this.liveFenceArtifact = art;
-    this.pendingArtifactCodeAppend = '';
+    this.activeStreamingArtifactId = art.id;
+    this.setPhaseSourceStreaming('ARTIFACT_BAY', true);
     this.currentArtifacts.push(art);
     this.selectedArtifactId = art.id;
     this.artifactTabsEl.replaceChildren();
@@ -1472,17 +1818,20 @@ export class ReadoutView {
       tab.addEventListener('click', () => {
         audioEngine.playClickPulse();
         this.selectedArtifactId = a.id;
-        this.renderArtifactBay(true, true);
+        this.renderArtifactBay(
+          this.turnPresentationActive && !this.revealedArtifactIds.has(a.id),
+          true
+        );
       });
       this.artifactTabsEl.appendChild(tab);
     });
 
+    this.artifactViewerEl.scrollTop = 0;
     this.artifactAutoScroll.resume(false);
     if (this.artifactRawMode) {
-      this.liveFenceCodeNode = this.mountRawCodeArtifactDom(cleanLang, '', true);
+      this.liveFenceCodeEl = this.mountRawCodeArtifactDom(cleanLang, '', false);
     } else {
-      this.liveFenceCodeNode = null;
-      this.liveFenceCaretEl = null;
+      this.liveFenceCodeEl = null;
       this.liveFenceHeaderLangEl = null;
     }
     this.setTelemetryValueDirect(
@@ -1491,6 +1840,7 @@ export class ReadoutView {
     );
     if (this.openNodeId === 'ARTIFACT_BAY') {
       this.setTelemetryValueDirect(this.podNodeBadgeEl, `${this.currentArtifacts.length} LIVE`);
+      this.updatePodHeightDeterministically();
     }
     this.callbacks.onArtifactStaged?.([...this.currentArtifacts]);
     return art;
@@ -1498,16 +1848,32 @@ export class ReadoutView {
 
   public appendArtifactChunk(chunk: string): void {
     if (!chunk || !this.liveFenceArtifact) return;
-    this.liveFenceArtifact.content += chunk;
-    this.pendingArtifactCodeAppend += chunk;
-    if (this.openNodeId === 'ARTIFACT_BAY') this.schedulePodResize();
+    const art = this.liveFenceArtifact;
+    art.content += chunk;
+    if (this.artifactRawMode && this.liveFenceCodeEl && this.selectedArtifactId === art.id) {
+      kineticText.streamText(this.liveFenceCodeEl, art.content, {
+        showCaret: true,
+        profile: 'telemetry',
+        phaseKey: 'ARTIFACT_BAY',
+        onProgress: (cursor) => {
+          const lineCount = Math.max(1, art.content.slice(0, cursor).split('\n').length);
+          if (this.liveFenceHeaderLangEl) {
+            this.liveFenceHeaderLangEl.textContent = `RAW SOURCE // ${art.language.toUpperCase()} // ${lineCount}L`;
+          }
+          this.artifactAutoScroll.scheduleScroll();
+        }
+      });
+    }
+    if (this.openNodeId === 'ARTIFACT_BAY') {
+      this.updatePodHeightDeterministically();
+    }
   }
 
   public finishIncrementalArtifact(): void {
-    this.flushPendingArtifactAppend();
     this.finishLiveFenceArtifact();
     if (this.openNodeId === 'ARTIFACT_BAY') {
       this.setTelemetryValueDirect(this.podNodeBadgeEl, `${this.currentArtifacts.length} READY`);
+      this.updatePodHeightDeterministically();
     }
     this.callbacks.onArtifactStaged?.([...this.currentArtifacts]);
   }
@@ -1522,10 +1888,9 @@ export class ReadoutView {
   private mountRawCodeArtifactDom(
     language: string,
     initialContent: string,
-    showCaret = false
-  ): Text {
+    _showCaret = false
+  ): HTMLElement {
     kineticText.clearElement(this.artifactViewerEl);
-    this.liveFenceCaretEl = null;
 
     const block = document.createElement('div');
     block.className = 'hud-codeblock';
@@ -1549,12 +1914,8 @@ export class ReadoutView {
 
     const pre = document.createElement('pre');
     const code = document.createElement('code');
-    const textNode = document.createTextNode(initialContent);
-    code.appendChild(textNode);
-    if (showCaret) {
-      const caret = this.createStreamingCaret();
-      code.appendChild(caret);
-      this.liveFenceCaretEl = caret;
+    if (initialContent) {
+      code.textContent = initialContent;
     }
     pre.appendChild(code);
 
@@ -1564,15 +1925,17 @@ export class ReadoutView {
     if (this.liveFenceArtifact && this.selectedArtifactId === this.liveFenceArtifact.id) {
       this.liveFenceHeaderLangEl = langSpan;
     } else {
-      this.liveFenceHeaderLangEl = null;
+      this.liveFenceHeaderLangEl = langSpan;
     }
-    return textNode;
+    return code;
   }
 
-  private renderArtifactBay(_forceReplay = false, resetScrollTop = true): void {
+  private renderArtifactBay(animateIfActive = false, resetScrollTop = true): void {
     this.artifactTabsEl.replaceChildren();
     this.artifactEmptyDeckEl.hidden = this.currentArtifacts.length > 0;
     if (this.currentArtifacts.length === 0) {
+      this.liveFenceCodeEl = null;
+      this.liveFenceHeaderLangEl = null;
       kineticText.morphLabel(this.artifactMetaEl, 'ARTIFACT_BAY // EMPTY');
       kineticText.clearElement(this.artifactViewerEl);
       const empty = document.createElement('div');
@@ -1595,7 +1958,10 @@ export class ReadoutView {
       tab.addEventListener('click', () => {
         audioEngine.playClickPulse();
         this.selectedArtifactId = art.id;
-        this.renderArtifactBay(true, true);
+        this.renderArtifactBay(
+          this.turnPresentationActive && !this.revealedArtifactIds.has(art.id),
+          true
+        );
       });
       this.artifactTabsEl.appendChild(tab);
     });
@@ -1603,23 +1969,74 @@ export class ReadoutView {
     const meta = `${active.kind} // ${active.language.toUpperCase()} · ${active.lines}L · ${(
       active.bytes / 1024
     ).toFixed(1)}KB`;
-    kineticText.morphLabel(this.artifactMetaEl, meta);
+    this.setTelemetryValueDirect(this.artifactMetaEl, meta);
 
-    if (this.artifactRawMode) {
-      const isLiveActive = Boolean(this.liveFenceArtifact && active.id === this.liveFenceArtifact.id);
-      const codeNode = this.mountRawCodeArtifactDom(active.language, active.content, isLiveActive);
-      if (isLiveActive) {
-        this.liveFenceCodeNode = codeNode;
-      } else {
-        this.liveFenceCodeNode = null;
+    const shouldAnimate =
+      animateIfActive &&
+      this.turnPresentationActive &&
+      !this.revealedArtifactIds.has(active.id);
+
+    if (resetScrollTop) {
+      this.artifactViewerEl.scrollTop = 0;
+    }
+
+    if (shouldAnimate) {
+      this.revealedArtifactIds.add(active.id);
+      this.artifactAutoScroll.resume(false);
+      if (this.openNodeId === 'ARTIFACT_BAY' && this.activeStreamingArtifactId !== active.id) {
+        kineticText.setAdaptiveRevealWindow('ARTIFACT_BAY', 3.2);
       }
-      if (resetScrollTop) {
-        this.artifactAutoScroll.resetToTop();
+
+      if (this.artifactRawMode) {
+        const codeEl = this.mountRawCodeArtifactDom(active.language, '', false);
+        this.liveFenceCodeEl = codeEl;
+        kineticText.streamText(codeEl, active.content, {
+          showCaret: true,
+          profile: 'telemetry',
+          phaseKey: 'ARTIFACT_BAY',
+          onProgress: (cursor) => {
+            const lineCount = Math.max(1, active.content.slice(0, cursor).split('\n').length);
+            if (this.liveFenceHeaderLangEl) {
+              this.liveFenceHeaderLangEl.textContent = `RAW SOURCE // ${active.language.toUpperCase()} // ${lineCount}L`;
+            }
+            this.artifactAutoScroll.scheduleScroll();
+          }
+        });
+      } else {
+        this.liveFenceCodeEl = null;
+        this.liveFenceHeaderLangEl = null;
+        if (!active.renderedHtml) {
+          active.renderedHtml = renderArtifactSafe(active.kind, active.language, active.content);
+        }
+        kineticText.clearElement(this.artifactViewerEl);
+        kineticText.revealRichHtml(this.artifactViewerEl, active.renderedHtml, {
+          showCaret: true,
+          phaseKey: 'ARTIFACT_BAY',
+          onProgress: () => {
+            this.artifactAutoScroll.scheduleScroll(
+              kineticText.getActiveCaretForContainer(this.artifactViewerEl)
+            );
+          }
+        });
+      }
+      if (this.openNodeId === 'ARTIFACT_BAY') {
+        this.updatePodHeightDeterministically();
       }
       return;
     }
 
-    this.liveFenceCodeNode = null;
+    if (this.artifactRawMode) {
+      this.liveFenceCodeEl = this.mountRawCodeArtifactDom(active.language, active.content, false);
+      if (resetScrollTop) {
+        this.artifactAutoScroll.resetToTop();
+      }
+      if (this.openNodeId === 'ARTIFACT_BAY') {
+        this.updatePodHeightDeterministically({ allowShrink: true });
+      }
+      return;
+    }
+
+    this.liveFenceCodeEl = null;
     this.liveFenceHeaderLangEl = null;
     if (!active.renderedHtml) {
       active.renderedHtml = renderArtifactSafe(active.kind, active.language, active.content);
@@ -1629,9 +2046,16 @@ export class ReadoutView {
     if (resetScrollTop) {
       this.artifactAutoScroll.resetToTop();
     }
+    if (this.openNodeId === 'ARTIFACT_BAY') {
+      this.updatePodHeightDeterministically({ allowShrink: true });
+    }
   }
 
   public renderSessionsInPod(sessions: SessionRecord[], activeId: string): void {
+    this.cachedSessions = [...sessions];
+    this.cachedActiveSessionId = activeId;
+    if (this.demoSandboxActive) return;
+
     this.podSessionSelectEl.replaceChildren();
     for (const ses of sessions) {
       const opt = document.createElement('option');
@@ -1644,8 +2068,14 @@ export class ReadoutView {
 
   public setSessionTurns(turns: TurnRecord[], openMemoryOnLatest = false): void {
     this.turns = turns;
+    if (this.demoSandboxActive) return;
+
     this.renderPodMemoryTurns();
     this.renderTimelineNodes();
+
+    if (this.turnPresentationActive && !openMemoryOnLatest) {
+      return;
+    }
 
     if (turns.length > 0) {
       const target = turns.find((t) => t.id === this.activeTurnId) ?? turns[turns.length - 1];
@@ -1659,11 +2089,8 @@ export class ReadoutView {
       kineticText.morphLabel(this.seqMetaEl, 'VAULT EMPTY');
       kineticText.clearElement(this.directiveEl);
       this.mediaStripEl.replaceChildren();
-      kineticText.revealRichHtml(
-        this.responseEl,
-        '<div class="cognition-empty">// Context vault empty for this session.</div>',
-        { showCaret: false }
-      );
+      kineticText.clearElement(this.responseEl);
+      this.responseEl.innerHTML = '<div class="cognition-empty">// Context vault empty for this session.</div>';
     }
   }
 
@@ -1724,15 +2151,14 @@ export class ReadoutView {
     this.activeTurnId = turn.id;
     this.revokeUrls();
 
-    kineticText.morphLabel(this.seqTitleEl, `SEQ // ${String(turn.seq).padStart(3, '0')}`);
+    this.setTelemetryValueDirect(this.seqTitleEl, `SEQ // ${String(turn.seq).padStart(3, '0')}`);
     const timeLabel = new Date(turn.createdAt).toLocaleTimeString();
-    kineticText.morphLabel(
+    this.setTelemetryValueDirect(
       this.seqMetaEl,
       `${timeLabel} • TTFB ${turn.metrics.ttfbMs}ms • ${turn.metrics.tokPerSec}t/s • ${turn.metrics.totalTokens}T`
     );
-    kineticText.streamText(this.directiveEl, turn.userText || '[OPTICAL DIRECTIVE]', {
-      showCaret: false
-    });
+    kineticText.clearElement(this.directiveEl);
+    this.directiveEl.textContent = turn.userText || '[OPTICAL DIRECTIVE]';
 
     this.mediaStripEl.replaceChildren();
     for (const m of turn.mediaBlobs) {
@@ -1745,24 +2171,22 @@ export class ReadoutView {
       this.mediaStripEl.appendChild(img);
     }
 
-    this.memoryScrollAutoScroll.resume(false);
     kineticText.clearElement(this.responseEl);
-    kineticText.revealRichHtml(this.responseEl, turn.renderedHtml, {
-      showCaret: true,
-      onProgress: () => this.memoryScrollAutoScroll.scheduleScroll()
-    });
+    this.responseEl.innerHTML = turn.renderedHtml;
+    this.memoryScrollAutoScroll.resetToTop();
 
-    if (turn.artifacts && turn.artifacts.length > 0) {
-      this.currentArtifacts = [...turn.artifacts];
-      this.selectedArtifactId = this.currentArtifacts[this.currentArtifacts.length - 1].id;
-      this.renderArtifactBay(false, true);
-      this.callbacks.onArtifactStaged?.([...this.currentArtifacts]);
-    }
+    this.currentArtifacts = turn.artifacts ? [...turn.artifacts] : [];
+    this.selectedArtifactId =
+      this.currentArtifacts.length > 0
+        ? this.currentArtifacts[this.currentArtifacts.length - 1].id
+        : null;
+    this.revealedArtifactIds.clear();
+    this.renderArtifactBay(false, true);
+    this.callbacks.onArtifactStaged?.([...this.currentArtifacts]);
 
-    if (turn.agentSteps) {
-      this.currentAgentSteps = [...turn.agentSteps];
-      this.renderAgentSteps(false);
-    }
+    this.currentAgentSteps = turn.agentSteps ? [...turn.agentSteps] : [];
+    this.liveAgentStepDoms.clear();
+    this.renderAgentSteps(false);
 
     if (turn.mood) {
       this.setAffectiveState(turn.mood, turn.focusTopic || 'HISTORICAL');
@@ -1775,13 +2199,15 @@ export class ReadoutView {
     const turn = this.turns.find((t) => t.id === turnId);
     if (!turn) return;
 
+    this.setTurnPresentationActive(false);
     this.populateMemoryDossier(turn);
     this.cogLiveActive = false;
-    kineticText.morphLabel(
+    this.setTelemetryValueDirect(
       this.stopwatchEl,
       `T+${(turn.metrics.durationMs / 1000).toFixed(2)}s`
     );
     this.renderHistoricalThoughtBlocks(turn.thoughtText, true);
+    this.cognitionAutoScroll.resetToTop();
     this.updateSignatureMatrix(turn.thoughtSignature, turn.metrics.totalTokens);
 
     if (openMemoryPod) {
@@ -1791,26 +2217,30 @@ export class ReadoutView {
     this.callbacks.onTurnProjected?.(turn);
   }
 
-  private renderRawThoughtDirect(rawText: string, appendMode: boolean): void {
+  private mountRawThoughtElement(rawText: string, streamPaced: boolean): void {
     kineticText.clearElement(this.cognitionEl);
     this.liveThoughtBlocks = [];
-    this.liveThoughtCaretEl = null;
     this.cognitionEl.classList.remove('is-synthetic');
     const pre = document.createElement('pre');
     pre.className = 'thought-raw-stream';
-    const textNode = document.createTextNode(rawText);
-    pre.appendChild(textNode);
-    if (appendMode) {
-      const caret = this.createStreamingCaret();
-      pre.appendChild(caret);
-      this.liveThoughtCaretEl = caret;
-    }
     this.cognitionEl.appendChild(pre);
-    this.liveThoughtTextNode = appendMode ? textNode : null;
-    this.pendingThoughtAppend = '';
-    if (appendMode) {
-      this.cognitionAutoScroll.scheduleScroll();
+    this.liveThoughtRawEl = pre;
+    if (streamPaced) {
+      kineticText.streamText(pre, rawText, {
+        showCaret: true,
+        profile: 'prose',
+        phaseKey: 'COGNITION',
+        onProgress: () => {
+          this.cognitionAutoScroll.scheduleScroll();
+        }
+      });
+    } else {
+      pre.textContent = rawText;
     }
+  }
+
+  private renderRawThoughtDirect(rawText: string, appendMode: boolean): void {
+    this.mountRawThoughtElement(rawText, appendMode && this.turnPresentationActive);
   }
 
   private startLiveFenceArtifact(lang: string): void {
@@ -1827,6 +2257,8 @@ export class ReadoutView {
       createdAt: Date.now()
     };
     this.liveFenceArtifact = art;
+    this.activeStreamingArtifactId = art.id;
+    this.setPhaseSourceStreaming('ARTIFACT_BAY', true);
     this.currentArtifacts.push(art);
     this.selectedArtifactId = art.id;
     this.artifactTabsEl.replaceChildren();
@@ -1840,22 +2272,29 @@ export class ReadoutView {
       tab.addEventListener('click', () => {
         audioEngine.playClickPulse();
         this.selectedArtifactId = a.id;
-        this.renderArtifactBay(true, true);
+        this.renderArtifactBay(
+          this.turnPresentationActive && !this.revealedArtifactIds.has(a.id),
+          true
+        );
       });
       this.artifactTabsEl.appendChild(tab);
     });
 
+    this.artifactViewerEl.scrollTop = 0;
     this.artifactAutoScroll.resume(false);
     if (this.artifactRawMode) {
-      this.liveFenceCodeNode = this.mountRawCodeArtifactDom(cleanLang, '', true);
+      this.liveFenceCodeEl = this.mountRawCodeArtifactDom(cleanLang, '', false);
     } else {
-      this.liveFenceCodeNode = null;
-      this.liveFenceCaretEl = null;
+      this.liveFenceCodeEl = null;
       this.liveFenceHeaderLangEl = null;
     }
-    this.artifactMetaEl.textContent = `${art.kind} // ${cleanLang.toUpperCase()} · STREAMING`;
+    this.setTelemetryValueDirect(
+      this.artifactMetaEl,
+      `${art.kind} // ${cleanLang.toUpperCase()} · STREAMING`
+    );
     if (this.openNodeId === 'ARTIFACT_BAY') {
-      this.podNodeBadgeEl.textContent = `${this.currentArtifacts.length} LIVE`;
+      this.setTelemetryValueDirect(this.podNodeBadgeEl, `${this.currentArtifacts.length} LIVE`);
+      this.updatePodHeightDeterministically();
     }
     this.callbacks.onArtifactStaged?.([...this.currentArtifacts]);
     this.callbacks.onInlineArtifactExtracted?.(art);
@@ -1867,15 +2306,33 @@ export class ReadoutView {
     art.content = art.content.replace(/\n$/, '');
     art.lines = art.content ? art.content.split('\n').length : 0;
     art.bytes = new TextEncoder().encode(art.content).length;
-    this.liveFenceCaretEl?.remove();
-    this.liveFenceCaretEl = null;
+    this.revealedArtifactIds.add(art.id);
+    this.activeStreamingArtifactId = null;
+    this.setPhaseSourceStreaming('ARTIFACT_BAY', false);
+
     if (!this.artifactRawMode) {
       art.renderedHtml = renderArtifactSafe('CODE', art.language, art.content);
       if (this.selectedArtifactId === art.id) {
-        this.renderArtifactBay(true, false);
+        this.revealedArtifactIds.delete(art.id);
+        this.renderArtifactBay(this.turnPresentationActive, false);
       }
-    } else if (this.liveFenceHeaderLangEl) {
-      this.liveFenceHeaderLangEl.textContent = `RAW SOURCE // ${art.language.toUpperCase()} // ${art.lines}L`;
+    } else {
+      if (this.liveFenceCodeEl && this.selectedArtifactId === art.id) {
+        kineticText.streamText(this.liveFenceCodeEl, art.content, {
+          showCaret: true,
+          profile: 'telemetry',
+          phaseKey: 'ARTIFACT_BAY',
+          onProgress: (cursor) => {
+            const lineCount = Math.max(1, art.content.slice(0, cursor).split('\n').length);
+            if (this.liveFenceHeaderLangEl) {
+              this.liveFenceHeaderLangEl.textContent = `RAW SOURCE // ${art.language.toUpperCase()} // ${lineCount}L`;
+            }
+            this.artifactAutoScroll.scheduleScroll();
+          }
+        });
+      } else if (this.liveFenceHeaderLangEl) {
+        this.liveFenceHeaderLangEl.textContent = `RAW SOURCE // ${art.language.toUpperCase()} // ${art.lines}L`;
+      }
     }
     if (this.selectedArtifactId === art.id) {
       this.setTelemetryValueDirect(
@@ -1884,13 +2341,43 @@ export class ReadoutView {
       );
     }
     this.liveFenceArtifact = null;
-    this.liveFenceCodeNode = null;
-    this.liveFenceHeaderLangEl = null;
+  }
+
+  private appendFenceCodeChunk(codeSlice: string): void {
+    const art = this.liveFenceArtifact;
+    if (!codeSlice || !art) return;
+    art.content += codeSlice;
+    if (this.artifactRawMode && this.liveFenceCodeEl && this.selectedArtifactId === art.id) {
+      kineticText.streamText(this.liveFenceCodeEl, art.content, {
+        showCaret: true,
+        profile: 'telemetry',
+        phaseKey: 'ARTIFACT_BAY',
+        onProgress: (cursor) => {
+          const lineCount = Math.max(1, art.content.slice(0, cursor).split('\n').length);
+          if (this.liveFenceHeaderLangEl) {
+            this.liveFenceHeaderLangEl.textContent = `RAW SOURCE // ${art.language.toUpperCase()} // ${lineCount}L`;
+          }
+          this.artifactAutoScroll.scheduleScroll();
+        }
+      });
+    }
   }
 
   private processAnswerDeltaIncremental(delta: string, isFinal: boolean): void {
-    if (delta && this.activeTurnId === null) {
-      this.pendingAnswerRawAppend += delta;
+    if (delta && this.activeTurnId === null && this.turnPresentationActive) {
+      this.liveAnswerRawText += delta;
+      if (!this.liveAnswerRawEl || !this.liveAnswerRawEl.isConnected) {
+        kineticText.clearElement(this.responseEl);
+        const pre = document.createElement('pre');
+        pre.className = 'live-answer-raw';
+        this.responseEl.appendChild(pre);
+        this.liveAnswerRawEl = pre;
+      }
+      kineticText.streamText(this.liveAnswerRawEl, this.liveAnswerRawText, {
+        showCaret: true,
+        profile: 'prose',
+        onProgress: () => this.memoryScrollAutoScroll.scheduleScroll()
+      });
     }
 
     const chunk = this.answerCarry + delta;
@@ -1930,8 +2417,7 @@ export class ReadoutView {
             this.answerFenceLangPending = false;
             this.startLiveFenceArtifact('code');
             if (this.liveFenceArtifact && this.answerFenceLangBuf) {
-              this.liveFenceArtifact.content += this.answerFenceLangBuf;
-              this.pendingArtifactCodeAppend += this.answerFenceLangBuf;
+              this.appendFenceCodeChunk(this.answerFenceLangBuf);
             }
             this.answerFenceLangBuf = '';
           }
@@ -1945,7 +2431,6 @@ export class ReadoutView {
         continue;
       }
 
-      // Inside active code fence body: look for closing fence of >= answerFenceTickLen backticks
       const closeMarker = '`'.repeat(this.answerFenceTickLen);
       let searchFrom = pos;
       let closeIdx = -1;
@@ -1966,11 +2451,9 @@ export class ReadoutView {
 
       if (closeIdx !== -1) {
         const codeSlice = chunk.slice(pos, closeIdx);
-        if (codeSlice && this.liveFenceArtifact) {
-          this.liveFenceArtifact.content += codeSlice;
-          this.pendingArtifactCodeAppend += codeSlice;
+        if (codeSlice) {
+          this.appendFenceCodeChunk(codeSlice);
         }
-        this.flushPendingArtifactAppend();
         this.finishLiveFenceArtifact();
         this.inAnswerFence = false;
         let skipAfter = closeIdx + this.answerFenceTickLen;
@@ -1988,10 +2471,8 @@ export class ReadoutView {
         }
       }
       const safeEnd = chunk.length - trailingTicks;
-      if (safeEnd > pos && this.liveFenceArtifact) {
-        const codeSlice = chunk.slice(pos, safeEnd);
-        this.liveFenceArtifact.content += codeSlice;
-        this.pendingArtifactCodeAppend += codeSlice;
+      if (safeEnd > pos) {
+        this.appendFenceCodeChunk(chunk.slice(pos, safeEnd));
       }
       if (trailingTicks > 0) {
         this.answerCarry = chunk.slice(safeEnd);
@@ -2000,166 +2481,81 @@ export class ReadoutView {
     }
 
     if (isFinal && this.inAnswerFence) {
-      if (this.answerCarry && this.liveFenceArtifact) {
-        this.liveFenceArtifact.content += this.answerCarry;
-        this.pendingArtifactCodeAppend += this.answerCarry;
+      if (this.answerCarry) {
+        this.appendFenceCodeChunk(this.answerCarry);
         this.answerCarry = '';
       }
-      this.flushPendingArtifactAppend();
       this.finishLiveFenceArtifact();
       this.inAnswerFence = false;
       this.answerFenceLangPending = false;
     }
   }
 
-  private flushPendingArtifactAppend(): void {
-    if (!this.pendingArtifactCodeAppend) return;
-    const chunk = this.pendingArtifactCodeAppend;
-    this.pendingArtifactCodeAppend = '';
-    const art = this.liveFenceArtifact;
-    if (
-      art &&
-      this.artifactRawMode &&
-      this.liveFenceCodeNode &&
-      this.selectedArtifactId === art.id
-    ) {
-      this.liveFenceCodeNode.appendData(chunk);
-      if (this.liveFenceHeaderLangEl) {
-        const lineCount = art.content ? art.content.split('\n').length : 1;
-        this.liveFenceHeaderLangEl.textContent = `RAW SOURCE // ${art.language.toUpperCase()} // ${lineCount}L`;
-      }
-      this.artifactMetaEl.textContent = `${art.kind} // ${art.language.toUpperCase()} · ${art.content.split('\n').length}L`;
-      this.artifactAutoScroll.scheduleScroll();
-    }
-  }
-
-  /**
-   * Flushes batched append-only deltas once per RAF frame across COGNITION, AGENT_OPS, ARTIFACT_BAY, TELEMETRY, and MEMORY.
-   */
   public flushRawStreams(): void {
-    if (this.pendingThoughtAppend && this.cogRawViewMode) {
-      const chunk = this.pendingThoughtAppend;
-      this.pendingThoughtAppend = '';
-      if (!this.liveThoughtTextNode || !this.liveThoughtTextNode.isConnected) {
-        this.renderRawThoughtDirect(this.lastThoughtSnapshot, true);
-      } else {
-        this.liveThoughtTextNode.appendData(chunk);
-        this.cognitionAutoScroll.scheduleScroll();
-      }
-    }
-
-    this.flushPendingArtifactAppend();
-
-    if (this.liveAgentStepDoms.size > 0) {
-      let stepUpdated = false;
-      for (const dom of this.liveAgentStepDoms.values()) {
-        if (dom.pendingAppend) {
-          dom.textNode.appendData(dom.pendingAppend);
-          dom.pendingAppend = '';
-          dom.ioEl.scrollTop = dom.ioEl.scrollHeight;
-          stepUpdated = true;
-        }
-      }
-      if (stepUpdated) {
-        this.agentAutoScroll.scheduleScroll();
-      }
-    }
-
-    if (this.pendingTelemetryJsonAppend && this.telemetryJsonStreamActive) {
-      const chunk = this.pendingTelemetryJsonAppend;
-      this.pendingTelemetryJsonAppend = '';
-      if (this.liveTelemetryJsonNode && this.liveTelemetryJsonNode.isConnected) {
-        this.liveTelemetryJsonNode.appendData(chunk);
-        this.wireJsonAutoScroll.scheduleScroll();
-      }
-    }
-
-    if (this.pendingMemoryLogAppend && this.memoryLogStreamActive) {
-      const chunk = this.pendingMemoryLogAppend;
-      this.pendingMemoryLogAppend = '';
-      if (this.liveMemoryLogNode && this.liveMemoryLogNode.isConnected) {
-        this.liveMemoryLogNode.appendData(chunk);
-        this.memoryLogAutoScroll.scheduleScroll();
-      }
-    }
-
-    if (this.pendingAnswerRawAppend && this.activeTurnId === null) {
-      const chunk = this.pendingAnswerRawAppend;
-      this.pendingAnswerRawAppend = '';
-      if (!this.liveAnswerRawNode || !this.liveAnswerRawNode.isConnected) {
-        kineticText.clearElement(this.responseEl);
-        const pre = document.createElement('pre');
-        pre.className = 'live-answer-raw';
-        const node = document.createTextNode(chunk);
-        pre.appendChild(node);
-        this.responseEl.appendChild(pre);
-        this.liveAnswerRawNode = node;
-      } else {
-        this.liveAnswerRawNode.appendData(chunk);
-      }
-      this.memoryScrollAutoScroll.scheduleScroll();
-    }
+    // Unified text streams advance monotonically in kineticText.tick(); Live Wire advances in updateScope().
   }
 
   public beginTelemetryJsonStream(initialPrefix = ''): void {
     this.telemetryJsonStreamActive = true;
-    this.pendingTelemetryJsonAppend = '';
+    this.telemetryJsonStreamText = initialPrefix;
+    this.setPhaseSourceStreaming('TELEMETRY', true);
     kineticText.clearElement(this.podInlineWiretapJsonEl);
     this.wireJsonAutoScroll.resume(false);
-    const node = document.createTextNode(initialPrefix);
-    const caret = this.createStreamingCaret();
-    this.podInlineWiretapJsonEl.append(node, caret);
-    this.liveTelemetryJsonNode = node;
-    this.liveTelemetryCaretEl = caret;
+    kineticText.streamText(this.podInlineWiretapJsonEl, this.telemetryJsonStreamText, {
+      showCaret: true,
+      profile: 'telemetry',
+      phaseKey: 'TELEMETRY',
+      onProgress: () => this.wireJsonAutoScroll.scheduleScroll()
+    });
   }
 
   public appendTelemetryJsonChunk(chunk: string): void {
     if (!chunk || !this.telemetryJsonStreamActive) return;
-    this.pendingTelemetryJsonAppend += chunk;
-    if (this.openNodeId === 'TELEMETRY') this.schedulePodResize();
+    this.telemetryJsonStreamText += chunk;
+    kineticText.streamText(this.podInlineWiretapJsonEl, this.telemetryJsonStreamText, {
+      showCaret: true,
+      profile: 'telemetry',
+      phaseKey: 'TELEMETRY',
+      onProgress: () => this.wireJsonAutoScroll.scheduleScroll()
+    });
+    if (this.openNodeId === 'TELEMETRY') this.updatePodHeightDeterministically();
   }
 
   public finishTelemetryJsonStream(): void {
-    if (this.pendingTelemetryJsonAppend && this.liveTelemetryJsonNode?.isConnected) {
-      this.liveTelemetryJsonNode.appendData(this.pendingTelemetryJsonAppend);
-      this.pendingTelemetryJsonAppend = '';
-      this.wireJsonAutoScroll.scheduleScroll();
-    }
     this.telemetryJsonStreamActive = false;
-    this.liveTelemetryCaretEl?.remove();
-    this.liveTelemetryCaretEl = null;
-    this.liveTelemetryJsonNode = null;
+    this.setPhaseSourceStreaming('TELEMETRY', false);
   }
 
   public beginMemoryLiveStream(initialPrefix = ''): void {
     this.memoryLogStreamActive = true;
-    this.pendingMemoryLogAppend = '';
+    this.memoryLiveStreamText = initialPrefix;
+    this.setPhaseSourceStreaming('MEMORY', true);
     this.podMemoryLiveLogEl.hidden = false;
     kineticText.clearElement(this.podMemoryLiveLogEl);
     this.memoryLogAutoScroll.resume(false);
-    const node = document.createTextNode(initialPrefix);
-    const caret = this.createStreamingCaret();
-    this.podMemoryLiveLogEl.append(node, caret);
-    this.liveMemoryLogNode = node;
-    this.liveMemoryCaretEl = caret;
+    kineticText.streamText(this.podMemoryLiveLogEl, this.memoryLiveStreamText, {
+      showCaret: true,
+      profile: 'telemetry',
+      phaseKey: 'MEMORY',
+      onProgress: () => this.memoryLogAutoScroll.scheduleScroll()
+    });
   }
 
   public appendMemoryLiveChunk(chunk: string): void {
     if (!chunk || !this.memoryLogStreamActive) return;
-    this.pendingMemoryLogAppend += chunk;
-    if (this.openNodeId === 'MEMORY') this.schedulePodResize();
+    this.memoryLiveStreamText += chunk;
+    kineticText.streamText(this.podMemoryLiveLogEl, this.memoryLiveStreamText, {
+      showCaret: true,
+      profile: 'telemetry',
+      phaseKey: 'MEMORY',
+      onProgress: () => this.memoryLogAutoScroll.scheduleScroll()
+    });
+    if (this.openNodeId === 'MEMORY') this.updatePodHeightDeterministically();
   }
 
   public finishMemoryLiveStream(): void {
-    if (this.pendingMemoryLogAppend && this.liveMemoryLogNode?.isConnected) {
-      this.liveMemoryLogNode.appendData(this.pendingMemoryLogAppend);
-      this.pendingMemoryLogAppend = '';
-      this.memoryLogAutoScroll.scheduleScroll();
-    }
     this.memoryLogStreamActive = false;
-    this.liveMemoryCaretEl?.remove();
-    this.liveMemoryCaretEl = null;
-    this.liveMemoryLogNode = null;
+    this.setPhaseSourceStreaming('MEMORY', false);
   }
 
   public setDemoMemoryDossierRecap(
@@ -2174,23 +2570,40 @@ export class ReadoutView {
     this.directiveEl.textContent = directive;
     this.mediaStripEl.replaceChildren();
     kineticText.clearElement(this.responseEl);
+    this.memoryScrollAutoScroll.resume(false);
     kineticText.revealRichHtml(
       this.responseEl,
       renderArtifactSafe('DOCUMENT', 'markdown', summaryMarkdown),
       {
-        showCaret: false,
-        onProgress: () => this.memoryScrollAutoScroll.scheduleScroll()
+        showCaret: true,
+        phaseKey: 'MEMORY',
+        onProgress: () =>
+          this.memoryScrollAutoScroll.scheduleScroll(
+            kineticText.getActiveCaretForContainer(this.responseEl)
+          )
       }
     );
+    if (this.openNodeId === 'MEMORY') {
+      this.updatePodHeightDeterministically();
+    }
   }
 
   public isDemoMemoryRecapRevealDone(): boolean {
-    return kineticText.isDone(this.responseEl);
+    return kineticText.isDone(this.responseEl) && kineticText.isPhaseDone('MEMORY');
   }
 
-  public beginLiveTurn(seq: number, userText: string): LiveTurnHandle {
+  public beginLiveTurn(seq: number, userText: string, turnGenId = 0, isSandbox = false): LiveTurnHandle {
+    if (!isSandbox && this.demoSandboxActive) {
+      this.exitDemoSandbox({ keepArtifacts: false });
+    }
+    this.activeTurnGenId = turnGenId;
+    this.turnPresentationActive = true;
     this.activeTurnId = null;
+    this.podHeightFloorForStage = 0;
     this.revokeUrls();
+    kineticText.resetAllPhases();
+    this.clearWiretapHistory();
+    this.clearTransientFault();
     this.resetTurnAgentAndArtifacts();
     this.currentArtifacts = [];
     this.selectedArtifactId = null;
@@ -2198,13 +2611,16 @@ export class ReadoutView {
 
     this.cogStartTime = performance.now();
     this.cogLiveActive = true;
+    this.setPhaseSourceStreaming('COGNITION', true);
     this.lastStopwatchText = 'T+00.00s';
     this.lastThoughtSnapshot = '';
-    this.liveThoughtTextNode = null;
-    this.pendingThoughtAppend = '';
+    this.lastThoughtTokenCount = 0;
+    this.lastThoughtBadgeState = 'UPLINK';
+    this.liveThoughtRawEl = null;
     this.blockTimestamps.clear();
     this.liveThoughtBlocks = [];
     this.stageBeatEmitted.clear();
+    this.latencySamples = [];
     this.cognitionAutoScroll.resume(false);
     this.agentAutoScroll.resume(false);
     this.artifactAutoScroll.resume(false);
@@ -2213,109 +2629,128 @@ export class ReadoutView {
     this.wirePreviewAutoScroll.resume(false);
     this.wireJsonAutoScroll.resume(false);
 
-    kineticText.morphLabel(this.seqTitleEl, `LIVE // ${String(seq).padStart(3, '0')}`);
-    kineticText.morphLabel(this.seqMetaEl, 'STREAMING');
-    kineticText.streamText(this.directiveEl, userText || '[OPTICAL DIRECTIVE]', {
-      showCaret: false
-    });
+    this.setTelemetryValueDirect(this.seqTitleEl, `LIVE // ${String(seq).padStart(3, '0')}`);
+    this.setTelemetryValueDirect(this.seqMetaEl, 'STREAMING');
+    kineticText.clearElement(this.directiveEl);
+    this.directiveEl.textContent = userText || '[OPTICAL DIRECTIVE]';
     this.mediaStripEl.replaceChildren();
-    this.liveAnswerRawNode = null;
-    this.pendingAnswerRawAppend = '';
+    kineticText.clearElement(this.responseEl);
+    const waitDiv = document.createElement('div');
+    waitDiv.className = 'cognition-empty';
+    waitDiv.textContent = '// Awaiting neural synthesis...';
+    this.responseEl.appendChild(waitDiv);
+    this.liveAnswerRawEl = null;
+    this.liveAnswerRawText = '';
 
-    kineticText.morphLabel(this.cognitionBadgeEl, 'UPLINK');
-    kineticText.morphLabel(this.stopwatchEl, 'T+00.00s');
+    this.setTelemetryValueDirect(this.cognitionBadgeEl, 'UPLINK · 0 TOK');
+    this.setTelemetryValueDirect(this.stopwatchEl, 'T+00.00s');
     this.cognitionEl.classList.remove('is-synthetic');
     kineticText.clearElement(this.cognitionEl);
     kineticText.streamText(this.cognitionEl, '// Acquiring neural stream...', {
-      showCaret: true
+      showCaret: true,
+      phaseKey: 'COGNITION'
     });
     this.podEl.classList.add('is-thinking-live');
-    kineticText.morphLabel(this.sigMetaEl, 'AWAITING_SIG');
+    this.setTelemetryValueDirect(this.sigMetaEl, 'AWAITING_SIG');
     kineticText.streamText(
       this.sigDumpEl,
       '// Listening for cryptographic thoughtSignature vector...',
       { showCaret: false }
     );
 
+    const boundGenId = turnGenId;
     return {
       feedAnswerDelta: (delta: string, isFinal: boolean) => {
+        if (boundGenId !== this.activeTurnGenId) return;
         this.processAnswerDeltaIncremental(delta, isFinal);
       },
       finalize: (_fullHtml: string, _metrics: TurnMetrics, _aborted = false) => {
-        this.flushRawStreams();
+        if (boundGenId !== this.activeTurnGenId) return;
         this.cogLiveActive = false;
+        this.setPhaseSourceStreaming('COGNITION', false);
         this.podEl.classList.remove('is-thinking-live');
       },
       removeIfEmpty: () => {
+        if (boundGenId !== this.activeTurnGenId) return;
         this.cogLiveActive = false;
+        this.setPhaseSourceStreaming('COGNITION', false);
         this.podEl.classList.remove('is-thinking-live');
       }
     };
   }
 
-  public updateLiveThought(fullThoughtText: string, delta?: string): void {
-    const prev = this.lastThoughtSnapshot;
-    const resolvedDelta =
-      delta !== undefined
-        ? delta
-        : fullThoughtText.startsWith(prev)
-          ? fullThoughtText.slice(prev.length)
-          : fullThoughtText;
+  public updateLiveThought(fullThoughtText: string, _delta?: string): void {
     this.lastThoughtSnapshot = fullThoughtText;
-    kineticText.morphLabel(this.cognitionBadgeEl, 'STREAMING');
+    this.lastThoughtBadgeState = 'STREAMING';
+    this.updateCognitionTokenHud(this.lastThoughtTokenCount, 'STREAMING');
     if (this.cogRawViewMode) {
-      if (!this.liveThoughtTextNode) {
-        this.renderRawThoughtDirect(fullThoughtText, true);
-      } else if (resolvedDelta) {
-        this.pendingThoughtAppend += resolvedDelta;
+      if (!this.liveThoughtRawEl || !this.liveThoughtRawEl.isConnected) {
+        this.mountRawThoughtElement(fullThoughtText, true);
+      } else {
+        kineticText.streamText(this.liveThoughtRawEl, fullThoughtText, {
+          showCaret: true,
+          profile: 'prose',
+          phaseKey: 'COGNITION',
+          onProgress: () => {
+            this.cognitionAutoScroll.scheduleScroll();
+          }
+        });
       }
     } else {
       this.streamThoughtBlocksIncremental(fullThoughtText);
     }
-    if (this.openNodeId === 'COGNITION') this.schedulePodResize();
+    if (this.openNodeId === 'COGNITION') {
+      this.updatePodHeightDeterministically();
+    }
   }
 
   public finalizeCognition(fullThoughtText: string, isSynthetic: boolean): void {
-    const prevSnapshot = this.lastThoughtSnapshot;
-    const unchanged = fullThoughtText.trim() === prevSnapshot.trim();
     this.lastThoughtSnapshot = fullThoughtText;
     this.demoThoughtStreamActive = false;
     this.cogLiveActive = false;
+    this.setPhaseSourceStreaming('COGNITION', false);
     this.podEl.classList.remove('is-thinking-live');
-    kineticText.morphLabel(this.cognitionBadgeEl, isSynthetic ? 'SYNTHETIC' : 'LOCKED');
+    const badgeState = isSynthetic ? 'SYNTHETIC' : 'LOCKED';
+    this.updateCognitionTokenHud(this.lastThoughtTokenCount, badgeState);
 
     if (this.cogRawViewMode) {
-      this.flushRawStreams();
-      this.liveThoughtCaretEl?.remove();
-      this.liveThoughtCaretEl = null;
       if (!isSynthetic) {
         this.cognitionEl.classList.remove('is-synthetic');
       } else {
         this.cognitionEl.classList.toggle('is-synthetic', !fullThoughtText.includes('**'));
       }
-      if (this.liveThoughtTextNode && fullThoughtText.startsWith(prevSnapshot)) {
-        const tail = fullThoughtText.slice(prevSnapshot.length);
-        if (tail) {
-          this.liveThoughtTextNode.appendData(tail);
-          this.cognitionAutoScroll.scheduleScroll();
-        }
-      } else if (!unchanged || !this.liveThoughtTextNode) {
+      if (!this.turnPresentationActive) {
         this.renderRawThoughtDirect(fullThoughtText, false);
+        return;
       }
-      this.liveThoughtTextNode = null;
+      if (!this.liveThoughtRawEl || !this.liveThoughtRawEl.isConnected) {
+        this.mountRawThoughtElement(fullThoughtText, true);
+      } else {
+        kineticText.streamText(this.liveThoughtRawEl, fullThoughtText, {
+          showCaret: true,
+          profile: 'prose',
+          phaseKey: 'COGNITION',
+          onProgress: () => {
+            this.cognitionAutoScroll.scheduleScroll();
+          }
+        });
+      }
       return;
     }
 
     if (isSynthetic && !fullThoughtText.includes('**')) {
       this.cognitionEl.classList.add('is-synthetic');
       kineticText.clearElement(this.cognitionEl);
-      kineticText.streamText(this.cognitionEl, fullThoughtText, { showCaret: true });
+      kineticText.streamText(this.cognitionEl, fullThoughtText, {
+        showCaret: true,
+        profile: 'prose',
+        phaseKey: 'COGNITION',
+        onProgress: () => this.cognitionAutoScroll.scheduleScroll()
+      });
       return;
     }
 
-    if (!unchanged) {
-      this.streamThoughtBlocksIncremental(fullThoughtText, false);
-    }
+    this.streamThoughtBlocksIncremental(fullThoughtText, false);
   }
 
   private streamThoughtBlocksIncremental(rawThought: string, emitDirectorStream = true): void {
@@ -2324,6 +2759,7 @@ export class ReadoutView {
 
     if (this.liveThoughtBlocks.length === 0) {
       kineticText.clearElement(this.cognitionEl);
+      this.liveThoughtRawEl = null;
     }
 
     const blocks = trimmed
@@ -2356,7 +2792,7 @@ export class ReadoutView {
         if (stageHeading) {
           const badge = document.createElement('span');
           badge.className = 'thought-stage-badge';
-          kineticText.morphLabel(badge, `STAGE // ${stageHeading}`);
+          badge.textContent = `STAGE // ${stageHeading}`;
           metaRow.appendChild(badge);
         }
 
@@ -2394,7 +2830,10 @@ export class ReadoutView {
 
       if (bodyTxt) {
         kineticText.streamText(domBlock.bodyEl, bodyTxt, {
-          showCaret: idx === blocks.length - 1,
+          showCaret: true,
+          profile: 'prose',
+          phaseKey: 'COGNITION',
+          sequentialInPhase: true,
           onProgress: () => {
             this.cognitionAutoScroll.scheduleScroll();
           }
@@ -2518,70 +2957,108 @@ export class ReadoutView {
   }
 
   private queuePodLiveWirePacket(pkt: WiretapPacket): void {
-    this.podLiveWirePacketCount += 1;
-    this.pendingPodLiveWirePackets.push(pkt);
-    this.podLiveWireCountEl.textContent = `PACKETS: ${this.podLiveWirePacketCount}`;
-    this.podLiveWireLedEl.classList.remove('is-rx', 'is-tx', 'is-sys');
-    this.podLiveWireLedEl.classList.add(
-      pkt.dir === 'RX' ? 'is-rx' : pkt.dir === 'TX' ? 'is-tx' : 'is-sys'
-    );
-    if (this.podLiveWireLedTimer !== null) window.clearTimeout(this.podLiveWireLedTimer);
-    this.podLiveWireLedTimer = window.setTimeout(() => {
-      this.podLiveWireLedTimer = null;
-      this.podLiveWireLedEl.classList.remove('is-rx', 'is-tx', 'is-sys');
-    }, 180);
+    this.liveWireLineQueue.push({
+      kind: 'header',
+      dir: pkt.dir,
+      text: `${pkt.dir}#${String(pkt.id).padStart(3, '0')} ${pkt.kind} Δ${pkt.deltaMs}ms · ${pkt.bytes}B · ${(pkt.summary || pkt.rawLine).slice(0, 180)}`
+    });
+
+    let raw = pkt.rawJson;
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (pkt.dir === 'TX' && raw.length > 5000 && Array.isArray(parsed.tools)) {
+        parsed.tools = ['[5_AEGIS_TOOLS_DECLARED]'];
+      }
+      raw = JSON.stringify(parsed, null, 2);
+    } catch {
+      // Keep non-JSON protocol text as received.
+    }
+    if (raw.length > 16000) raw = `${raw.slice(0, 16000)}\n// FRAME VIEW TRUNCATED`;
+
+    for (const line of raw.split('\n')) {
+      let lineClass: LiveWireQueuedLine['lineClass'];
+      if (/^\s*"(?:\\.|[^"\\])*"\s*:/.test(line)) {
+        lineClass = 'key';
+      } else if (/^\s*"(?:\\.|[^"\\])*"\s*,?$/.test(line)) {
+        lineClass = 'string';
+      } else if (/^\s*(?:-?\d|true\b|false\b|null\b)/.test(line)) {
+        lineClass = 'number';
+      }
+      this.liveWireLineQueue.push({
+        kind: 'body',
+        text: line,
+        lineClass
+      });
+    }
   }
 
-  private flushPendingPodLiveWirePackets(): void {
-    if (this.pendingPodLiveWirePackets.length === 0) return;
-    const fragment = document.createDocumentFragment();
-    const packets = this.pendingPodLiveWirePackets.splice(0);
+  private tickLiveWireStream(dt: number): void {
+    if (this.liveWireLineQueue.length === 0) return;
 
-    for (const pkt of packets) {
-      const header = document.createElement('div');
-      header.className = 'pod-live-wire__line pod-live-wire__line--header';
-      header.dataset.dir = pkt.dir;
-      const headerText = document.createTextNode('');
-      headerText.appendData(
-        `${pkt.dir}#${String(pkt.id).padStart(3, '0')} ${pkt.kind} Δ${pkt.deltaMs}ms · ${pkt.bytes}B · ${(pkt.summary || pkt.rawLine).slice(0, 180)}`
-      );
-      header.appendChild(headerText);
-      fragment.appendChild(header);
+    const gearMult = kineticText.getGearMultiplier();
+    const linesPerSec = 42 * gearMult + this.liveWireLineQueue.length * 0.95;
+    this.liveWireLineAccum = Math.min(24, this.liveWireLineAccum + dt * linesPerSec);
+    const count = Math.floor(this.liveWireLineAccum);
+    if (count <= 0) return;
+    this.liveWireLineAccum -= count;
 
-      let raw = pkt.rawJson;
-      try {
-        raw = JSON.stringify(JSON.parse(raw), null, 2);
-      } catch {
-        // Keep non-JSON protocol text exactly as received.
-      }
-      if (raw.length > 16000) raw = `${raw.slice(0, 16000)}\n// FRAME VIEW TRUNCATED`;
-
-      for (const line of raw.split('\n')) {
-        const row = document.createElement('div');
-        row.className = 'pod-live-wire__line';
-        if (/^\s*"(?:\\.|[^"\\])*"\s*:/.test(line)) {
-          row.classList.add('pod-live-wire__line--key');
-        } else if (/^\s*"(?:\\.|[^"\\])*"\s*,?$/.test(line)) {
-          row.classList.add('pod-live-wire__line--string');
-        } else if (/^\s*(?:-?\d|true\b|false\b|null\b)/.test(line)) {
-          row.classList.add('pod-live-wire__line--number');
+    const batch = this.liveWireLineQueue.splice(0, count);
+    const excess = this.podLiveWireLinesEl.childElementCount + batch.length - 220;
+    if (excess > 0) {
+      if (!this.podLiveWireAutoScroll.isFollowing() && this.podLiveWireLinesEl.childElementCount > 0) {
+        const beforeH = this.podLiveWireBodyEl.scrollHeight;
+        for (let i = 0; i < excess; i++) {
+          this.podLiveWireLinesEl.firstElementChild?.remove();
         }
-        const lineText = document.createTextNode('');
-        lineText.appendData(line);
-        row.appendChild(lineText);
-        fragment.appendChild(row);
+        const afterH = this.podLiveWireBodyEl.scrollHeight;
+        this.podLiveWireAutoScroll.adjustForEvictedHeight(Math.max(0, beforeH - afterH));
+      } else {
+        for (let i = 0; i < excess; i++) {
+          this.podLiveWireLinesEl.firstElementChild?.remove();
+        }
       }
+    }
+
+    const fragment = document.createDocumentFragment();
+    let headerDir: WiretapPacket['dir'] | undefined;
+    for (const item of batch) {
+      const row = document.createElement('div');
+      if (item.kind === 'header') {
+        row.className = 'pod-live-wire__line pod-live-wire__line--header';
+        if (item.dir) {
+          row.dataset.dir = item.dir;
+          headerDir = item.dir;
+        }
+        this.podLiveWirePacketCount += 1;
+        this.podLiveWireCountEl.textContent = `PACKETS: ${this.podLiveWirePacketCount}`;
+      } else {
+        row.className = item.lineClass
+          ? `pod-live-wire__line pod-live-wire__line--${item.lineClass}`
+          : 'pod-live-wire__line';
+      }
+      row.textContent = item.text;
+      fragment.appendChild(row);
+    }
+
+    if (headerDir) {
+      this.podLiveWireLedEl.classList.remove('is-rx', 'is-tx', 'is-sys');
+      this.podLiveWireLedEl.classList.add(
+        headerDir === 'RX' ? 'is-rx' : headerDir === 'TX' ? 'is-tx' : 'is-sys'
+      );
+      if (this.podLiveWireLedTimer !== null) window.clearTimeout(this.podLiveWireLedTimer);
+      this.podLiveWireLedTimer = window.setTimeout(() => {
+        this.podLiveWireLedTimer = null;
+        this.podLiveWireLedEl.classList.remove('is-rx', 'is-tx', 'is-sys');
+      }, 180);
     }
 
     this.podLiveWireLinesEl.appendChild(fragment);
-    while (this.podLiveWireLinesEl.childElementCount > 220) {
-      this.podLiveWireLinesEl.firstElementChild?.remove();
-    }
     this.podLiveWireAutoScroll.scheduleScroll();
   }
 
   public resetLiveWirePane(): void {
-    this.pendingPodLiveWirePackets = [];
+    this.liveWireLineQueue = [];
+    this.liveWireLineAccum = 0;
     this.podLiveWirePacketCount = 0;
     this.podLiveWireLinesEl.replaceChildren();
     this.podLiveWireCountEl.textContent = 'PACKETS: 0';
@@ -2593,7 +3070,7 @@ export class ReadoutView {
       this.podLiveWireLedTimer = null;
     }
     this.podLiveWireAutoScroll.resume(false);
-    this.syncLiveWireVisibility();
+    this.syncLiveWireVisibility(true);
   }
 
   public clearWiretapHistory(): void {
@@ -2605,6 +3082,7 @@ export class ReadoutView {
     empty.className = 'cognition-empty';
     empty.textContent = '// Awaiting live wire packets.';
     this.podWiretapPreviewEl.appendChild(empty);
+    kineticText.clearElement(this.podInlineWiretapJsonEl);
     this.podInlineWiretapJsonEl.textContent =
       '// Click any packet row above to inspect full raw JSON payload.';
     this.wirePreviewAutoScroll.resume(false);
@@ -2618,15 +3096,7 @@ export class ReadoutView {
   }
 
   public setPhaseRevealWindow(nodeId: OrbitalNodeId, durationSec: number): void {
-    const targetByNode: Partial<Record<OrbitalNodeId, HTMLElement>> = {
-      COGNITION: this.cognitionEl,
-      AGENT_OPS: this.agentStepsListEl,
-      ARTIFACT_BAY: this.artifactViewerEl,
-      MEMORY: this.podMemoryLiveLogEl,
-      TELEMETRY: this.podInlineWiretapJsonEl
-    };
-    const target = targetByNode[nodeId];
-    if (target) kineticText.setAdaptiveRevealWindow(target, durationSec);
+    kineticText.setAdaptiveRevealWindow(nodeId, durationSec);
   }
 
   public pushPodWiretapPreview(
@@ -2653,7 +3123,7 @@ export class ReadoutView {
     dirStrong.textContent = pkt.dir;
     const sumSpan = document.createElement('span');
     const rawPreview = (pkt.rawLine || pkt.summary).slice(0, 150);
-    kineticText.morphLabel(sumSpan, ` #${pkt.id} Δ${pkt.deltaMs}ms │ ${rawPreview}`);
+    sumSpan.textContent = ` #${pkt.id} Δ${pkt.deltaMs}ms │ ${rawPreview}`;
     left.append(dirStrong, sumSpan);
 
     const right = document.createElement('span');
@@ -2671,6 +3141,10 @@ export class ReadoutView {
     if (
       !opts.skipJsonReplace &&
       !this.telemetryJsonStreamActive &&
+      !this.phaseSourceStreaming.has('TELEMETRY') &&
+      (!this.turnPresentationActive ||
+        this.openNodeId !== 'TELEMETRY' ||
+        kineticText.isDone(this.podInlineWiretapJsonEl)) &&
       (this.podSelectedWireId === null || pkt.dir === 'TX' || pkt.kind === 'ERR')
     ) {
       this.podSelectedWireId = pkt.id;
@@ -2685,12 +3159,15 @@ export class ReadoutView {
       } catch {
         // preserve raw string if non-JSON
       }
-      if (this.openNodeId === 'TELEMETRY') {
+      if (this.openNodeId === 'TELEMETRY' && this.turnPresentationActive) {
         kineticText.streamText(this.podInlineWiretapJsonEl, pretty, {
           showCaret: true,
-          profile: 'telemetry'
+          profile: 'telemetry',
+          phaseKey: 'TELEMETRY',
+          onProgress: () => this.wireJsonAutoScroll.scheduleScroll()
         });
       } else {
+        kineticText.clearElement(this.podInlineWiretapJsonEl);
         this.podInlineWiretapJsonEl.textContent = pretty;
       }
     }
@@ -2720,7 +3197,11 @@ export class ReadoutView {
     row.classList.add('is-selected');
     this.selectedPodWireRowEl = row;
     this.podSelectedWireId = latest.id;
-    if (!this.telemetryJsonStreamActive) {
+    if (
+      !this.telemetryJsonStreamActive &&
+      !this.phaseSourceStreaming.has('TELEMETRY') &&
+      kineticText.isDone(this.podInlineWiretapJsonEl)
+    ) {
       let pretty = latest.rawJson;
       try {
         pretty = JSON.stringify(JSON.parse(latest.rawJson), null, 2);
@@ -2750,10 +3231,14 @@ export class ReadoutView {
 
   public pushScopeImpulse(bytes: number, aggressive = false, deltaMs = 0): void {
     this.scopeImpulse = Math.min(1.6, this.scopeImpulse + 0.28 + Math.min(0.6, bytes / 800));
-    if (deltaMs > 0) {
-      this.latencySamples.push(Math.max(1, Math.min(2000, deltaMs)));
-      if (this.latencySamples.length > 56) this.latencySamples.shift();
-    }
+    this.lastScopePushPerf = performance.now();
+    const sampleVal =
+      deltaMs > 0
+        ? Math.max(12, Math.min(450, deltaMs))
+        : Math.max(20, Math.min(380, 28 + Math.round(bytes / 14) + (aggressive ? 55 : 0)));
+    this.latencySamples.push(sampleVal);
+    if (this.latencySamples.length > 56) this.latencySamples.shift();
+
     const burst = aggressive ? 3 : 1;
     for (let i = 0; i < burst; i++) {
       if (this.synEdges.length > 0 && this.synPulses.length < 28) {
@@ -2769,10 +3254,61 @@ export class ReadoutView {
     }
   }
 
+  private scheduleActivePaneFollow(): void {
+    if (this.podLiveWireEl.classList.contains('is-visible') && !this.podLiveWireCollapsed) {
+      this.podLiveWireAutoScroll.scheduleScroll();
+    }
+    switch (this.openNodeId) {
+      case 'COGNITION':
+        this.cognitionAutoScroll.scheduleScroll();
+        break;
+      case 'AGENT_OPS':
+        this.agentAutoScroll.scheduleScroll();
+        break;
+      case 'ARTIFACT_BAY':
+        this.artifactAutoScroll.scheduleScroll();
+        break;
+      case 'MEMORY':
+        this.memoryScrollAutoScroll.scheduleScroll();
+        break;
+      case 'TELEMETRY':
+        this.wireJsonAutoScroll.scheduleScroll();
+        break;
+    }
+  }
+
   public updateScope(dt: number, state: SystemState): void {
     const clampedDt = Math.min(dt, 0.05);
-    this.flushPendingPodLiveWirePackets();
     const now = performance.now();
+
+    if (this.sideSwitchState === 'EXITING') {
+      this.sideSwitchElapsedSec += clampedDt;
+      if (this.sideSwitchElapsedSec >= 0.125) {
+        const next = this.pendingSideSwitchOpen;
+        this.pendingSideSwitchOpen = null;
+        if (next) {
+          this.podEl.classList.add('is-side-reposition');
+          this.podEl.classList.remove('is-side-exit');
+          const nextDock: 'left' | 'right' = next.zone.startsWith('left') ? 'left' : 'right';
+          this.applyPodOpenState(next.nodeId, next.zone, nextDock, next.source);
+          this.sideSwitchState = 'REPOSITIONED';
+        } else {
+          this.sideSwitchState = 'IDLE';
+          this.podEl.classList.remove('is-side-exit', 'is-side-reposition');
+        }
+      }
+    } else if (this.sideSwitchState === 'REPOSITIONED') {
+      this.podEl.classList.remove('is-side-reposition');
+      this.sideSwitchState = 'IDLE';
+    }
+
+    this.tickLiveWireStream(clampedDt);
+
+    if (this.podHeightTransitionSec > 0) {
+      this.podHeightTransitionSec = Math.max(0, this.podHeightTransitionSec - clampedDt);
+      this.scheduleActivePaneFollow();
+    }
+
     this.scopeElapsed += clampedDt;
     this.scopeImpulse *= Math.exp(-5.5 * clampedDt);
 
@@ -2789,6 +3325,28 @@ export class ReadoutView {
 
     const isCog = state === 'COGNITION_STREAM' || state === 'UPLINK_WAIT';
     const isFault = state === 'FAULT_RECOVERY';
+    if (
+      this.cogLiveActive ||
+      isCog ||
+      this.demoThoughtStreamActive ||
+      !kineticText.isPhaseDone('COGNITION')
+    ) {
+      this.scopeSampleAccum += clampedDt;
+      if (this.scopeSampleAccum >= 0.055) {
+        this.scopeSampleAccum = 0;
+        if (now - this.lastScopePushPerf >= 55) {
+          const val = Math.max(
+            20,
+            Math.min(
+              380,
+              Math.round(52 + this.scopeImpulse * 140 + Math.sin(this.scopeElapsed * 7.2) * 22)
+            )
+          );
+          this.latencySamples.push(val);
+          if (this.latencySamples.length > 56) this.latencySamples.shift();
+        }
+      }
+    }
     const strokeHex = isFault
       ? this.paletteFaultHex
       : isCog

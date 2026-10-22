@@ -3,12 +3,30 @@ export type KineticProfile = 'prose' | 'telemetry' | 'label';
 export interface StreamTextOptions {
   showCaret?: boolean;
   profile?: KineticProfile;
+  phaseKey?: string;
+  sequentialInPhase?: boolean;
   transformDisplay?: (sliced: string, fullTarget: string, isDone: boolean) => string;
   onProgress?: (cursor: number, total: number, done: boolean) => void;
 }
 
+export interface RevealRichHtmlOptions {
+  showCaret?: boolean;
+  phaseKey?: string;
+  sequentialInPhase?: boolean;
+  onProgress?: (cursor: number, total: number, done: boolean) => void;
+  onDone?: () => void;
+}
+
 export interface MorphLabelOptions {
   showCaret?: boolean;
+}
+
+interface PhasePacingState {
+  windowSec: number;
+  elapsedSec: number;
+  sourceComplete: boolean;
+  effectiveCps: number;
+  timeWarpBlend: number;
 }
 
 interface TextEntry {
@@ -21,6 +39,9 @@ interface TextEntry {
   showCaret: boolean;
   isMorph: boolean;
   profile: KineticProfile;
+  phaseKey?: string;
+  sequentialInPhase: boolean;
+  lastMorphPerf: number;
   textNode: Text;
   caretEl: HTMLSpanElement;
   lastRendered: string;
@@ -49,6 +70,11 @@ interface RichHtmlEntry {
   accumSec: number;
   holdSec: number;
   showCaret: boolean;
+  phaseKey?: string;
+  sequentialInPhase: boolean;
+  presentationWindowSec: number;
+  presentationElapsedSec: number;
+  adaptiveRateMult: number;
   caretEl: HTMLSpanElement;
   lastSegIdx: number;
   onProgress?: (cursor: number, total: number, done: boolean) => void;
@@ -180,18 +206,108 @@ export function formatRollingMicroWindow(
 
 export class KineticTextEngine {
   private entries = new Map<HTMLElement, KineticEntry>();
+  private phaseStates = new Map<string, PhasePacingState>();
+  private activePhaseKey: string | null = null;
   private targetGearMult = 1.0;
   private currentGearMult = 1.0;
   private onCharAdvance?: (profile: KineticProfile, count: number) => void;
+
+  private ensurePhaseState(phaseKey: string): PhasePacingState {
+    let st = this.phaseStates.get(phaseKey);
+    if (!st) {
+      st = {
+        windowSec: 3.6,
+        elapsedSec: 0,
+        sourceComplete: false,
+        effectiveCps: 0,
+        timeWarpBlend: 0
+      };
+      this.phaseStates.set(phaseKey, st);
+    }
+    return st;
+  }
+
+  public setActivePhase(phaseKey: string | null): void {
+    this.activePhaseKey = phaseKey;
+    if (phaseKey) {
+      this.ensurePhaseState(phaseKey);
+    }
+  }
+
+  public getActivePhase(): string | null {
+    return this.activePhaseKey;
+  }
+
+  public setPhaseSourceComplete(phaseKey: string, complete: boolean): void {
+    const st = this.ensurePhaseState(phaseKey);
+    st.sourceComplete = complete;
+  }
+
+  public isPhaseDone(phaseKey: string): boolean {
+    for (const [el, entry] of this.entries) {
+      if (!el.isConnected) continue;
+      if (entry.phaseKey !== phaseKey) continue;
+      const total = entry.kind === 'text' ? entry.rawTarget.length : entry.totalChars;
+      if (entry.cursor < total) return false;
+    }
+    return true;
+  }
+
+  public forceCompletePhase(phaseKey: string): void {
+    for (const [el, entry] of this.entries) {
+      if (entry.phaseKey === phaseKey) {
+        this.forceCompleteElement(el);
+      }
+    }
+  }
+
+  public completeAllPhaseEntries(): void {
+    for (const [el, entry] of this.entries) {
+      if (entry.phaseKey) {
+        this.forceCompleteElement(el);
+      }
+    }
+  }
+
+  public resetAllPhases(): void {
+    this.phaseStates.clear();
+    this.activePhaseKey = null;
+  }
+
+  public getActiveCaretForContainer(container: HTMLElement): HTMLElement | null {
+    for (const [el, entry] of this.entries) {
+      if (!el.isConnected) continue;
+      if (el !== container && !container.contains(el)) continue;
+      const total = entry.kind === 'text' ? entry.rawTarget.length : entry.totalChars;
+      if (entry.cursor < total && entry.caretEl.isConnected && !entry.caretEl.hidden) {
+        return entry.caretEl;
+      }
+    }
+    return null;
+  }
 
   public setGearMultiplier(mult: number): void {
     this.targetGearMult = Math.max(0.18, Math.min(3.0, mult));
   }
 
-  public setAdaptiveRevealWindow(el: HTMLElement, durationSec: number): void {
-    const entry = this.entries.get(el);
-    if (entry?.kind !== 'text') return;
-    entry.presentationWindowSec = Math.max(0.1, durationSec);
+  public setAdaptiveRevealWindow(target: HTMLElement | string, durationSec: number): void {
+    if (typeof target === 'string') {
+      const prev = this.phaseStates.get(target);
+      this.phaseStates.set(target, {
+        windowSec: Math.max(0.5, durationSec),
+        elapsedSec: 0,
+        sourceComplete: prev?.sourceComplete ?? false,
+        effectiveCps: 0,
+        timeWarpBlend: 0
+      });
+      return;
+    }
+    const entry = this.entries.get(target);
+    if (!entry) return;
+    if (entry.phaseKey) {
+      this.setAdaptiveRevealWindow(entry.phaseKey, durationSec);
+    }
+    entry.presentationWindowSec = Math.max(0.5, durationSec);
     entry.presentationElapsedSec = 0;
     entry.adaptiveRateMult = 1;
   }
@@ -233,6 +349,9 @@ export class KineticTextEngine {
       showCaret: true,
       isMorph: false,
       profile: 'prose',
+      phaseKey: undefined,
+      sequentialInPhase: false,
+      lastMorphPerf: 0,
       textNode,
       caretEl,
       lastRendered: '',
@@ -243,6 +362,29 @@ export class KineticTextEngine {
     };
     this.entries.set(el, entry);
     return entry;
+  }
+
+  private hasEarlierUnfinishedSequential(targetEntry: KineticEntry): boolean {
+    if (!targetEntry.sequentialInPhase || !targetEntry.phaseKey) return false;
+    for (const [el, entry] of this.entries) {
+      if (!el.isConnected) continue;
+      if (entry === targetEntry) return false;
+      if (entry.phaseKey === targetEntry.phaseKey && entry.sequentialInPhase) {
+        const total = entry.kind === 'text' ? entry.rawTarget.length : entry.totalChars;
+        if (entry.cursor < total) return true;
+      }
+    }
+    return false;
+  }
+
+  private isEntryPhaseGated(entry: KineticEntry): boolean {
+    if (entry.phaseKey && this.activePhaseKey !== null && entry.phaseKey !== this.activePhaseKey) {
+      return true;
+    }
+    if (entry.sequentialInPhase && this.hasEarlierUnfinishedSequential(entry)) {
+      return true;
+    }
+    return false;
   }
 
   private syncTextEntryDom(entry: TextEntry): void {
@@ -257,7 +399,7 @@ export class KineticTextEngine {
       entry.textNode.data = display;
       entry.lastRendered = display;
     }
-    const showNow = entry.showCaret && !done && total > 0;
+    const showNow = entry.showCaret && !done && total > 0 && !this.isEntryPhaseGated(entry);
     if (entry.caretEl.hidden !== !showNow) {
       entry.caretEl.hidden = !showNow;
     }
@@ -288,6 +430,11 @@ export class KineticTextEngine {
     entry.showCaret = opts.showCaret ?? true;
     entry.isMorph = false;
     entry.profile = opts.profile ?? 'prose';
+    entry.phaseKey = opts.phaseKey;
+    entry.sequentialInPhase = opts.sequentialInPhase ?? false;
+    if (opts.phaseKey) {
+      this.ensurePhaseState(opts.phaseKey);
+    }
 
     if (!isExtension) {
       entry.cursor = 0;
@@ -302,16 +449,29 @@ export class KineticTextEngine {
 
   /**
    * Idempotent 60 CPS label morpher for satellite statuses, telemetry, pills, headers.
+   * Updates directly during rapid streaming ticks to prevent mid-word clipping/stuttering.
    */
   public morphLabel(el: HTMLElement, nextText: string, opts: MorphLabelOptions = {}): void {
+    const now = performance.now();
     const existing = this.entries.get(el);
-    if (
-      existing &&
-      existing.kind === 'text' &&
-      existing.rawTarget === nextText &&
-      existing.textNode.parentNode === el
-    ) {
-      return;
+    if (existing && existing.kind === 'text' && existing.textNode.parentNode === el) {
+      if (existing.rawTarget === nextText) {
+        return;
+      }
+      if (existing.cursor < existing.rawTarget.length || now - existing.lastMorphPerf < 260) {
+        existing.rawTarget = nextText;
+        existing.cursor = nextText.length;
+        existing.accumSec = 0;
+        existing.holdSec = 0;
+        existing.showCaret = opts.showCaret ?? false;
+        existing.isMorph = true;
+        existing.profile = 'label';
+        existing.phaseKey = undefined;
+        existing.sequentialInPhase = false;
+        existing.lastMorphPerf = now;
+        this.syncTextEntryDom(existing);
+        return;
+      }
     }
 
     const entry = this.ensureTextEntry(el);
@@ -322,6 +482,9 @@ export class KineticTextEngine {
     entry.showCaret = opts.showCaret ?? false;
     entry.isMorph = true;
     entry.profile = 'label';
+    entry.phaseKey = undefined;
+    entry.sequentialInPhase = false;
+    entry.lastMorphPerf = now;
     entry.transformDisplay = undefined;
     entry.onProgress = undefined;
     entry.lastRendered = '';
@@ -335,14 +498,13 @@ export class KineticTextEngine {
   public revealRichHtml(
     container: HTMLElement,
     html: string,
-    opts: {
-      showCaret?: boolean;
-      onProgress?: (cursor: number, total: number, done: boolean) => void;
-      onDone?: () => void;
-    } = {}
+    opts: RevealRichHtmlOptions = {}
   ): void {
     const prev = this.entries.get(container);
     if (prev && prev.kind === 'rich' && prev.rawHtml === html && container.isConnected) {
+      prev.phaseKey = opts.phaseKey;
+      prev.sequentialInPhase = opts.sequentialInPhase ?? false;
+      prev.onProgress = opts.onProgress;
       return;
     }
 
@@ -370,7 +532,7 @@ export class KineticTextEngine {
     }
 
     const caretEl = this.createCaretEl();
-    caretEl.hidden = totalChars === 0;
+    caretEl.hidden = true;
 
     const entry: RichHtmlEntry = {
       kind: 'rich',
@@ -382,15 +544,24 @@ export class KineticTextEngine {
       accumSec: 0,
       holdSec: 0,
       showCaret: opts.showCaret ?? true,
+      phaseKey: opts.phaseKey,
+      sequentialInPhase: opts.sequentialInPhase ?? false,
+      presentationWindowSec: 0,
+      presentationElapsedSec: 0,
+      adaptiveRateMult: 1,
       caretEl,
       lastSegIdx: -1,
       onProgress: opts.onProgress,
       onDone: opts.onDone
     };
+    if (opts.phaseKey) {
+      this.ensurePhaseState(opts.phaseKey);
+    }
 
-    if (segments.length > 0 && entry.showCaret) {
+    if (segments.length > 0 && entry.showCaret && !this.isEntryPhaseGated(entry)) {
       const firstNode = segments[0].node;
       firstNode.parentNode?.insertBefore(caretEl, firstNode.nextSibling);
+      caretEl.hidden = totalChars === 0;
       entry.lastSegIdx = 0;
     }
 
@@ -508,25 +679,87 @@ export class KineticTextEngine {
   }
 
   /**
-   * Elastic Two-Gear RAF Loop Driver:
-   * - State A (1.0x): ~86-140 CPS prose / ~145-240 CPS telemetry
-   * - State B (~2.05x): ~175-310+ CPS without ever skipping a character
+   * Unified Bidirectional RAF Loop Driver:
+   * - Dynamically decelerates short/early-finished streams to fill 3.0-4.2s organic windows cleanly
+   * - Smoothly accelerates (time-warps) completed high-backlog buffers without truncation
+   * - Enforces active-phase gating and sequential-in-phase reveal ordering
    */
   public tick(dt: number): void {
     const clampedDt = Math.min(dt, 0.05);
     this.currentGearMult +=
       (this.targetGearMult - this.currentGearMult) * (1 - Math.exp(-9 * clampedDt));
 
-    const maxCatchup = Math.max(6, Math.ceil(12 * this.currentGearMult));
     const holdScale = 1 / Math.pow(this.currentGearMult, 0.85);
     let tickNonMorphAdvanced = 0;
     let dominantProfile: KineticProfile = 'prose';
 
-    for (const [el, entry] of this.entries) {
+    // Prune disconnected entries first
+    for (const el of this.entries.keys()) {
       if (!el.isConnected) {
         this.entries.delete(el);
-        continue;
       }
+    }
+
+    // Compute dynamic phase-level pacing for activePhaseKey
+    let activePhaseState: PhasePacingState | null = null;
+    if (this.activePhaseKey !== null) {
+      const st = this.ensurePhaseState(this.activePhaseKey);
+      st.elapsedSec += clampedDt;
+      let phaseBacklog = 0;
+      let phaseProfile: KineticProfile = 'prose';
+
+      for (const entry of this.entries.values()) {
+        if (entry.phaseKey !== this.activePhaseKey) continue;
+        const total = entry.kind === 'text' ? entry.rawTarget.length : entry.totalChars;
+        const rem = Math.max(0, total - entry.cursor);
+        if (rem > 0) {
+          phaseBacklog += rem;
+          if (entry.kind === 'text' && entry.profile === 'telemetry') {
+            phaseProfile = 'telemetry';
+          }
+        }
+      }
+
+      const stateB = this.targetGearMult > 1.2;
+      const fillTargetSec = Math.max(0.6, st.windowSec * 0.88);
+      const remFillSec = Math.max(0.22, fillTargetSec - st.elapsedSec);
+      const minCps = phaseProfile === 'telemetry' ? 30 : 24;
+      const liveCapCps =
+        (phaseProfile === 'telemetry' ? 165 : 105) * this.currentGearMult +
+        Math.min(90, phaseBacklog * 0.06);
+
+      let desiredCps = minCps;
+      if (phaseBacklog > 0) {
+        const windowCps = phaseBacklog / remFillSec;
+        desiredCps = Math.max(minCps, Math.min(liveCapCps, windowCps));
+        if (stateB) {
+          desiredCps = Math.max(desiredCps, liveCapCps * 0.85);
+        }
+        if ((st.sourceComplete || stateB) && phaseBacklog > 180) {
+          st.timeWarpBlend += (1 - st.timeWarpBlend) * (1 - Math.exp(-3.4 * clampedDt));
+          const warpDrainSec = stateB
+            ? Math.max(0.65, Math.min(1.4, remFillSec))
+            : Math.max(0.95, remFillSec);
+          const warpCps = Math.min(4200, phaseBacklog / warpDrainSec);
+          desiredCps = desiredCps + (warpCps - desiredCps) * st.timeWarpBlend;
+        } else {
+          st.timeWarpBlend *= Math.exp(-4.0 * clampedDt);
+        }
+      }
+      st.effectiveCps =
+        st.effectiveCps <= 0
+          ? desiredCps
+          : st.effectiveCps + (desiredCps - st.effectiveCps) * (1 - Math.exp(-6.5 * clampedDt));
+      activePhaseState = st;
+    }
+
+    const activeSequentialKeys = new Set<string>();
+
+    for (const entry of this.entries.values()) {
+      const gatedOut =
+        Boolean(entry.phaseKey) &&
+        this.activePhaseKey !== null &&
+        entry.phaseKey !== this.activePhaseKey;
 
       if (entry.kind === 'text') {
         const total = entry.rawTarget.length;
@@ -536,36 +769,77 @@ export class KineticTextEngine {
           }
           continue;
         }
+        if (gatedOut) {
+          if (!entry.caretEl.hidden) {
+            this.syncTextEntryDom(entry);
+          }
+          continue;
+        }
+        if (entry.sequentialInPhase && entry.phaseKey && activeSequentialKeys.has(entry.phaseKey)) {
+          if (!entry.caretEl.hidden) {
+            this.syncTextEntryDom(entry);
+          }
+          continue;
+        }
 
         const backlog = total - entry.cursor;
-        const baseCps =
-          entry.profile === 'telemetry'
-            ? 145 + Math.min(95, backlog * 0.16)
-            : entry.profile === 'label'
-              ? 95
-              : 86 + Math.min(75, backlog * 0.11);
-        let stageRateMult = 1;
-        if (!entry.isMorph && entry.presentationWindowSec > 0) {
-          entry.presentationElapsedSec += clampedDt;
-          const remainingSec = Math.max(0.24, entry.presentationWindowSec - entry.presentationElapsedSec);
-          const desiredRate = backlog / Math.max(1, baseCps * remainingSec);
-          const maxStageRate = Math.max(3.0, this.currentGearMult);
-          const targetRate = Math.max(this.currentGearMult, Math.min(maxStageRate, desiredRate));
-          entry.adaptiveRateMult +=
-            (targetRate - entry.adaptiveRateMult) * (1 - Math.exp(-3.6 * clampedDt));
-          stageRateMult = Math.max(this.currentGearMult, entry.adaptiveRateMult);
+        let effCps: number;
+        let phaseTimeWarp = 0;
+
+        if (entry.isMorph) {
+          effCps = 95 * 1.15;
+        } else if (entry.phaseKey && entry.phaseKey === this.activePhaseKey && activePhaseState) {
+          effCps = activePhaseState.effectiveCps;
+          phaseTimeWarp = activePhaseState.timeWarpBlend;
+        } else {
+          const baseCps =
+            entry.profile === 'telemetry'
+              ? 145 + Math.min(95, backlog * 0.16)
+              : entry.profile === 'label'
+                ? 95
+                : 86 + Math.min(75, backlog * 0.11);
+          let stageRateMult = this.currentGearMult;
+          if (entry.presentationWindowSec > 0) {
+            entry.presentationElapsedSec += clampedDt;
+            const remainingSec = Math.max(
+              0.24,
+              entry.presentationWindowSec - entry.presentationElapsedSec
+            );
+            const desiredRate = backlog / Math.max(1, baseCps * remainingSec);
+            const maxStageRate = Math.max(3.0, this.currentGearMult);
+            const targetRate = Math.max(
+              this.currentGearMult,
+              Math.min(maxStageRate, desiredRate)
+            );
+            entry.adaptiveRateMult +=
+              (targetRate - entry.adaptiveRateMult) * (1 - Math.exp(-3.6 * clampedDt));
+            stageRateMult = Math.max(this.currentGearMult, entry.adaptiveRateMult);
+          }
+          effCps = baseCps * stageRateMult;
         }
-        const effCps = baseCps * (entry.isMorph ? 1.15 : stageRateMult);
+
         const charSec = 1 / Math.max(12, effCps);
+        const maxCatchup = Math.max(8, Math.ceil(effCps * clampedDt * 1.45));
 
         if (entry.holdSec > 0) {
           entry.holdSec -= clampedDt;
-          if (entry.holdSec > 0) continue;
+          if (entry.holdSec > 0) {
+            if (entry.sequentialInPhase && entry.phaseKey) {
+              activeSequentialKeys.add(entry.phaseKey);
+            }
+            continue;
+          }
           entry.accumSec += -entry.holdSec;
           entry.holdSec = 0;
         } else {
           entry.accumSec += clampedDt;
         }
+
+        const suppressHold =
+          entry.profile === 'telemetry' ||
+          entry.profile === 'label' ||
+          backlog > 160 ||
+          phaseTimeWarp > 0.25;
 
         let advanced = 0;
         while (
@@ -579,11 +853,13 @@ export class KineticTextEngine {
           entry.cursor += 1;
           advanced += 1;
 
-          const pause = getPunctuationHoldSec(ch, nextCh) * holdScale;
-          if (pause > 0.008) {
-            entry.holdSec = pause;
-            entry.accumSec = 0;
-            break;
+          if (!suppressHold) {
+            const pause = getPunctuationHoldSec(ch, nextCh) * holdScale;
+            if (pause > 0.008) {
+              entry.holdSec = pause;
+              entry.accumSec = Math.min(entry.accumSec, charSec);
+              break;
+            }
           }
         }
 
@@ -596,25 +872,55 @@ export class KineticTextEngine {
             }
           }
         }
+
+        if (entry.cursor < total && entry.sequentialInPhase && entry.phaseKey) {
+          activeSequentialKeys.add(entry.phaseKey);
+        }
       } else {
         const total = entry.totalChars;
         if (entry.cursor >= total) {
+          if (entry.onDone) {
+            entry.onDone();
+            entry.onDone = undefined;
+          }
+          continue;
+        }
+        if (gatedOut) {
+          continue;
+        }
+        if (entry.sequentialInPhase && entry.phaseKey && activeSequentialKeys.has(entry.phaseKey)) {
           continue;
         }
 
         const backlog = total - entry.cursor;
-        const baseCps = 96 + Math.min(95, backlog * 0.12);
-        const charSec = 1 / Math.max(48, baseCps * this.currentGearMult);
+        let effCps: number;
+        let phaseTimeWarp = 0;
+        if (entry.phaseKey && entry.phaseKey === this.activePhaseKey && activePhaseState) {
+          effCps = activePhaseState.effectiveCps;
+          phaseTimeWarp = activePhaseState.timeWarpBlend;
+        } else {
+          const baseCps = 96 + Math.min(95, backlog * 0.12);
+          effCps = Math.max(32, baseCps * this.currentGearMult);
+        }
+
+        const charSec = 1 / Math.max(18, effCps);
+        const maxCatchup = Math.max(8, Math.ceil(effCps * clampedDt * 1.45));
 
         if (entry.holdSec > 0) {
           entry.holdSec -= clampedDt;
-          if (entry.holdSec > 0) continue;
+          if (entry.holdSec > 0) {
+            if (entry.sequentialInPhase && entry.phaseKey) {
+              activeSequentialKeys.add(entry.phaseKey);
+            }
+            continue;
+          }
           entry.accumSec += -entry.holdSec;
           entry.holdSec = 0;
         } else {
           entry.accumSec += clampedDt;
         }
 
+        const suppressHold = backlog > 160 || phaseTimeWarp > 0.25;
         const prevCursor = entry.cursor;
         let advanced = 0;
         while (
@@ -629,17 +935,23 @@ export class KineticTextEngine {
           entry.cursor += 1;
           advanced += 1;
 
-          const pause = getPunctuationHoldSec(ch, nextCh) * holdScale;
-          if (pause > 0.008) {
-            entry.holdSec = pause;
-            entry.accumSec = 0;
-            break;
+          if (!suppressHold) {
+            const pause = getPunctuationHoldSec(ch, nextCh) * holdScale;
+            if (pause > 0.008) {
+              entry.holdSec = pause;
+              entry.accumSec = Math.min(entry.accumSec, charSec);
+              break;
+            }
           }
         }
 
         if (advanced > 0) {
           this.advanceRichDom(entry, prevCursor);
           tickNonMorphAdvanced += advanced;
+        }
+
+        if (entry.cursor < total && entry.sequentialInPhase && entry.phaseKey) {
+          activeSequentialKeys.add(entry.phaseKey);
         }
       }
     }

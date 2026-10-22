@@ -157,11 +157,11 @@ export class CinematicDirector {
   private nextOrganicStageWindow(): number {
     this.stageWindowIndex += 1;
     const jitter = ((this.stageWindowIndex * 37) % 11) / 10;
-    return 3.75 + jitter * 0.4;
+    return 3.05 + jitter * 1.0;
   }
 
   private normalizeStageWindow(durationSec: number): number {
-    return Math.max(3.75, Math.min(4.2, durationSec));
+    return Math.max(3.0, Math.min(4.2, durationSec));
   }
 
   public hasActiveSatelliteDrain(): boolean {
@@ -242,29 +242,31 @@ export class CinematicDirector {
       return;
     }
 
-    // Stream update in-place if this Full Pod module is active and no subsequent module is queued
-    if (this.currentTarget === nodeId && this.satelliteQueue.length === 0 && !this.pendingTransit) {
+    // Stream update in-place if this Full Pod module is currently active (never push a duplicate behind later queued stages)
+    if (this.currentTarget === nodeId && !this.pendingTransit) {
       if (customMinDwellSec !== undefined) {
         this.activeCustomMinDwell = customMinDwellSec;
       }
-      this.postTextHoldElapsedSec = 0;
+      if (!this.callbacks.isTargetTextDone(nodeId)) {
+        this.postTextHoldElapsedSec = 0;
+      }
       this.callbacks.onMicroTextUpdate(nodeId, microText, profile);
       onEnter?.();
       this.recomputeGear();
       return;
     }
 
-    // Merge consecutive updates to tail entry of the same module
-    const tail = this.satelliteQueue[this.satelliteQueue.length - 1];
-    if (tail && tail.nodeId === nodeId) {
-      tail.microText = microText;
-      tail.profile = profile;
+    // Coalesce into existing queued entry for the same node while preserving strict FIFO ordering
+    const existingQueued = this.satelliteQueue.find((item) => item.nodeId === nodeId);
+    if (existingQueued) {
+      existingQueued.microText = microText;
+      existingQueued.profile = profile;
       if (customMinDwellSec !== undefined) {
-        tail.minDwellSec = customMinDwellSec;
+        existingQueued.minDwellSec = customMinDwellSec;
       }
       if (onEnter) {
-        const prevEnter = tail.onEnter;
-        tail.onEnter = () => {
+        const prevEnter = existingQueued.onEnter;
+        existingQueued.onEnter = () => {
           prevEnter?.();
           onEnter();
         };
@@ -295,7 +297,6 @@ export class CinematicDirector {
       return;
     }
     if (this.currentTarget === nodeId) {
-      this.postTextHoldElapsedSec = 0;
       this.callbacks.onMicroTextUpdate(nodeId, microText, profile);
       return;
     }
@@ -579,15 +580,21 @@ export class CinematicDirector {
       this.currentTarget !== 'IDLE' && this.currentTarget !== 'CORE_SPEAK';
 
     if (isSatelliteActive) {
-      const configuredMinDwell = this.activeCustomMinDwell ?? 3.75;
-      const minDwell = Math.max(
+      const configuredMinDwell = this.activeCustomMinDwell ?? 3.4;
+      const clampedMinDwell = Math.max(
         ACTIVE_PHASE_MIN_DWELL_SEC,
         Math.min(4.2, configuredMinDwell)
       );
+      const effectiveMinDwell =
+        this.answerStaged && this.satelliteQueue.length > 0
+          ? ACTIVE_PHASE_MIN_DWELL_SEC
+          : clampedMinDwell;
       const reqPostHold = this.answerStaged ? STATE_B_POST_HOLD_SEC : STATE_A_POST_HOLD_SEC;
       const textDone = this.callbacks.isTargetTextDone(this.currentTarget as OrbitalNodeId);
       if (
-        (!textDone || this.dwellElapsedSec < minDwell || this.postTextHoldElapsedSec < reqPostHold)
+        !textDone ||
+        this.dwellElapsedSec < effectiveMinDwell ||
+        this.postTextHoldElapsedSec < reqPostHold
       ) {
         return;
       }

@@ -559,6 +559,30 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   transform: perspective(1200px) rotateY(4deg) scale(1) translate3d(0, 0, 0);
 }
 
+.orbital-inspector-pod.is-open.is-side-exit {
+  opacity: 0;
+  pointer-events: none;
+  transform: perspective(1200px) rotateY(-8deg) scale(0.92) translate3d(28px, 0, 0);
+  transition:
+    opacity 0.13s ease-in,
+    transform 0.13s ease-in;
+}
+
+.orbital-inspector-pod[data-dock='left'].is-open.is-side-exit {
+  transform: perspective(1200px) rotateY(8deg) scale(0.92) translate3d(-28px, 0, 0);
+}
+
+.orbital-inspector-pod.is-side-reposition {
+  transition: none !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  transform: perspective(1200px) rotateY(-8deg) scale(0.92) translate3d(24px, 0, 0) !important;
+}
+
+.orbital-inspector-pod[data-dock='left'].is-side-reposition {
+  transform: perspective(1200px) rotateY(8deg) scale(0.92) translate3d(-24px, 0, 0) !important;
+}
+
 body.has-drawer-open .orbital-inspector-pod[data-dock='right'].is-open {
   opacity: 0.22;
   pointer-events: none;
