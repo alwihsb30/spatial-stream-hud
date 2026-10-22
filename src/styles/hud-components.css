@@ -154,6 +154,12 @@
   border-color: rgba(var(--accent-cognition-rgb), 0.4);
 }
 
+.state-pill[data-state='UPLINK_INIT'],
+.state-pill[data-state='UPLINK_WAIT'] {
+  color: var(--accent-primary);
+  border-color: rgba(var(--accent-primary-rgb), 0.58);
+}
+
 .state-pill[data-state='COGNITION_STREAM'] {
   color: var(--accent-cognition);
   border-color: rgba(var(--accent-cognition-rgb), 0.55);
@@ -452,20 +458,6 @@
   display: flex;
 }
 
-.orbital-inspector-pod.has-live-wire-expanded .pod-pane.is-active {
-  min-height: 248px;
-}
-
-.orbital-inspector-pod.has-live-wire-expanded .cognition-stream,
-.orbital-inspector-pod.has-live-wire-expanded .agent-steps-list,
-.orbital-inspector-pod.has-live-wire-expanded .artifact-viewer {
-  min-height: 220px;
-}
-
-.orbital-inspector-pod.has-live-wire-expanded [data-pod-pane='MEMORY'] {
-  min-height: 260px;
-}
-
 .pod-pane-header {
   flex: 0 0 auto;
   min-height: 0;
@@ -753,177 +745,62 @@
   padding-right: 2px;
 }
 
-.pod-live-wire {
-  --live-wire-height: clamp(184px, 28vh, 224px);
-  flex: 0 0 auto;
-  min-height: 0;
-  height: 0;
-  margin-top: 0;
+.ambient-protocol-rail__lines {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  justify-content: flex-end;
+  height: 100%;
+  width: 100%;
   overflow: hidden;
-  opacity: 0;
-  visibility: hidden;
-  transition:
-    height 320ms var(--ease-snap),
-    margin-top 320ms var(--ease-snap),
-    opacity 320ms var(--ease-snap),
-    visibility 320ms linear;
 }
 
-.pod-live-wire.is-visible {
-  height: calc(var(--live-wire-height) + 32px);
-  margin-top: 4px;
-  opacity: 1;
-  visibility: visible;
-}
-
-.pod-live-wire.is-visible:not(.is-collapsed) {
-  flex: 0 1 calc(var(--live-wire-height) + 32px);
-  height: calc(var(--live-wire-height) + 32px);
-  min-height: 124px;
-}
-
-.pod-live-wire.is-visible.is-collapsed {
-  flex: 0 0 32px;
-  height: 32px;
-}
-
-.pod-live-wire__head {
-  min-height: 28px;
-  flex: 0 0 28px;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 2px 7px;
-  border: 1px solid rgba(var(--accent-primary-rgb), 0.28);
-  background: #080d13;
-  font-family: var(--font-mono);
-}
-
-.pod-live-wire__led {
-  width: 6px;
-  height: 6px;
-  flex: 0 0 6px;
-  border-radius: 50%;
-  background: var(--text-dim);
-  box-shadow: 0 0 0 transparent;
-}
-
-.pod-live-wire__led.is-rx {
-  background: var(--accent-cognition);
-  box-shadow: 0 0 9px rgba(var(--accent-cognition-rgb), 0.7);
-}
-
-.pod-live-wire__led.is-tx {
-  background: var(--accent-primary);
-  box-shadow: 0 0 9px rgba(var(--accent-primary-rgb), 0.7);
-}
-
-.pod-live-wire__led.is-sys {
-  background: var(--accent-ok);
-  box-shadow: 0 0 9px rgba(var(--accent-ok-rgb), 0.7);
-}
-
-.pod-live-wire__title {
-  min-width: 0;
-  flex: 1 1 auto;
-  overflow: hidden;
-  color: var(--accent-primary);
-  font-size: 9.5px;
-  font-weight: 700;
-  letter-spacing: 0.075em;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.pod-live-wire__count {
-  flex: 0 0 auto;
-  color: var(--text-muted);
-  font-size: 9px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.pod-live-wire__toggle {
-  flex: 0 0 auto;
-  padding: 3px 6px;
-  border: 1px solid rgba(var(--accent-primary-rgb), 0.3);
-  background: transparent;
-  color: var(--accent-primary);
-  font-family: var(--font-mono);
-  font-size: 8px;
-  cursor: pointer;
-}
-
-.pod-live-wire__body {
-  flex: 1 1 auto;
-  height: auto;
-  min-height: 0;
-  max-height: var(--live-wire-height);
-  overflow: auto;
-  border: 1px solid rgba(var(--accent-primary-rgb), 0.2);
-  background: #05090e;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
-  transition:
-    max-height 320ms var(--ease-snap),
-    opacity 320ms var(--ease-snap),
-    border-color 320ms var(--ease-snap);
-}
-
-.pod-live-wire.is-collapsed .pod-live-wire__body {
-  max-height: 0;
-  opacity: 0;
-  border-color: transparent;
-}
-
-.pod-live-wire__lines {
-  display: flex;
-  flex-direction: column;
-  padding: 4px 7px;
+.ambient-protocol-rail__line {
+  flex: 0 0 16.5px;
+  height: 16.5px;
+  min-height: 16.5px;
+  max-height: 16.5px;
   font-family: var(--font-mono);
   font-size: 11px;
-  line-height: 1.45;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  word-break: break-word;
+  line-height: 1.5;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: rgba(var(--accent-rgb), 0.78);
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.92);
 }
 
-.pod-live-wire__line {
-  display: block;
-  min-width: 0;
-  color: rgba(205, 222, 235, 0.68);
+.ambient-protocol-rail__line--header-tx {
+  color: rgba(var(--accent-rgb), 0.86);
 }
 
-.pod-live-wire__line--header {
-  margin-top: 4px;
-  color: var(--accent-primary);
+.ambient-protocol-rail__line--header-rx {
+  color: rgba(var(--accent-cognition-rgb), 0.86);
 }
 
-.pod-live-wire__line--header:first-child {
-  margin-top: 0;
+.ambient-protocol-rail__line--header-sys {
+  color: rgba(var(--accent-ok-rgb), 0.84);
 }
 
-.pod-live-wire__line--header[data-dir='RX'] {
-  color: var(--accent-cognition);
+.ambient-protocol-rail__line--key {
+  color: rgba(var(--accent-rgb), 0.76);
 }
 
-.pod-live-wire__line--header[data-dir='SYS'] {
-  color: var(--accent-ok);
+.ambient-protocol-rail__line--body {
+  color: rgba(190, 216, 234, 0.74);
 }
 
-.pod-live-wire__line--key {
-  color: rgba(var(--accent-primary-rgb), 0.82);
+.ambient-protocol-rail__caret {
+  display: inline-block;
+  margin-left: 1px;
+  color: rgba(var(--accent-rgb), 0.92);
+  font-size: 10px;
+  line-height: 1;
+  vertical-align: baseline;
 }
 
-.pod-live-wire__line--string {
-  color: rgba(190, 220, 235, 0.82);
-}
-
-.pod-live-wire__line--number {
-  color: rgba(var(--accent-cognition-rgb), 0.92);
+.ambient-protocol-rail__caret[hidden] {
+  display: none !important;
 }
 
 /* Two-Gear Director Status & Skip-Trace Floating Bar (Above Safe Pod Top Boundary) */
@@ -2559,6 +2436,9 @@
 
 .hud-modal__body {
   padding: 14px;
+  max-height: calc(100vh - 96px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -2712,4 +2592,163 @@
   bottom: 0;
   right: 0;
   border-width: 0 1.5px 1.5px 0;
+}
+
+/* Global Stealth Hairline Scrollbars Across All Scrollable HUD Surfaces */
+.cognition-stream::-webkit-scrollbar,
+.agent-steps-list::-webkit-scrollbar,
+.artifact-viewer::-webkit-scrollbar,
+.hud-codeblock pre::-webkit-scrollbar,
+.pod-memory-turns::-webkit-scrollbar,
+.pod-memory-live-log::-webkit-scrollbar,
+.proj-scroll::-webkit-scrollbar,
+.pod-tel-content::-webkit-scrollbar,
+.pod-system-card::-webkit-scrollbar,
+.pod-wiretap-preview::-webkit-scrollbar,
+.pod-inline-json::-webkit-scrollbar,
+.hud-drawer__body::-webkit-scrollbar,
+.stack-list::-webkit-scrollbar,
+.wiretap-list::-webkit-scrollbar,
+.wiretap-inspector::-webkit-scrollbar,
+.hud-modal__body::-webkit-scrollbar,
+.slash-popover::-webkit-scrollbar,
+.staging-strip::-webkit-scrollbar,
+.command-input::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+.cognition-stream::-webkit-scrollbar-track,
+.agent-steps-list::-webkit-scrollbar-track,
+.artifact-viewer::-webkit-scrollbar-track,
+.hud-codeblock pre::-webkit-scrollbar-track,
+.pod-memory-turns::-webkit-scrollbar-track,
+.pod-memory-live-log::-webkit-scrollbar-track,
+.proj-scroll::-webkit-scrollbar-track,
+.pod-tel-content::-webkit-scrollbar-track,
+.pod-system-card::-webkit-scrollbar-track,
+.pod-wiretap-preview::-webkit-scrollbar-track,
+.pod-inline-json::-webkit-scrollbar-track,
+.hud-drawer__body::-webkit-scrollbar-track,
+.stack-list::-webkit-scrollbar-track,
+.wiretap-list::-webkit-scrollbar-track,
+.wiretap-inspector::-webkit-scrollbar-track,
+.hud-modal__body::-webkit-scrollbar-track,
+.slash-popover::-webkit-scrollbar-track,
+.staging-strip::-webkit-scrollbar-track,
+.command-input::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.cognition-stream::-webkit-scrollbar-button,
+.agent-steps-list::-webkit-scrollbar-button,
+.artifact-viewer::-webkit-scrollbar-button,
+.hud-codeblock pre::-webkit-scrollbar-button,
+.pod-memory-turns::-webkit-scrollbar-button,
+.pod-memory-live-log::-webkit-scrollbar-button,
+.proj-scroll::-webkit-scrollbar-button,
+.pod-tel-content::-webkit-scrollbar-button,
+.pod-system-card::-webkit-scrollbar-button,
+.pod-wiretap-preview::-webkit-scrollbar-button,
+.pod-inline-json::-webkit-scrollbar-button,
+.hud-drawer__body::-webkit-scrollbar-button,
+.stack-list::-webkit-scrollbar-button,
+.wiretap-list::-webkit-scrollbar-button,
+.wiretap-inspector::-webkit-scrollbar-button,
+.hud-modal__body::-webkit-scrollbar-button,
+.slash-popover::-webkit-scrollbar-button,
+.staging-strip::-webkit-scrollbar-button,
+.command-input::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.cognition-stream::-webkit-scrollbar-thumb,
+.agent-steps-list::-webkit-scrollbar-thumb,
+.artifact-viewer::-webkit-scrollbar-thumb,
+.hud-codeblock pre::-webkit-scrollbar-thumb,
+.pod-memory-turns::-webkit-scrollbar-thumb,
+.pod-memory-live-log::-webkit-scrollbar-thumb,
+.proj-scroll::-webkit-scrollbar-thumb,
+.pod-tel-content::-webkit-scrollbar-thumb,
+.pod-system-card::-webkit-scrollbar-thumb,
+.pod-wiretap-preview::-webkit-scrollbar-thumb,
+.pod-inline-json::-webkit-scrollbar-thumb,
+.hud-drawer__body::-webkit-scrollbar-thumb,
+.stack-list::-webkit-scrollbar-thumb,
+.wiretap-list::-webkit-scrollbar-thumb,
+.wiretap-inspector::-webkit-scrollbar-thumb,
+.hud-modal__body::-webkit-scrollbar-thumb,
+.slash-popover::-webkit-scrollbar-thumb,
+.staging-strip::-webkit-scrollbar-thumb,
+.command-input::-webkit-scrollbar-thumb {
+  background: rgba(var(--accent-rgb), 0.14);
+  border-radius: 999px;
+}
+
+.cognition-stream::-webkit-scrollbar-thumb:hover,
+.cognition-stream::-webkit-scrollbar-thumb:active,
+.agent-steps-list::-webkit-scrollbar-thumb:hover,
+.agent-steps-list::-webkit-scrollbar-thumb:active,
+.artifact-viewer::-webkit-scrollbar-thumb:hover,
+.artifact-viewer::-webkit-scrollbar-thumb:active,
+.hud-codeblock pre::-webkit-scrollbar-thumb:hover,
+.hud-codeblock pre::-webkit-scrollbar-thumb:active,
+.pod-memory-turns::-webkit-scrollbar-thumb:hover,
+.pod-memory-turns::-webkit-scrollbar-thumb:active,
+.pod-memory-live-log::-webkit-scrollbar-thumb:hover,
+.pod-memory-live-log::-webkit-scrollbar-thumb:active,
+.proj-scroll::-webkit-scrollbar-thumb:hover,
+.proj-scroll::-webkit-scrollbar-thumb:active,
+.pod-tel-content::-webkit-scrollbar-thumb:hover,
+.pod-tel-content::-webkit-scrollbar-thumb:active,
+.pod-system-card::-webkit-scrollbar-thumb:hover,
+.pod-system-card::-webkit-scrollbar-thumb:active,
+.pod-wiretap-preview::-webkit-scrollbar-thumb:hover,
+.pod-wiretap-preview::-webkit-scrollbar-thumb:active,
+.pod-inline-json::-webkit-scrollbar-thumb:hover,
+.pod-inline-json::-webkit-scrollbar-thumb:active,
+.hud-drawer__body::-webkit-scrollbar-thumb:hover,
+.hud-drawer__body::-webkit-scrollbar-thumb:active,
+.stack-list::-webkit-scrollbar-thumb:hover,
+.stack-list::-webkit-scrollbar-thumb:active,
+.wiretap-list::-webkit-scrollbar-thumb:hover,
+.wiretap-list::-webkit-scrollbar-thumb:active,
+.wiretap-inspector::-webkit-scrollbar-thumb:hover,
+.wiretap-inspector::-webkit-scrollbar-thumb:active,
+.hud-modal__body::-webkit-scrollbar-thumb:hover,
+.hud-modal__body::-webkit-scrollbar-thumb:active,
+.slash-popover::-webkit-scrollbar-thumb:hover,
+.slash-popover::-webkit-scrollbar-thumb:active,
+.staging-strip::-webkit-scrollbar-thumb:hover,
+.staging-strip::-webkit-scrollbar-thumb:active,
+.command-input::-webkit-scrollbar-thumb:hover,
+.command-input::-webkit-scrollbar-thumb:active {
+  background: rgba(var(--accent-rgb), 0.48);
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .cognition-stream,
+  .agent-steps-list,
+  .artifact-viewer,
+  .hud-codeblock pre,
+  .pod-memory-turns,
+  .pod-memory-live-log,
+  .proj-scroll,
+  .pod-tel-content,
+  .pod-system-card,
+  .pod-wiretap-preview,
+  .pod-inline-json,
+  .hud-drawer__body,
+  .stack-list,
+  .wiretap-list,
+  .wiretap-inspector,
+  .hud-modal__body,
+  .slash-popover,
+  .staging-strip,
+  .command-input {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(var(--accent-rgb), 0.24) transparent;
+  }
 }

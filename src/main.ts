@@ -152,6 +152,10 @@ class AegisApp {
   private turnGenId = 0;
   private demoRunId = 0;
   private demoTimers: number[] = [];
+  private uplinkInitActive = false;
+  private uplinkStartPerf = 0;
+  private lastUplinkCounterTenths = -1;
+  private requestDispatchedToWorker = false;
 
   private directorStatusBar = document.getElementById('director-status-bar')!;
   private cognitionGearPill = document.getElementById('cognition-gear-pill')!;
@@ -593,6 +597,8 @@ class AegisApp {
     this.worker.onmessage = (ev: MessageEvent<WorkerOutMessage>) =>
       this.handleWorkerMessage(ev.data);
     this.worker.onerror = (err) => {
+      this.exitUplinkInit(false);
+      this.readout.fadeOutAmbientProtocolRail(true);
       audioEngine.cancelSpeech();
       audioEngine.playFault();
       this.currentTokPerSec = 0;
@@ -672,6 +678,22 @@ class AegisApp {
     this.applyGfxMode(this.gfxMode);
   }
 
+  private exitUplinkInit(transitionToThinking = false): void {
+    const wasUplink = this.uplinkInitActive;
+    this.uplinkInitActive = false;
+    this.lastUplinkCounterTenths = -1;
+    this.core3D.setUplinkHandshake(false);
+    if (wasUplink && transitionToThinking) {
+      this.setState('COGNITION_STREAM');
+      this.visorFx.setNodeStatus('COGNITION', {
+        status: 'THINKING',
+        detail: `${this.liveThoughtsTokens} TOK · ACQUIRING TRACE`,
+        cognitionActive: true,
+        instant: true
+      });
+    }
+  }
+
   private setState(next: SystemState): void {
     this.state = next;
     this.statePill.setAttribute('data-state', next);
@@ -679,8 +701,16 @@ class AegisApp {
     document.body.dataset.visorState = next;
     this.core3D.setState(next);
 
+    if (next === 'STANDBY' || next === 'FAULT_RECOVERY' || next === 'VAULT_LOCKED') {
+      this.exitUplinkInit(false);
+      this.readout.fadeOutAmbientProtocolRail(false);
+    }
+
     const isStreaming =
-      next === 'UPLINK_WAIT' || next === 'COGNITION_STREAM' || next === 'SYNTHESIS_STREAM';
+      next === 'UPLINK_INIT' ||
+      next === 'UPLINK_WAIT' ||
+      next === 'COGNITION_STREAM' ||
+      next === 'SYNTHESIS_STREAM';
     this.sendAbortBtn.textContent = isStreaming ? 'ABORT' : 'EXEC';
     this.sendAbortBtn.classList.toggle('hud-btn--danger', isStreaming);
     this.sendAbortBtn.classList.toggle('hud-btn--primary', !isStreaming);
@@ -780,6 +810,7 @@ class AegisApp {
       this.core3D.setCoreReadoutActive(pulseSnap.active);
 
       const cogHumActive =
+        this.state === 'UPLINK_INIT' ||
         this.state === 'UPLINK_WAIT' ||
         this.state === 'COGNITION_STREAM' ||
         this.director.hasActiveSatelliteDrain();
@@ -819,6 +850,19 @@ class AegisApp {
         projection.coreY,
         projection.coreDepthScale
       );
+
+      if (this.uplinkInitActive && this.state === 'UPLINK_INIT') {
+        const tenths = Math.max(0, Math.floor((performance.now() - this.uplinkStartPerf) / 100));
+        if (tenths !== this.lastUplinkCounterTenths) {
+          this.lastUplinkCounterTenths = tenths;
+          this.visorFx.setNodeStatus('COGNITION', {
+            status: 'UPLINK',
+            detail: `UPLINKING · ${(tenths / 10).toFixed(1)}s`,
+            cognitionActive: true,
+            instant: true
+          });
+        }
+      }
 
       // 3. WRITE PHASE (batched transforms, SVG, canvases & max 1 scrollTop flush per frame)
       const magneticBrake = this.visorFx.updateFrame(dt, projection, {
@@ -1493,6 +1537,7 @@ class AegisApp {
     this.demoRunId += 1;
     this.clearDemoTimers();
     this.demoActive = false;
+    this.readout.fadeOutAmbientProtocolRail(true);
     this.readout.setTurnPresentationActive(false);
     this.readout.abortIncrementalStreams();
     this.readout.exitDemoSandbox({ keepArtifacts: false });
@@ -2199,9 +2244,6 @@ class AegisApp {
       name: m.name
     }));
 
-    const serializedMedia = await serializeStagedMedia(stagedSnapshot);
-    const contents = await buildGeminiContents(this.activeTurns, rawText, serializedMedia);
-
     this.commandInput.value = '';
     this.resizeCommandInput();
     this.clearStagedMedia(false);
@@ -2220,17 +2262,57 @@ class AegisApp {
     this.corePulse.resetForNewTurn();
     this.director.resetForNewTurn();
     this.activeRequestId = requestId;
+    this.requestDispatchedToWorker = false;
     this.activeThoughtAccum = '';
     this.activeAnswerAccum = '';
     this.phaseLockPlayed = false;
     this.openedCognitionForTurn = false;
     this.cognitionStreamPreviewSet = false;
     this.currentTokPerSec = 0;
+
+    // Fix UPLINK false-positive ERR: status=-1 represents active PENDING handshake
+    this.liveHttpStatus = -1;
+    this.livePromptTokens = 0;
+    this.liveThoughtsTokens = 0;
+    this.liveOutputTokens = 0;
+    this.liveTtfbMs = 0;
+    this.liveLastDeltaMs = 0;
+    this.setLiveSignature(undefined);
+
+    const nextSeq = (this.activeTurns[this.activeTurns.length - 1]?.seq ?? 0) + 1;
+    this.activeLiveTurn = this.readout.beginLiveTurn(nextSeq, rawText, turnGen);
+
+    const kernel = this.wings.getKernelValues();
+    const persona = PERSONA_PRESETS.find((p) => p.id === kernel.personaId);
+    const protoLabel =
+      kernel.thinkingMode === 'LEVEL'
+        ? `LVL:${kernel.thinkingLevel}`
+        : `BDG:${kernel.thinkingBudget}`;
+    const promptBytes = new TextEncoder().encode(rawText).length;
+
+    // Instant T=0 UPLINK_INIT handshake: ignite ambient protocol rail, Core stance & 0.0s counter (<16ms)
+    this.readout.igniteUplinkProtocolRail({
+      turnGenId: turnGen,
+      model: this.liveModelVersion,
+      protoLabel,
+      temperature: kernel.temperature,
+      toolCount: 5,
+      contextTurns: this.activeTurns.length,
+      promptBytes,
+      mediaCount: stagedSnapshot.length
+    });
+
+    this.uplinkInitActive = true;
+    this.uplinkStartPerf = performance.now();
+    this.lastUplinkCounterTenths = 0;
     this.setMoodState('ANALYTICAL', 'PERCEIVING');
+    this.core3D.setUplinkHandshake(true);
+    this.setState('UPLINK_INIT');
     this.visorFx.setNodeStatus('COGNITION', {
       status: 'UPLINK',
-      detail: 'ACQUIRING STREAM',
-      cognitionActive: true
+      detail: 'UPLINKING · 0.0s',
+      cognitionActive: true,
+      instant: true
     });
     this.visorFx.setNodeStatus('AGENT_OPS', {
       status: 'ARMED',
@@ -2255,44 +2337,46 @@ class AegisApp {
       this.core3D.launchSignalPulse('MEMORY', 'CORE', 'accent');
     }
 
-    // Fix UPLINK false-positive ERR: status=-1 represents active PENDING handshake
-    this.liveHttpStatus = -1;
-    this.livePromptTokens = 0;
-    this.liveThoughtsTokens = 0;
-    this.liveOutputTokens = 0;
-    this.liveTtfbMs = 0;
-    this.liveLastDeltaMs = 0;
-    this.setLiveSignature(undefined);
-
-    const nextSeq = (this.activeTurns[this.activeTurns.length - 1]?.seq ?? 0) + 1;
-    this.activeLiveTurn = this.readout.beginLiveTurn(nextSeq, rawText, turnGen);
-
     this.wings.clearWiretap();
     this.wings.resetTickerForStream();
     this.wings.updateTelemetry({ status: -1, ttfbMs: 0, tokPerSec: 0 });
-    this.setState('UPLINK_WAIT');
 
-    const kernel = this.wings.getKernelValues();
-    const persona = PERSONA_PRESETS.find((p) => p.id === kernel.personaId);
+    try {
+      const serializedMedia = await serializeStagedMedia(stagedSnapshot);
+      const contents = await buildGeminiContents(this.activeTurns, rawText, serializedMedia);
+      if (turnGen !== this.turnGenId || this.activeRequestId !== requestId) return;
 
-    const msg: WorkerInMessage = {
-      type: 'START_STREAM',
-      payload: {
-        requestId,
-        apiKey,
-        contents,
-        systemInstruction: persona?.systemPrompt ?? '',
-        temperature: kernel.temperature,
-        thinkingMode: kernel.thinkingMode,
-        thinkingLevel: kernel.thinkingLevel,
-        thinkingBudget: kernel.thinkingBudget
-      }
-    };
-    this.worker.postMessage(msg);
+      const msg: WorkerInMessage = {
+        type: 'START_STREAM',
+        payload: {
+          requestId,
+          apiKey,
+          contents,
+          systemInstruction: persona?.systemPrompt ?? '',
+          temperature: kernel.temperature,
+          thinkingMode: kernel.thinkingMode,
+          thinkingLevel: kernel.thinkingLevel,
+          thinkingBudget: kernel.thinkingBudget
+        }
+      };
+      this.worker.postMessage(msg);
+      this.requestDispatchedToWorker = true;
+    } catch {
+      if (turnGen !== this.turnGenId || this.activeRequestId !== requestId) return;
+      this.exitUplinkInit(false);
+      this.readout.fadeOutAmbientProtocolRail(true);
+      this.activeLiveTurn?.removeIfEmpty();
+      this.activeRequestId = null;
+      this.activeLiveTurn = null;
+      this.presentationActive = false;
+      this.liveHttpStatus = 0;
+      this.setState('STANDBY');
+    }
   }
 
   private openSpeechAndCoreGate(): void {
     this.speechGateOpen = true;
+    this.readout.fadeOutAmbientProtocolRail(false);
     this.setState('SYNTHESIS_STREAM');
     this.corePulse.setGateOpen(true);
     if (!this.phaseLockPlayed) {
@@ -2319,6 +2403,8 @@ class AegisApp {
 
   private abortActiveStream(): void {
     const hasLiveRequest = Boolean(this.activeRequestId);
+    this.exitUplinkInit(false);
+    this.readout.fadeOutAmbientProtocolRail(true);
     this.stopDemo({
       returnDirector: true,
       nextState: hasLiveRequest ? undefined : 'STANDBY'
@@ -2329,6 +2415,16 @@ class AegisApp {
     }
     this.presentationActive = false;
     this.director.returnToIdle();
+    if (!this.requestDispatchedToWorker) {
+      this.turnGenId += 1;
+      this.activeLiveTurn?.removeIfEmpty();
+      this.activeRequestId = null;
+      this.activeLiveTurn = null;
+      this.liveHttpStatus = 0;
+      this.visorFx.setNodeStatus('COGNITION', { status: 'ABORTED', cognitionActive: false });
+      this.setState('STANDBY');
+      return;
+    }
     this.worker.postMessage({
       type: 'ABORT_STREAM',
       requestId: this.activeRequestId
@@ -2361,6 +2457,11 @@ class AegisApp {
           detail: `${msg.protocolUsed} · STREAM`,
           instant: true
         });
+        this.readout.pushAmbientProtocolLine(
+          `RX#00 // HTTP ${msg.status} SSE_PIPE_OPEN (${msg.protocolUsed}) — AWAITING_TTFT`,
+          'header-rx',
+          true
+        );
         this.visorFx.spawnOrbitalPulse('CORE', 'TELEMETRY', 'accent');
         break;
       }
@@ -2379,6 +2480,7 @@ class AegisApp {
         break;
       }
       case 'AGENT_COMPILE_PROGRESS': {
+        this.exitUplinkInit(true);
         this.readout.setPhaseSourceStreaming('COGNITION', false);
         const kb = (msg.bufferedBytes / 1024).toFixed(1);
         const isArtifact = msg.toolName === 'deploy_orbital_artifact';
@@ -2395,6 +2497,7 @@ class AegisApp {
         break;
       }
       case 'AGENT_TOOL_CALL': {
+        this.exitUplinkInit(true);
         this.setState('COGNITION_STREAM');
         void this.executeAgentToolCall(
           msg.requestId,
@@ -2416,6 +2519,7 @@ class AegisApp {
         break;
       }
       case 'STREAM_FRAME': {
+        this.exitUplinkInit(true);
         if (msg.phase === 'COGNITION') {
           this.setState('COGNITION_STREAM');
         } else {
@@ -2485,7 +2589,7 @@ class AegisApp {
           : `${liveThoughtTok} TOK`;
         this.syncThoughtTokensAllSurfaces(
           liveThoughtTok,
-          msg.phase === 'COGNITION' ? 'STREAMING' : 'TRACED',
+          msg.phase === 'COGNITION' ? 'THINKING' : 'TRACED',
           thoughtPreview,
           false
         );
@@ -2500,6 +2604,7 @@ class AegisApp {
         break;
       }
       case 'STREAM_DONE': {
+        this.exitUplinkInit(false);
         this.readout.setPhaseSourceStreaming('COGNITION', false);
         this.readout.setPhaseSourceStreaming('AGENT_OPS', false);
         this.readout.setPhaseSourceStreaming('ARTIFACT_BAY', false);
@@ -2580,6 +2685,8 @@ class AegisApp {
         break;
       }
       case 'STREAM_ABORTED': {
+        this.exitUplinkInit(false);
+        this.readout.fadeOutAmbientProtocolRail(true);
         this.presentationActive = false;
         this.readout.setTurnPresentationActive(false);
         this.readout.abortIncrementalStreams();
@@ -2618,6 +2725,8 @@ class AegisApp {
         break;
       }
       case 'STREAM_ERROR': {
+        this.exitUplinkInit(false);
+        this.readout.fadeOutAmbientProtocolRail(true);
         this.presentationActive = false;
         this.readout.setTurnPresentationActive(false);
         this.readout.abortIncrementalStreams();
