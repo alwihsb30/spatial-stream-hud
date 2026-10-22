@@ -652,17 +652,17 @@ class AudioEngine {
         lfo.type = 'sine';
 
         filter.type = 'lowpass';
-        filter.Q.value = 3.4;
+        filter.Q.value = 2.2;
         gain.gain.setValueAtTime(0.0001, now);
 
         const subMix = this.ctx.createGain();
-        subMix.gain.value = 0.85;
+        subMix.gain.value = 0.72;
         const octMix = this.ctx.createGain();
-        octMix.gain.value = 0.44;
+        octMix.gain.value = 0.24;
         const detMix = this.ctx.createGain();
-        detMix.gain.value = 0.28;
+        detMix.gain.value = 0.14;
         const fifthMix = this.ctx.createGain();
-        fifthMix.gain.value = 0.30;
+        fifthMix.gain.value = 0.16;
 
         lfo.frequency.setValueAtTime(3.2, now);
         lfoGain.gain.setValueAtTime(65, now);
@@ -724,9 +724,9 @@ class AudioEngine {
       this.cogFilter.frequency.setTargetAtTime(cutoff, now, 0.07);
 
       const targetVol =
-        0.20 +
-        Math.min(0.08, params.tokPerSec * 0.00022) +
-        this.cogRevSmooth * 0.12;
+        0.068 +
+        Math.min(0.032, params.tokPerSec * 0.0001) +
+        this.cogRevSmooth * 0.045;
       const standbyScale = params.standby ? 0.18 : 1;
       const speechDuckScale = params.speaking ? 0.2 : 1;
       this.cogGain.gain.setTargetAtTime(
@@ -758,16 +758,16 @@ class AudioEngine {
   ): void {
     const nowPerf = performance.now();
     if (variant === 'stage') {
-      if (nowPerf - this.lastStageBusPerf < 150) return;
+      if (nowPerf - this.lastStageBusPerf < 320) return;
       this.lastStageBusPerf = nowPerf;
       this.lastDataBusPerf = nowPerf;
     } else {
-      const minIntervalMs = stateB ? 30 : 46;
+      const minIntervalMs = stateB ? 72 : 96;
       if (nowPerf - this.lastDataBusPerf < minIntervalMs) return;
       this.lastDataBusPerf = nowPerf;
     }
 
-    this.dataBusImpulse = Math.min(1, this.dataBusImpulse + (variant === 'stage' ? 0.65 : 0.28));
+    this.dataBusImpulse = Math.min(1, this.dataBusImpulse + (variant === 'stage' ? 0.35 : 0.16));
 
     if (!this.canPlaySfx() || !this.ctx || !this.preCompressorBus) return;
     const now = this.ctx.currentTime;
@@ -825,9 +825,9 @@ class AudioEngine {
 
     if (variant === 'stage') {
       const gearMult = stateB ? 1.25 : 1.0;
-      fireMainframePulse(0.0, 220 * gearMult, 330 * gearMult, 0.055, 0.19);
-      fireMainframePulse(0.036, 330 * gearMult, 493.88 * gearMult, 0.058, 0.21);
-      fireMainframePulse(0.072, 440 * gearMult, 659.25 * gearMult, 0.075, 0.22);
+      fireMainframePulse(0.0, 220 * gearMult, 330 * gearMult, 0.055, 0.062);
+      fireMainframePulse(0.036, 330 * gearMult, 493.88 * gearMult, 0.058, 0.070);
+      fireMainframePulse(0.072, 440 * gearMult, 659.25 * gearMult, 0.075, 0.074);
       return;
     }
 
@@ -838,7 +838,7 @@ class AudioEngine {
     const f0 = MAINFRAME_BUS_FREQS[this.dataBusStepIdx] * gearScale;
     const f1 = MAINFRAME_BUS_FREQS[nextIdx] * gearScale;
     const dur = stateB ? 0.034 : 0.044;
-    const peak = stateB ? 0.145 : 0.125;
+    const peak = stateB ? 0.046 : 0.036;
 
     fireMainframePulse(0, f0, f1, dur, peak);
   }

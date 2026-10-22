@@ -169,6 +169,7 @@ export class VisorFxController {
   private pendingWireText: string | null = null;
   private pendingWireFlushTimer: number | null = null;
   private lastTelNodeUpdatePerf = 0;
+  private lastNodeStatusPerf = new Map<OrbitalNodeId, number>();
   private lastTelStatus = '';
   private lastTelDetail = '';
   private sparks: SparkParticle[] = [];
@@ -221,7 +222,7 @@ export class VisorFxController {
         if (nodeId) {
           const dom = this.nodeMap.get(nodeId);
           if (dom && entry.contentRect.width > 0) {
-            dom.btnW = Math.max(184, entry.borderBoxSize?.[0]?.inlineSize ?? entry.contentRect.width);
+            dom.btnW = Math.max(206, entry.borderBoxSize?.[0]?.inlineSize ?? entry.contentRect.width);
             dom.btnH = Math.max(38, entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height);
           }
         }
@@ -391,7 +392,7 @@ export class VisorFxController {
         cornerDot,
         x: window.innerWidth * 0.5,
         y: window.innerHeight * 0.4,
-        btnW: 184,
+        btnW: 206,
         btnH: 40,
         finalScale: 1.0,
         depthScale: 1.0,
@@ -568,8 +569,19 @@ export class VisorFxController {
   public setNodeStatus(id: OrbitalNodeId, patch: OrbitalNodeStatusPatch): void {
     const dom = this.nodeMap.get(id);
     if (!dom) return;
+    const nowPerf = performance.now();
+    const prevPerf = this.lastNodeStatusPerf.get(id) ?? 0;
+    const useInstant = Boolean(
+      patch.instant ||
+        patch.cognitionActive ||
+        patch.toolActive ||
+        this.autoBloomNodeId !== null ||
+        nowPerf - prevPerf < 360
+    );
+
     if (patch.status !== undefined) {
-      if (patch.instant) {
+      this.lastNodeStatusPerf.set(id, nowPerf);
+      if (useInstant) {
         kineticText.clearElement(dom.statusEl);
         if (dom.statusEl.textContent !== patch.status) {
           dom.statusEl.textContent = patch.status;
@@ -579,7 +591,8 @@ export class VisorFxController {
       }
     }
     if (patch.detail !== undefined) {
-      if (patch.instant) {
+      this.lastNodeStatusPerf.set(id, nowPerf);
+      if (useInstant) {
         kineticText.clearElement(dom.detailEl);
         if (dom.detailEl.textContent !== patch.detail) {
           dom.detailEl.textContent = patch.detail;
@@ -972,7 +985,7 @@ export class VisorFxController {
       // Compact satellite beacon card (Full Inspector Pod handles verbose process display)
       const hasQuickBtn = id === 'ARTIFACT_BAY' && !this.quickArtifactBtn.hidden;
       const sideSign = dxCore >= -4 ? 1 : -1;
-      const rawHalfW = 92 * dom.depthScale;
+      const rawHalfW = 103 * dom.depthScale;
       const rawHalfH = (hasQuickBtn ? 38 : 26) * dom.depthScale;
       const floatY = Math.sin(this.floatPhase * 1.1 + idx * 1.37) * 3.0;
       const targetX = baseX + sideSign * (rawHalfW + 18);
@@ -994,8 +1007,46 @@ export class VisorFxController {
       };
     });
 
-    // Depth-aware soft local repulsion (lets clearly-separated front pass cleanly over back,
-    // while preventing text overlap in same depth plane or when Pod compresses viewport)
+    const coreX = projection.coreX;
+    const coreY = projection.coreY;
+    const coreKeepOutR =
+      Math.max(
+        88,
+        projection.coreRadiusPx * (telemetry.state === 'SYNTHESIS_STREAM' ? 0.66 : 0.58)
+      ) + 14;
+
+    const getCardBounds = (c: (typeof coords)[number]) => {
+      const podClearance = c.id === this.activePodNodeId ? c.halfW + 16 : 98;
+      const activeMinX =
+        podOpen && podDockLeft && w > 820
+          ? Math.min(w - c.halfW - 12, 44 + podWidth + podClearance)
+          : Math.max(minX, c.halfW + 12);
+      const activeMaxX =
+        podOpen && !podDockLeft && w > 820
+          ? Math.max(c.halfW + 12, w - 44 - podWidth - podClearance)
+          : Math.min(maxX, w - c.halfW - 12);
+      const lowBoundY = Math.max(minY, c.halfH + 56);
+      const highBoundY = Math.max(lowBoundY + 24, h - 118 - c.halfH);
+      return { activeMinX, activeMaxX, lowBoundY, highBoundY };
+    };
+
+    const overlapsCoreKeepOut = (c: (typeof coords)[number]): boolean => {
+      const vx = c.x - coreX;
+      const vy = c.y - coreY;
+      const nearDx = Math.max(0, Math.abs(vx) - c.halfW);
+      const nearDy = Math.max(0, Math.abs(vy) - c.halfH);
+      const edgeDist = Math.hypot(nearDx, nearDy);
+      const centerDist = Math.hypot(vx, vy);
+      const minCenterDist = coreKeepOutR + Math.min(c.halfW, c.halfH) * 0.72;
+      return (
+        edgeDist < coreKeepOutR ||
+        (Math.abs(vx) < coreKeepOutR + c.halfW &&
+          Math.abs(vy) < coreKeepOutR + c.halfH &&
+          centerDist < minCenterDist)
+      );
+    };
+
+    // Depth-aware soft local repulsion + radial Core sphere keep-out
     for (let pass = 0; pass < 6; pass++) {
       for (let i = 0; i < coords.length; i++) {
         for (let j = i + 1; j < coords.length; j++) {
@@ -1026,18 +1077,23 @@ export class VisorFxController {
           }
         }
       }
-      for (const c of coords) {
-        const podClearance = c.id === this.activePodNodeId ? c.halfW + 16 : 98;
-        const activeMinX =
-          podOpen && podDockLeft && w > 820
-            ? Math.min(w - c.halfW - 12, 44 + podWidth + podClearance)
-            : Math.max(minX, c.halfW + 12);
-        const activeMaxX =
-          podOpen && !podDockLeft && w > 820
-            ? Math.max(c.halfW + 12, w - 44 - podWidth - podClearance)
-            : Math.min(maxX, w - c.halfW - 12);
-        const lowBoundY = Math.max(minY, c.halfH + 56);
-        const highBoundY = Math.max(lowBoundY + 24, h - 118 - c.halfH);
+      for (let idx = 0; idx < coords.length; idx++) {
+        const c = coords[idx];
+        const vx = c.x - coreX;
+        const vy = c.y - coreY;
+        const nearDx = Math.max(0, Math.abs(vx) - c.halfW);
+        const nearDy = Math.max(0, Math.abs(vy) - c.halfH);
+        const edgeDist = Math.hypot(nearDx, nearDy);
+        const centerDist = Math.hypot(vx, vy);
+        const minCenterDist = coreKeepOutR + Math.min(c.halfW, c.halfH) * 0.72;
+        if (overlapsCoreKeepOut(c)) {
+          const angle = centerDist > 0.5 ? Math.atan2(vy, vx) : (idx * Math.PI * 2) / coords.length;
+          const gapNeeded = Math.max(coreKeepOutR - edgeDist, minCenterDist - centerDist);
+          const step = Math.min(52, Math.max(4, gapNeeded * 0.68));
+          c.x += Math.cos(angle) * step;
+          c.y += Math.sin(angle) * step;
+        }
+        const { activeMinX, activeMaxX, lowBoundY, highBoundY } = getCardBounds(c);
         c.x = Math.max(activeMinX, Math.min(activeMaxX, c.x));
         c.y = Math.max(lowBoundY, Math.min(highBoundY, c.y));
       }
@@ -1050,17 +1106,7 @@ export class VisorFxController {
       const dxPin = c.x - anchor3D.x;
       const dyPin = c.y - anchor3D.y;
       if (Math.abs(dxPin) < c.halfW + 10 && Math.abs(dyPin) < c.halfH + 10) {
-        const podClearance = c.id === this.activePodNodeId ? c.halfW + 16 : 98;
-        const activeMinX =
-          podOpen && podDockLeft && w > 820
-            ? Math.min(w - c.halfW - 12, 44 + podWidth + podClearance)
-            : Math.max(minX, c.halfW + 12);
-        const activeMaxX =
-          podOpen && !podDockLeft && w > 820
-            ? Math.max(c.halfW + 12, w - 44 - podWidth - podClearance)
-            : Math.min(maxX, w - c.halfW - 12);
-        const lowBoundY = Math.max(minY, c.halfH + 56);
-        const highBoundY = Math.max(lowBoundY + 24, h - 118 - c.halfH);
+        const { activeMinX, activeMaxX, lowBoundY, highBoundY } = getCardBounds(c);
 
         const rightCandidate = anchor3D.x + c.halfW + 16;
         const leftCandidate = anchor3D.x - (c.halfW + 16);
@@ -1077,6 +1123,60 @@ export class VisorFxController {
           const belowY = anchor3D.y + (c.halfH + 18);
           c.y = aboveY >= lowBoundY ? aboveY : Math.min(highBoundY, belowY);
         }
+      }
+    }
+
+    // Final post-clamp Core sphere keep-out slide (respects Pod + viewport corridor bounds)
+    for (const c of coords) {
+      if (!overlapsCoreKeepOut(c)) continue;
+      const { activeMinX, activeMaxX, lowBoundY, highBoundY } = getCardBounds(c);
+      const vx = c.x - coreX;
+      const vy = c.y - coreY;
+      const dxBox = Math.max(0, Math.abs(vx) - c.halfW);
+      const dyBox = Math.max(0, Math.abs(vy) - c.halfH);
+      const reqDxBox = Math.sqrt(Math.max(0, coreKeepOutR * coreKeepOutR - dyBox * dyBox));
+      const reqDyBox = Math.sqrt(Math.max(0, coreKeepOutR * coreKeepOutR - dxBox * dxBox));
+
+      const candidates: Array<{ x: number; y: number; cost: number }> = [];
+      const candRight = coreX + Math.max(reqDxBox + c.halfW, coreKeepOutR * 0.85) + 4;
+      const candLeft = coreX - Math.max(reqDxBox + c.halfW, coreKeepOutR * 0.85) - 4;
+      const candBelow = coreY + reqDyBox + c.halfH + 4;
+      const candAbove = coreY - (reqDyBox + c.halfH + 4);
+
+      if (candRight <= activeMaxX) {
+        candidates.push({ x: candRight, y: c.y, cost: Math.abs(candRight - c.x) });
+      }
+      if (candLeft >= activeMinX) {
+        candidates.push({ x: candLeft, y: c.y, cost: Math.abs(candLeft - c.x) });
+      }
+      if (candAbove >= lowBoundY) {
+        candidates.push({ x: c.x, y: candAbove, cost: Math.abs(candAbove - c.y) });
+      }
+      if (candBelow <= highBoundY) {
+        candidates.push({ x: c.x, y: candBelow, cost: Math.abs(candBelow - c.y) });
+      }
+
+      let resolved = false;
+      candidates.sort((a, b) => a.cost - b.cost);
+      for (const cand of candidates) {
+        const prevX = c.x;
+        const prevY = c.y;
+        c.x = cand.x;
+        c.y = cand.y;
+        if (!overlapsCoreKeepOut(c)) {
+          resolved = true;
+          break;
+        }
+        c.x = prevX;
+        c.y = prevY;
+      }
+
+      if (!resolved && candidates.length > 0) {
+        c.x = candidates[0].x;
+        c.y = candidates[0].y;
+      } else if (!resolved) {
+        c.y = vy <= 0 ? lowBoundY : highBoundY;
+        c.x = Math.max(activeMinX, Math.min(activeMaxX, c.x));
       }
     }
 

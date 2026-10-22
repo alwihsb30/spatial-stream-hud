@@ -15,24 +15,27 @@ void main() {
   float edgeDist = length(centered);
 
   // Ballistic Impact Radial Lens Kick (snap-zoom & Phase-Lock)
-  if (uImpactBurst > 0.001) {
-    float barrel = edgeDist * edgeDist * uImpactBurst * 0.065;
+  float impact = clamp(uImpactBurst, 0.0, 0.42);
+  float wave = clamp(uWaveStrength, 0.0, 0.42);
+
+  if (impact > 0.001) {
+    float barrel = edgeDist * edgeDist * impact * 0.028;
     uv -= centered * barrel;
   }
 
   float splitScale = mix(1.0, 0.58, clamp(uSpeakTransition, 0.0, 1.0));
   float aberration =
-    (uFaultIntensity * 0.012 + uImpactBurst * (0.0035 + edgeDist * 0.011)) * splitScale;
+    (uFaultIntensity * 0.0055 + impact * (0.002 + edgeDist * 0.005)) * splitScale;
 
   // Radial Shockwave UV distortion
-  if (uWaveStrength > 0.001) {
+  if (wave > 0.001) {
     vec2 dir = uv - uWaveCenter;
     float dist = length(dir);
     float radius = uWaveProgress * 1.22;
     float band = exp(-pow((dist - radius) * 13.0, 2.0));
-    vec2 offset = normalize(dir + vec2(0.0001)) * band * uWaveStrength * 0.036;
+    vec2 offset = normalize(dir + vec2(0.0001)) * band * wave * 0.018;
     uv -= offset;
-    aberration += band * uWaveStrength * 0.013 * splitScale;
+    aberration += band * wave * 0.006 * splitScale;
   }
 
   // Chromatic RGB dispersion along radial vector + subtle horizontal split
