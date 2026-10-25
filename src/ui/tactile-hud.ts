@@ -393,6 +393,10 @@ export class TactileHudController {
       return;
     }
 
+    if (lockedRect === null && this.activeTargetId !== null) {
+      this.releaseLocked();
+      return;
+    }
     if (lockedRect) {
       this.cachedRect = lockedRect as DOMRect;
     }

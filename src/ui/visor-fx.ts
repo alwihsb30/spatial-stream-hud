@@ -71,6 +71,8 @@ interface OrbitalNodeDom {
   cornerDot: SVGCircleElement;
   x: number;
   y: number;
+  anchorX: number;
+  anchorY: number;
   btnW: number;
   btnH: number;
   finalScale: number;
@@ -166,6 +168,9 @@ export class VisorFxController {
   private tetherPacketImpulse = 0;
 
   private activePodNodeId: OrbitalNodeId | null = null;
+  private prevActivePodNodeId: OrbitalNodeId | null = null;
+  private mergedPodNodeId: OrbitalNodeId | null = null;
+  private lockedTetherNodeId: OrbitalNodeId | null = null;
   private autoBloomNodeId: OrbitalNodeId | null = null;
   private lockedBrakeNodeId: OrbitalNodeId | null = null;
   private currentBrakeFactor = 1.0;
@@ -174,6 +179,9 @@ export class VisorFxController {
   // Laser SVG Tether Retract & Lock-On Choreography
   private tetherPhase: 'HIDDEN' | 'RETRACTING' | 'SHOOTING' | 'LOCKED' = 'HIDDEN';
   private tetherPhaseElapsed = 0;
+  private tetherRetractDurationSec = 0.12;
+  private tetherShootDurationSec = 0.17;
+  private retractFromNodeId: OrbitalNodeId | null = null;
   private tetherPendingLockNode: OrbitalNodeId | null = null;
   private tetherWaitForAnchor = false;
   private lastTetherGeom = {
@@ -264,12 +272,17 @@ export class VisorFxController {
     _glideOffsetPx = 0
   ): void {
     if (event === 'retract-and-lock') {
+      this.retractFromNodeId = this.lockedTetherNodeId ?? this.prevActivePodNodeId ?? this.activePodNodeId;
+      this.tetherRetractDurationSec = 0.12;
+      this.tetherShootDurationSec = 0.17;
       if (this.lastTetherGeom.valid && this.tetherPhase !== 'HIDDEN') {
         this.tetherPhase = 'RETRACTING';
         this.tetherPhaseElapsed = 0;
         this.tetherPendingLockNode = nodeId;
         this.tetherWaitForAnchor = false;
       } else if (nodeId) {
+        this.activePodNodeId = nodeId;
+        this.retractFromNodeId = null;
         this.tetherPhase = 'SHOOTING';
         this.tetherPhaseElapsed = 0;
         this.tetherPendingLockNode = null;
@@ -279,8 +292,10 @@ export class VisorFxController {
     }
 
     if (event === 'retract-only') {
+      this.retractFromNodeId = this.lockedTetherNodeId ?? this.prevActivePodNodeId ?? this.activePodNodeId;
+      this.tetherRetractDurationSec = 0.14;
       this.tetherPendingLockNode = nodeId;
-      this.tetherWaitForAnchor = Boolean(nodeId);
+      this.tetherWaitForAnchor = true;
       if (this.lastTetherGeom.valid && this.tetherPhase !== 'HIDDEN') {
         this.tetherPhase = 'RETRACTING';
         this.tetherPhaseElapsed = 0;
@@ -292,6 +307,8 @@ export class VisorFxController {
     }
 
     this.activePodNodeId = nodeId;
+    this.retractFromNodeId = null;
+    this.tetherShootDurationSec = 0.16;
     this.tetherPendingLockNode = null;
     this.tetherWaitForAnchor = false;
     this.tetherPhase = nodeId ? 'SHOOTING' : 'HIDDEN';
@@ -301,7 +318,7 @@ export class VisorFxController {
   public getNodeVisualRect(
     id: OrbitalNodeId | null
   ): { left: number; top: number; width: number; height: number } | null {
-    if (!id) return null;
+    if (!id || id === this.mergedPodNodeId) return null;
     const dom = this.nodeMap.get(id);
     if (!dom) return null;
     const width = dom.btnW * dom.finalScale;
@@ -435,6 +452,8 @@ export class VisorFxController {
         cornerDot,
         x: window.innerWidth * 0.5,
         y: window.innerHeight * 0.4,
+        anchorX: window.innerWidth * 0.5,
+        anchorY: window.innerHeight * 0.4,
         btnW: 206,
         btnH: 40,
         finalScale: 1.0,
@@ -520,6 +539,9 @@ export class VisorFxController {
   }
 
   public setActivePodNode(nodeId: OrbitalNodeId | null): void {
+    if (this.activePodNodeId !== nodeId) {
+      this.prevActivePodNodeId = this.activePodNodeId;
+    }
     this.activePodNodeId = nodeId;
     this.nodeMap.forEach((dom, id) => {
       dom.btn.classList.toggle('is-open', id === nodeId);
@@ -688,7 +710,11 @@ export class VisorFxController {
   private getEndpointCoords(target: OrbitalNodeId | 'CORE'): { x: number; y: number } {
     if (target === 'CORE') return { x: this.coreX, y: this.coreY };
     const node = this.nodeMap.get(target);
-    return node ? { x: node.x, y: node.y } : { x: this.coreX, y: this.coreY };
+    if (!node) return { x: this.coreX, y: this.coreY };
+    if (target === this.mergedPodNodeId) {
+      return { x: node.anchorX, y: node.anchorY };
+    }
+    return { x: node.x, y: node.y };
   }
 
   public spawnOrbitalPulse(
@@ -948,7 +974,8 @@ export class VisorFxController {
     const nx = (this.smoothPtrX / Math.max(1, w)) * 2 - 1;
     const ny = (this.smoothPtrY / Math.max(1, h)) * 2 - 1;
 
-    const parallaxScale = (w > 820 ? 1 : 0) * (1 - podSnap.readingLockBlend);
+    const parallaxScale =
+      (w > 820 ? 1 : 0) * (1 - 0.55 * podSnap.hoverBlend) * (1 - podSnap.readingLockBlend);
     const targetParallaxX = -nx * 5.8 * parallaxScale;
     const targetParallaxY = -ny * 4.6 * parallaxScale;
     this.parallaxX += (targetParallaxX - this.parallaxX) * ptrRate;
@@ -1026,10 +1053,16 @@ export class VisorFxController {
     }
 
     // 2. True 3D World-Projected Orbital Layout + Camera-Space Z-Sort + Analytical Pod AABB + Magnetic Brake
-    this.floatPhase += clampedDt * this.currentBrakeFactor * (1 - podSnap.readingLockBlend);
+    this.floatPhase +=
+      clampedDt *
+      this.currentBrakeFactor *
+      (1 - 0.55 * podSnap.hoverBlend) *
+      (1 - podSnap.readingLockBlend);
     const podOpen = podSnap.open;
     const podVisible = podSnap.visible && podSnap.rect.width > 40;
     const podRect = podVisible ? podSnap.rect : null;
+    const mergedNodeId = podSnap.mergedNodeId;
+    this.mergedPodNodeId = mergedNodeId;
 
     const projMap = new Map(projection.callouts.map((pc) => [pc.id, pc]));
     const scaleRate = 1 - Math.exp(-14 * clampedDt);
@@ -1050,6 +1083,8 @@ export class VisorFxController {
       dom.depthNorm += (rawDepthNorm - dom.depthNorm) * scaleRate;
       dom.occlusion += (rawOcclusion - dom.occlusion) * scaleRate;
       dom.behindCore = anchor3D?.behindCore ?? false;
+      dom.anchorX = anchor3D ? anchor3D.x : projection.coreX;
+      dom.anchorY = anchor3D ? anchor3D.y : projection.coreY;
 
       const depthWeight = (dom.depthNorm + 1) * 0.5;
       const pxFactor = 0.35 + depthWeight * 0.65;
@@ -1067,17 +1102,8 @@ export class VisorFxController {
       const rawHalfH = Math.max(hasQuickBtn ? 38 : 26, dom.btnH * 0.5) * dom.depthScale;
       const floatY = Math.sin(this.floatPhase * 1.1 + idx * 1.37) * 3.0;
 
-      let targetX: number;
-      let targetY: number;
-      if (id === podSnap.nodeId && podVisible && w > 820) {
-        const podDockLeft = podSnap.dockSide === 'left';
-        const preferAbove = baseY >= projection.coreY;
-        targetX = baseX + (podDockLeft ? 1 : -1) * (rawHalfW + 14);
-        targetY = baseY + (preferAbove ? -(rawHalfH + 18) : rawHalfH + 18) + floatY * 0.4;
-      } else {
-        targetX = baseX + sideSign * (rawHalfW + 18);
-        targetY = baseY + outY * 10 + floatY;
-      }
+      const targetX = baseX + sideSign * (rawHalfW + 18);
+      const targetY = baseY + outY * 10 + floatY;
 
       const halfW = rawHalfW + 12;
       const halfH = rawHalfH + 10;
@@ -1179,7 +1205,8 @@ export class VisorFxController {
       c.y = candidates[0].y;
     };
 
-    const priorityId = this.activePodNodeId ?? this.autoBloomNodeId;
+    const priorityId =
+      this.autoBloomNodeId && this.autoBloomNodeId !== mergedNodeId ? this.autoBloomNodeId : null;
     const priorityCard = priorityId ? coords.find((item) => item.id === priorityId) ?? null : null;
 
     // Pre-compute active tether corridor for non-active card deflection
@@ -1190,7 +1217,7 @@ export class VisorFxController {
       podEdgeX: number;
       podEdgeY: number;
     } | null = null;
-    if (podVisible && podSnap.nodeId && podRect) {
+    if (podVisible && podSnap.tetherActive && podSnap.nodeId && podRect) {
       const tAnchor = projMap.get(podSnap.nodeId);
       const tCard = coords.find((item) => item.id === podSnap.nodeId);
       const srcX = tAnchor && !tAnchor.behind ? tAnchor.x : (tCard?.x ?? coreX);
@@ -1238,7 +1265,7 @@ export class VisorFxController {
     };
 
     const overlapsTetherCorridor = (c: (typeof coords)[number]): boolean => {
-      if (!tetherCorridor || c.id === this.activePodNodeId) return false;
+      if (!tetherCorridor || c.id === this.activePodNodeId || c.id === mergedNodeId) return false;
       const rx = c.halfW + 14;
       const ry = c.halfH + 14;
       return (
@@ -1296,6 +1323,7 @@ export class VisorFxController {
     for (let pass = 0; pass < 8; pass++) {
       if (pass < 3) {
         for (const c of coords) {
+          if (c.id === mergedNodeId) continue;
           const anchor3D = projMap.get(c.id);
           if (!anchor3D || anchor3D.behind) continue;
           const dxPin = c.x - anchor3D.x;
@@ -1323,7 +1351,7 @@ export class VisorFxController {
 
       if (tetherCorridor) {
         for (const c of coords) {
-          if (c.id === this.activePodNodeId) continue;
+          if (c.id === this.activePodNodeId || c.id === mergedNodeId) continue;
           deflectOffTetherSegment(
             c,
             tetherCorridor.srcX,
@@ -1345,6 +1373,7 @@ export class VisorFxController {
         for (let j = i + 1; j < coords.length; j++) {
           const a = coords[i];
           const b = coords[j];
+          if (a.id === mergedNodeId || b.id === mergedNodeId) continue;
           const aIsPriority = a.id === priorityId;
           const bIsPriority = b.id === priorityId;
           const depthDiff = Math.abs(a.camDist - b.camDist);
@@ -1408,6 +1437,7 @@ export class VisorFxController {
 
       for (let idx = 0; idx < coords.length; idx++) {
         const c = coords[idx];
+        if (c.id === mergedNodeId) continue;
         deflectOffPodRect(c);
         const vx = c.x - coreX;
         const vy = c.y - coreY;
@@ -1432,7 +1462,7 @@ export class VisorFxController {
 
     // Final post-clamp Core sphere keep-out slide (avoids priorityCard AABB & active tether corridor)
     const overlapsPriorityCard = (c: (typeof coords)[number]): boolean => {
-      if (!priorityCard || c.id === priorityCard.id) return false;
+      if (!priorityCard || c.id === priorityCard.id || c.id === mergedNodeId) return false;
       return (
         Math.abs(c.x - priorityCard.x) < c.halfW + priorityCard.halfW + 16 &&
         Math.abs(c.y - priorityCard.y) < c.halfH + priorityCard.halfH + 14
@@ -1440,7 +1470,7 @@ export class VisorFxController {
     };
 
     for (const c of coords) {
-      if (!overlapsCoreKeepOut(c)) continue;
+      if (c.id === mergedNodeId || !overlapsCoreKeepOut(c)) continue;
       const { activeMinX, activeMaxX, lowBoundY, highBoundY } = getCardBounds(c);
       const vx = c.x - coreX;
       const vy = c.y - coreY;
@@ -1508,7 +1538,7 @@ export class VisorFxController {
     // Final non-priority vs priorityCard AABB + Pod AABB + bounds guard after Core slide
     if (priorityCard) {
       for (const c of coords) {
-        if (c.id === priorityCard.id) continue;
+        if (c.id === priorityCard.id || c.id === mergedNodeId) continue;
         if (overlapsPriorityCard(c)) {
           const { activeMinX, activeMaxX, lowBoundY, highBoundY } = getCardBounds(c);
           const reqY = priorityCard.halfH + c.halfH + 14;
@@ -1532,6 +1562,7 @@ export class VisorFxController {
       }
     } else if (podRect) {
       for (const c of coords) {
+        if (c.id === mergedNodeId) continue;
         deflectOffPodRect(c);
       }
     }
@@ -1555,6 +1586,7 @@ export class VisorFxController {
     let closestDist = Infinity;
 
     for (const c of coords) {
+      if (c.id === mergedNodeId) continue;
       const boxDx = Math.max(0, Math.abs(this.ptrX - c.dom.x) - c.halfW);
       const boxDy = Math.max(0, Math.abs(this.ptrY - c.dom.y) - c.halfH);
       const dist = Math.hypot(boxDx, boxDy);
@@ -1565,6 +1597,9 @@ export class VisorFxController {
       }
     }
 
+    if (this.lockedBrakeNodeId === mergedNodeId) {
+      this.lockedBrakeNodeId = null;
+    }
     if (this.lockedBrakeNodeId !== null) {
       const lockedDist = distById.get(this.lockedBrakeNodeId) ?? Infinity;
       if (lockedDist > 85) {
@@ -1586,11 +1621,13 @@ export class VisorFxController {
     const rackFocusId = this.autoBloomNodeId ?? this.activePodNodeId;
 
     for (const c of coords) {
-      const isBrakedNode = this.lockedBrakeNodeId === c.id;
-      const isFocused = this.autoBloomNodeId === c.id || this.activePodNodeId === c.id;
+      const isMerged = c.id === mergedNodeId;
+      const isBrakedNode = !isMerged && this.lockedBrakeNodeId === c.id;
+      const isFocused = !isMerged && (this.autoBloomNodeId === c.id || this.activePodNodeId === c.id);
+      c.dom.anchor.classList.toggle('is-merged', isMerged);
       c.dom.anchor.classList.toggle(
         'is-decluttered',
-        podOpen && c.id !== this.activePodNodeId
+        podOpen && !isMerged && c.id !== this.activePodNodeId
       );
       const lerpSmooth = isBrakedNode ? 1 - Math.exp(-20 * clampedDt) : 1 - Math.exp(-15 * clampedDt);
       c.dom.x += (c.x - c.dom.x) * lerpSmooth;
@@ -1601,20 +1638,29 @@ export class VisorFxController {
       const finalScale = Math.min(1.05, c.dom.depthScale * emph);
       c.dom.finalScale = finalScale;
 
-      const depthAlpha =
-        c.dom.depthNorm >= 0
-          ? 0.84 + c.dom.depthNorm * 0.16
-          : Math.max(0.32, 0.44 + (c.dom.depthNorm + 0.15) * 0.12);
-      const behindCoreAlpha = c.dom.behindCore ? Math.min(depthAlpha, 0.34) : depthAlpha;
-      const openSiblingMult =
-        podOpen && c.id !== this.activePodNodeId && !isBrakedNode ? 0.78 : 1.0;
-      const targetAlpha =
-        isFocused || isBrakedNode
-          ? 1.0
-          : Math.max(0.32, behindCoreAlpha * openSiblingMult);
-      const alphaRate = 1 - Math.exp(-10 * clampedDt);
-      c.dom.displayAlpha += (Math.max(0.32, targetAlpha) - c.dom.displayAlpha) * alphaRate;
-      const alpha = Math.max(0.32, c.dom.displayAlpha);
+      if (isMerged) {
+        const fadeOutRate = 1 - Math.exp(-18 * clampedDt);
+        c.dom.displayAlpha += (0 - c.dom.displayAlpha) * fadeOutRate;
+        if (c.dom.displayAlpha < 0.004) c.dom.displayAlpha = 0;
+      } else {
+        const depthAlpha =
+          c.dom.depthNorm >= 0
+            ? 0.84 + c.dom.depthNorm * 0.16
+            : Math.max(0.32, 0.44 + (c.dom.depthNorm + 0.15) * 0.12);
+        const behindCoreAlpha = c.dom.behindCore ? Math.min(depthAlpha, 0.34) : depthAlpha;
+        const openSiblingMult =
+          podOpen && c.id !== this.activePodNodeId && !isBrakedNode ? 0.78 : 1.0;
+        const targetAlpha =
+          isFocused || isBrakedNode
+            ? 1.0
+            : Math.max(0.32, behindCoreAlpha * openSiblingMult);
+        const alphaRate =
+          c.dom.displayAlpha < 0.30
+            ? 1 - Math.exp(-16 * clampedDt)
+            : 1 - Math.exp(-10 * clampedDt);
+        c.dom.displayAlpha += (Math.max(0.32, targetAlpha) - c.dom.displayAlpha) * alphaRate;
+      }
+      const alpha = isMerged ? c.dom.displayAlpha : Math.max(0, c.dom.displayAlpha);
 
       c.dom.anchor.style.transform = `translate3d(${c.dom.x.toFixed(1)}px, ${c.dom.y.toFixed(1)}px, 0)`;
       c.dom.anchor.style.opacity = alpha.toFixed(3);
@@ -1623,8 +1669,9 @@ export class VisorFxController {
       c.dom.btn.dataset.behindCore = c.dom.behindCore ? '1' : '0';
       c.dom.btn.dataset.occlusion = c.dom.occlusion.toFixed(2);
 
+      const mergeVis = Math.min(1, alpha / 0.35);
       const anchor3D = projMap.get(c.id);
-      if (!anchor3D || anchor3D.behind) {
+      if (!anchor3D || anchor3D.behind || mergeVis < 0.01) {
         c.dom.leader.setAttribute('opacity', '0');
         c.dom.pinDot.setAttribute('opacity', '0');
         c.dom.cornerDot.setAttribute('opacity', '0');
@@ -1645,13 +1692,14 @@ export class VisorFxController {
       const elbowX = anchor3D.x + Math.sign(dxT) * chamfer;
       const elbowY = anchor3D.y + Math.sign(dyT) * chamfer;
 
-      const leaderOpacity = isFocused
+      const baseLeaderOpacity = isFocused
         ? 0.9
         : rackFocusId !== null
           ? isBrakedNode
             ? 0.72
             : 0.14
           : Math.max(0.24, alpha * 0.72);
+      const leaderOpacity = baseLeaderOpacity * mergeVis;
 
       const isCogNode = c.dom.btn.classList.contains('is-cognition-active');
       const isOkNode =
@@ -1671,13 +1719,13 @@ export class VisorFxController {
       );
       c.dom.pinDot.setAttribute('cx', anchor3D.x.toFixed(1));
       c.dom.pinDot.setAttribute('cy', anchor3D.y.toFixed(1));
-      c.dom.pinDot.setAttribute('opacity', Math.min(1, leaderOpacity + 0.15).toFixed(2));
+      c.dom.pinDot.setAttribute('opacity', (Math.min(1, baseLeaderOpacity + 0.15) * mergeVis).toFixed(2));
       c.dom.cornerDot.setAttribute('cx', cornerX.toFixed(1));
       c.dom.cornerDot.setAttribute('cy', cornerY.toFixed(1));
       c.dom.cornerDot.setAttribute('opacity', leaderOpacity.toFixed(2));
     }
 
-    // 3. Laser SVG Tether Retract (~110ms), Shoot-Out Lock-On (~190ms) & Data-Coupled Pulse Bead
+    // 3. Laser SVG Tether Retract (120-140ms), Shoot-Out Lock-On (160-170ms) & Data-Coupled Pulse Bead
     this.tetherPacketImpulse *= Math.exp(-4.5 * clampedDt);
     let targetTetherGeom: {
       srcX: number;
@@ -1686,12 +1734,19 @@ export class VisorFxController {
       podEdgeX: number;
       podEdgeY: number;
     } | null = null;
-    if (podVisible && podSnap.nodeId && podRect) {
+    if (podSnap.tetherActive && podSnap.nodeId) {
       const node = this.nodeMap.get(podSnap.nodeId);
       const anchor3D = projMap.get(podSnap.nodeId);
-      if (node) {
-        const srcX = anchor3D && !anchor3D.behind ? anchor3D.x : node.x;
-        const srcY = anchor3D && !anchor3D.behind ? anchor3D.y : node.y;
+      const anchorReadyOnSide = Boolean(
+        anchor3D &&
+          !anchor3D.behind &&
+          (w <= 820 ||
+            (!anchor3D.behindCore &&
+              (podSnap.dockSide === 'right' ? anchor3D.x > coreX + 12 : anchor3D.x < coreX - 12)))
+      );
+      if (node && anchorReadyOnSide && anchor3D) {
+        const srcX = anchor3D.x;
+        const srcY = anchor3D.y;
         const podEdgeX = podSnap.tetherEdgeX;
         const podEdgeY = podSnap.tetherEdgeY;
         const elbowX = srcX + (podEdgeX - srcX) * 0.58;
@@ -1742,7 +1797,7 @@ export class VisorFxController {
       this.tetherPodEndDot.setAttribute('opacity', '0');
     };
 
-    if (this.tetherPhase === 'HIDDEN' && targetTetherGeom) {
+    if (this.tetherPhase === 'HIDDEN' && !this.tetherWaitForAnchor && targetTetherGeom) {
       this.tetherPhase = 'SHOOTING';
       this.tetherPhaseElapsed = 0;
     }
@@ -1750,19 +1805,38 @@ export class VisorFxController {
     if (this.tetherPhase === 'RETRACTING') {
       hideTetherPulse();
       if (!this.lastTetherGeom.valid) {
-        this.tetherPhase = targetTetherGeom ? 'SHOOTING' : 'HIDDEN';
+        this.tetherPhase = !this.tetherWaitForAnchor && targetTetherGeom ? 'SHOOTING' : 'HIDDEN';
         this.tetherPhaseElapsed = 0;
       } else {
         this.tetherPhaseElapsed += clampedDt;
-        const u = Math.min(1, this.tetherPhaseElapsed / 0.11);
+        const u = Math.min(1, this.tetherPhaseElapsed / Math.max(0.05, this.tetherRetractDurationSec));
         const g = this.lastTetherGeom;
-        const seg1 = Math.hypot(g.elbowX - g.srcX, g.podEdgeY - g.srcY);
-        const seg2 = Math.abs(g.podEdgeX - g.elbowX);
+        const retractAnchor = this.retractFromNodeId ? projMap.get(this.retractFromNodeId) : null;
+        const srcX = retractAnchor && !retractAnchor.behind ? retractAnchor.x : g.srcX;
+        const srcY = retractAnchor && !retractAnchor.behind ? retractAnchor.y : g.srcY;
+        const podEdgeX = g.podEdgeX;
+        const podEdgeY = g.podEdgeY;
+        const elbowX = srcX + (podEdgeX - srcX) * 0.58;
+        const seg1 = Math.hypot(elbowX - srcX, podEdgeY - srcY);
+        const seg2 = Math.abs(podEdgeX - elbowX);
         const totalLen = Math.max(1, seg1 + seg2);
         const easeOut = 1 - Math.pow(1 - u, 2);
-        const pathD = `M ${g.srcX.toFixed(1)} ${g.srcY.toFixed(1)} L ${g.elbowX.toFixed(1)} ${g.podEdgeY.toFixed(1)} L ${g.podEdgeX.toFixed(1)} ${g.podEdgeY.toFixed(1)}`;
+        const pathD = `M ${srcX.toFixed(1)} ${srcY.toFixed(1)} L ${elbowX.toFixed(1)} ${podEdgeY.toFixed(1)} L ${podEdgeX.toFixed(1)} ${podEdgeY.toFixed(1)}`;
         const dashArray = `${totalLen.toFixed(1)} ${totalLen.toFixed(1)}`;
-        const dashOffset = `${(-totalLen * easeOut).toFixed(1)}`;
+        const dashOffset = `${(totalLen * easeOut).toFixed(1)}`;
+
+        const tipDist = totalLen * (1 - easeOut);
+        let tipX = srcX;
+        let tipY = srcY;
+        if (tipDist <= seg1 && seg1 > 0.5) {
+          const t1 = tipDist / seg1;
+          tipX = srcX + (elbowX - srcX) * t1;
+          tipY = srcY + (podEdgeY - srcY) * t1;
+        } else if (seg2 > 0.5) {
+          const t2 = Math.min(1, (tipDist - seg1) / seg2);
+          tipX = elbowX + (podEdgeX - elbowX) * t2;
+          tipY = podEdgeY;
+        }
 
         this.tetherPodPath.classList.add('is-laser-draw');
         this.tetherPodGlowPath.setAttribute('d', pathD);
@@ -1772,29 +1846,36 @@ export class VisorFxController {
         this.tetherPodGlowPath.style.strokeDasharray = dashArray;
         this.tetherPodGlowPath.style.strokeDashoffset = dashOffset;
 
-        this.tetherPodDot.setAttribute('cx', g.srcX.toFixed(1));
-        this.tetherPodDot.setAttribute('cy', g.srcY.toFixed(1));
-        this.tetherPodEndDot.setAttribute('cx', g.podEdgeX.toFixed(1));
-        this.tetherPodEndDot.setAttribute('cy', g.podEdgeY.toFixed(1));
+        this.tetherPodDot.setAttribute('cx', srcX.toFixed(1));
+        this.tetherPodDot.setAttribute('cy', srcY.toFixed(1));
+        this.tetherPodEndDot.setAttribute('cx', tipX.toFixed(1));
+        this.tetherPodEndDot.setAttribute('cy', tipY.toFixed(1));
 
-        const fade = Math.max(0, 1 - u);
+        const fade = Math.max(0, 1 - u * 0.85);
         this.tetherPodGlowPath.setAttribute('opacity', (0.85 * fade).toFixed(2));
-        this.tetherPodPath.setAttribute('opacity', Math.max(0.15, fade).toFixed(2));
+        this.tetherPodPath.setAttribute('opacity', Math.max(0.18, fade).toFixed(2));
         this.tetherPodDot.setAttribute('opacity', fade.toFixed(2));
-        this.tetherPodEndDot.setAttribute('opacity', (fade * 0.65).toFixed(2));
+        this.tetherPodEndDot.setAttribute('opacity', (fade * 0.85).toFixed(2));
 
         if (u >= 1) {
           if (
             this.tetherPendingLockNode &&
             !this.tetherWaitForAnchor &&
-            targetTetherGeom &&
             this.activePodNodeId === this.tetherPendingLockNode
           ) {
-            this.tetherPhase = 'SHOOTING';
-            this.tetherPhaseElapsed = 0;
+            this.activePodNodeId = this.tetherPendingLockNode;
             this.tetherPendingLockNode = null;
+            this.retractFromNodeId = null;
+            if (targetTetherGeom) {
+              this.tetherPhase = 'SHOOTING';
+              this.tetherPhaseElapsed = 0;
+            } else {
+              this.tetherPhase = 'HIDDEN';
+              hideTetherAll();
+            }
           } else {
             this.tetherPhase = 'HIDDEN';
+            this.retractFromNodeId = null;
             hideTetherAll();
           }
         }
@@ -1807,9 +1888,10 @@ export class VisorFxController {
         this.tetherPhase = 'HIDDEN';
         hideTetherAll();
       } else {
+        this.lockedTetherNodeId = podSnap.nodeId;
         this.lastTetherGeom = { ...targetTetherGeom, valid: true };
         this.tetherPhaseElapsed += clampedDt;
-        const u = Math.min(1, this.tetherPhaseElapsed / 0.19);
+        const u = Math.min(1, this.tetherPhaseElapsed / Math.max(0.05, this.tetherShootDurationSec));
         const easeOutCubic = 1 - Math.pow(1 - u, 3);
         const { srcX, srcY, elbowX, podEdgeX, podEdgeY } = targetTetherGeom;
         const seg1 = Math.hypot(elbowX - srcX, podEdgeY - srcY);
@@ -1859,6 +1941,7 @@ export class VisorFxController {
         this.tetherPhase = 'HIDDEN';
         hideTetherAll();
       } else {
+        this.lockedTetherNodeId = podSnap.nodeId;
         this.lastTetherGeom = { ...targetTetherGeom, valid: true };
         clearLaserDashStyles();
         const { srcX, srcY, elbowX, podEdgeX, podEdgeY } = targetTetherGeom;
@@ -1934,6 +2017,7 @@ export class VisorFxController {
         }
       }
     } else if (this.tetherPhase === 'HIDDEN') {
+      this.lockedTetherNodeId = null;
       this.tetherActivityLevel = 0;
       hideTetherAll();
     }
