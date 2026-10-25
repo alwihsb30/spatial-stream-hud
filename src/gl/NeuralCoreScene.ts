@@ -104,6 +104,7 @@ interface OrbitalBeacon {
   def: OrbitalDef;
   phase: number;
   dockOffset: number;
+  dockVel: number;
   targetDockPhase: number | null;
   orbitQuat: THREE.Quaternion;
   group: THREE.Group;
@@ -281,18 +282,18 @@ varying float vViewDistance;
 void main() {
   vec2 centered = (vUv - vec2(0.5)) * 2.0;
   float r = length(centered);
-  if (r > 1.0 || r < 0.22) discard;
+  if (r > 1.0 || r < 0.48) discard;
 
-  float thicknessScale = clamp(uThicknessScale, 0.4, 1.0);
-  float frontEdge = exp(-pow((r - 0.88) * (15.0 / thicknessScale), 2.0));
-  float plasmaWake = exp(-max(0.0, 0.88 - r) * (6.5 / thicknessScale)) * step(r, 0.90) * (0.45 * thicknessScale);
+  float thicknessScale = clamp(uThicknessScale, 0.28, 0.85);
+  float frontEdge = exp(-pow((r - 0.88) * (28.0 / thicknessScale), 2.0));
+  float plasmaWake = exp(-max(0.0, 0.88 - r) * (14.0 / thicknessScale)) * step(r, 0.90) * (0.18 * thicknessScale);
   float azim = 0.78 + 0.22 * sin(atan(centered.y, centered.x) * 6.0 + uProgress * 12.0);
   float intensity = (frontEdge + plasmaWake) * azim;
   vec3 col = mix(uColor, vec3(1.0), frontEdge * 0.28);
   float nearFade = smoothstep(uNearPlane + 0.35, uNearPlane + 1.85, vViewDistance);
   float alpha = min(
-    0.36,
-    intensity * min(0.42, uOpacity) * (1.0 - smoothstep(0.55, 1.0, uProgress)) * nearFade
+    0.22,
+    intensity * min(0.22, uOpacity) * (1.0 - smoothstep(0.48, 1.0, uProgress)) * nearFade
   );
   if (alpha < 0.004) discard;
   gl_FragColor = vec4(col, alpha);
@@ -888,8 +889,8 @@ export class NeuralCoreScene {
         active: false,
         elapsed: 0,
         duration: 0.62,
-        maxScale: 4.85,
-        intensity: 1.0,
+        maxScale: 2.12,
+        intensity: 0.22,
         mesh,
         mat
       });
@@ -899,7 +900,7 @@ export class NeuralCoreScene {
   public triggerEnergyShockwaveRing(
     intensity = 1.0,
     dual = false,
-    thicknessScale = 1.0
+    thicknessScale = 0.56
   ): void {
     const nowPerf = performance.now();
     const hasActiveRing = this.shockRingPool.some((entry) => entry.active);
@@ -915,8 +916,8 @@ export class NeuralCoreScene {
       slot.active = true;
       slot.elapsed = k * -0.055;
       slot.duration = this.fastGearActive ? 0.50 : 0.64;
-      slot.maxScale = dual ? (k === 0 ? 3.15 : 2.65) : 2.85;
-      slot.intensity = Math.max(0.18, Math.min(0.42, intensity * 0.52));
+      slot.maxScale = dual ? (k === 0 ? 2.22 : 1.92) : 2.12;
+      slot.intensity = Math.max(0.10, Math.min(0.22, intensity * 0.36));
 
       // Orient in dramatic 3D perspective around Core
       const tiltX = k === 1 ? -0.62 : 0.52 + (Math.random() - 0.5) * 0.35;
@@ -932,8 +933,8 @@ export class NeuralCoreScene {
       (slot.mat.uniforms.uOpacity.value as number) = slot.intensity;
       (slot.mat.uniforms.uThicknessScale.value as number) = THREE.MathUtils.clamp(
         thicknessScale,
-        0.4,
-        1.0
+        0.28,
+        0.85
       );
     }
 
@@ -1029,6 +1030,7 @@ export class NeuralCoreScene {
         def,
         phase: def.phase0,
         dockOffset: 0,
+        dockVel: 0,
         targetDockPhase: null,
         orbitQuat,
         group,
@@ -1908,12 +1910,17 @@ export class NeuralCoreScene {
         focusSlowdown *
         overdriveOrbitBoost *
         uplinkOrbitBoost;
-      const dockRate = 1 - Math.exp(-4.4 * clampedDt);
       const targetDockOffset =
         beacon.targetDockPhase === null
           ? 0
           : this.shortestAngleDelta(beacon.phase, beacon.targetDockPhase);
-      beacon.dockOffset += (targetDockOffset - beacon.dockOffset) * dockRate;
+      const dockOmega = 2 / 0.19;
+      const dockX = dockOmega * clampedDt;
+      const dockExp = 1 / (1 + dockX + 0.48 * dockX * dockX + 0.235 * dockX * dockX * dockX);
+      const dockDelta = this.shortestAngleDelta(targetDockOffset, beacon.dockOffset);
+      const dockTemp = (beacon.dockVel + dockOmega * dockDelta) * clampedDt;
+      beacon.dockVel = (beacon.dockVel - dockOmega * dockTemp) * dockExp;
+      beacon.dockOffset = targetDockOffset + (dockDelta + dockTemp) * dockExp;
       const orbitalAngle = beacon.phase + beacon.dockOffset;
       this.tempVecA
         .set(
@@ -1974,7 +1981,7 @@ export class NeuralCoreScene {
           0
         );
         this.targetFov = 48.0;
-        smoothPosTime = 0.18;
+        smoothPosTime = 0.22;
       } else {
         this.desiredCamPos.set(0, 0, this.targetCameraZ);
         this.desiredLookAt.set(0, this.coreGroup.position.y * 0.35, 0);
@@ -2089,10 +2096,15 @@ export class NeuralCoreScene {
       // Reduced rack-focus dimming (~28%) so non-target satellites remain visible in 3D space
       const nonTargetDim = 1 - this.currentRackFocus * (1 - beacon.activeBoost) * 0.28;
       beacon.diamondMat.color.copy(beaconColor);
-      beacon.diamondMat.opacity = (0.88 + beacon.activeBoost * 0.12) * nonTargetDim;
+      beacon.diamondMat.opacity = Math.max(
+        0.32,
+        (0.88 + beacon.activeBoost * 0.12) * nonTargetDim
+      );
       beacon.reticleMat.color.copy(beaconColor);
-      beacon.reticleMat.opacity =
-        (0.50 + beacon.activeBoost * 0.45 + beacon.arrivalFlash * 0.3) * nonTargetDim;
+      beacon.reticleMat.opacity = Math.max(
+        0.32,
+        (0.50 + beacon.activeBoost * 0.45 + beacon.arrivalFlash * 0.3) * nonTargetDim
+      );
 
       let targetRailBase = 0.15;
       let targetRailComet = 0.42;

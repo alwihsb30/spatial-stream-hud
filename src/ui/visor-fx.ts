@@ -78,6 +78,7 @@ interface OrbitalNodeDom {
   occlusion: number;
   behindCore: boolean;
   zIndex: number;
+  displayAlpha: number;
 }
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -158,6 +159,21 @@ export class VisorFxController {
   private lockedBrakeNodeId: OrbitalNodeId | null = null;
   private currentBrakeFactor = 1.0;
   private floatPhase = 0;
+
+  // Laser SVG Tether Retract & Lock-On Choreography
+  private tetherPhase: 'HIDDEN' | 'RETRACTING' | 'SHOOTING' | 'LOCKED' = 'HIDDEN';
+  private tetherPhaseElapsed = 0;
+  private tetherPendingLockNode: OrbitalNodeId | null = null;
+  private tetherWaitForAnchor = false;
+  private tetherPodGlideOffsetPx = 0;
+  private lastTetherGeom = {
+    srcX: 0,
+    srcY: 0,
+    elbowX: 0,
+    podEdgeX: 0,
+    podEdgeY: 0,
+    valid: false
+  };
 
   // Unified 2D FX Canvas & 1-Line Live Wire Ticker
   private fxCanvas = document.getElementById('fx-overlay-canvas') as HTMLCanvasElement;
@@ -246,14 +262,95 @@ export class VisorFxController {
   public beginFrameRead(): void {
     if (this.podRectDirty && this.orbitalPodEl.classList.contains('is-open')) {
       const r = this.orbitalPodEl.getBoundingClientRect();
-      this.cachedPodRect.left = r.left;
-      this.cachedPodRect.right = r.right;
+      this.cachedPodRect.left = r.left - this.tetherPodGlideOffsetPx;
+      this.cachedPodRect.right = r.right - this.tetherPodGlideOffsetPx;
       this.cachedPodRect.top = r.top;
       this.cachedPodRect.bottom = r.bottom;
       this.cachedPodRect.width = r.width;
       this.cachedPodRect.height = r.height;
       this.podRectDirty = false;
     }
+  }
+
+  private getEffectivePodRect(w: number): {
+    left: number;
+    right: number;
+    top: number;
+    bottom: number;
+    width: number;
+    height: number;
+  } {
+    const dockLeft = this.orbitalPodEl.dataset.dock === 'left';
+    const matchesCachedSide =
+      this.cachedPodRect.width > 40 &&
+      (w <= 820 || (dockLeft ? this.cachedPodRect.left < w * 0.5 : this.cachedPodRect.right > w * 0.5));
+    if (matchesCachedSide) {
+      return this.cachedPodRect;
+    }
+    const isMobile = w <= 820;
+    const podW = isMobile ? Math.max(200, w - 28) : Math.min(700, w * 0.48);
+    const margin = isMobile ? 14 : w <= 1180 ? 20 : 28;
+    const top = isMobile ? 76 : 82;
+    const parsedH = parseFloat(this.orbitalPodEl.style.height);
+    const podH = Number.isFinite(parsedH) && parsedH > 120 ? parsedH : 280;
+    const left = isMobile || dockLeft ? margin : w - margin - podW;
+    return {
+      left,
+      right: left + podW,
+      top,
+      bottom: top + podH,
+      width: podW,
+      height: podH
+    };
+  }
+
+  public setPodGlideOffset(offsetPx: number): void {
+    this.tetherPodGlideOffsetPx = offsetPx;
+  }
+
+  public syncTetherChoreography(
+    event: 'retract-and-lock' | 'retract-only' | 'lock-now',
+    nodeId: OrbitalNodeId | null,
+    glideOffsetPx = 0
+  ): void {
+    if (event === 'retract-and-lock') {
+      this.podRectDirty = true;
+      this.tetherPodGlideOffsetPx = glideOffsetPx;
+      if (this.lastTetherGeom.valid && this.tetherPhase !== 'HIDDEN') {
+        this.tetherPhase = 'RETRACTING';
+        this.tetherPhaseElapsed = 0;
+        this.tetherPendingLockNode = nodeId;
+        this.tetherWaitForAnchor = false;
+      } else if (nodeId) {
+        this.tetherPhase = 'SHOOTING';
+        this.tetherPhaseElapsed = 0;
+        this.tetherPendingLockNode = null;
+        this.tetherWaitForAnchor = false;
+      }
+      return;
+    }
+
+    if (event === 'retract-only') {
+      this.podRectDirty = true;
+      this.tetherPendingLockNode = nodeId;
+      this.tetherWaitForAnchor = Boolean(nodeId);
+      if (this.lastTetherGeom.valid && this.tetherPhase !== 'HIDDEN') {
+        this.tetherPhase = 'RETRACTING';
+        this.tetherPhaseElapsed = 0;
+      } else {
+        this.tetherPhase = 'HIDDEN';
+        this.tetherPhaseElapsed = 0;
+      }
+      return;
+    }
+
+    this.podRectDirty = true;
+    this.tetherPodGlideOffsetPx = glideOffsetPx;
+    this.activePodNodeId = nodeId;
+    this.tetherPendingLockNode = null;
+    this.tetherWaitForAnchor = false;
+    this.tetherPhase = nodeId ? 'SHOOTING' : 'HIDDEN';
+    this.tetherPhaseElapsed = 0;
   }
 
   public getNodeVisualRect(
@@ -400,7 +497,8 @@ export class VisorFxController {
         camDist: 5.15,
         occlusion: 0,
         behindCore: false,
-        zIndex: 16
+        zIndex: 16,
+        displayAlpha: 1.0
       });
     });
 
@@ -966,8 +1064,11 @@ export class VisorFxController {
     const minY = 96;
     const podOpen = Boolean(this.activePodNodeId && this.orbitalPodEl.classList.contains('is-open'));
     const podDockLeft = podOpen && this.orbitalPodEl.dataset.dock === 'left';
+    const effectivePodRect = podOpen ? this.getEffectivePodRect(w) : null;
     const podWidth =
-      this.cachedPodRect.width > 40 ? this.cachedPodRect.width : Math.min(700, w * 0.48);
+      effectivePodRect && effectivePodRect.width > 40
+        ? effectivePodRect.width
+        : Math.min(700, w * 0.48);
 
     const projMap = new Map(projection.callouts.map((pc) => [pc.id, pc]));
     const scaleRate = 1 - Math.exp(-14 * clampedDt);
@@ -996,14 +1097,14 @@ export class VisorFxController {
       // Compact satellite beacon card (Full Inspector Pod handles verbose process display)
       const hasQuickBtn = id === 'ARTIFACT_BAY' && !this.quickArtifactBtn.hidden;
       const sideSign = dxCore >= -4 ? 1 : -1;
-      const rawHalfW = 103 * dom.depthScale;
-      const rawHalfH = (hasQuickBtn ? 38 : 26) * dom.depthScale;
+      const rawHalfW = Math.max(103, dom.btnW * 0.5) * dom.depthScale;
+      const rawHalfH = Math.max(hasQuickBtn ? 38 : 26, dom.btnH * 0.5) * dom.depthScale;
       const floatY = Math.sin(this.floatPhase * 1.1 + idx * 1.37) * 3.0;
       const targetX = baseX + sideSign * (rawHalfW + 18);
       const targetY = baseY + outY * 10 + floatY;
 
-      const halfW = rawHalfW + 10;
-      const halfH = rawHalfH + 8;
+      const halfW = rawHalfW + 12;
+      const halfH = rawHalfH + 10;
 
       return {
         id,
@@ -1027,15 +1128,17 @@ export class VisorFxController {
       ) + 14;
 
     const getCardBounds = (c: (typeof coords)[number]) => {
-      const podClearance = c.id === this.activePodNodeId ? c.halfW + 16 : 98;
-      const activeMinX =
+      const podClearance = Math.max(98, c.halfW + 14);
+      const rawMinX =
         podOpen && podDockLeft && w > 820
-          ? Math.min(w - c.halfW - 12, 44 + podWidth + podClearance)
+          ? 44 + podWidth + podClearance
           : Math.max(minX, c.halfW + 12);
-      const activeMaxX =
+      const rawMaxX =
         podOpen && !podDockLeft && w > 820
-          ? Math.max(c.halfW + 12, w - 44 - podWidth - podClearance)
+          ? w - 44 - podWidth - podClearance
           : Math.min(maxX, w - c.halfW - 12);
+      const activeMinX = Math.min(w - c.halfW - 12, rawMinX);
+      const activeMaxX = Math.max(activeMinX + 4, rawMaxX);
       const lowBoundY = Math.max(minY, c.halfH + 56);
       const highBoundY = Math.max(lowBoundY + 24, h - 118 - c.halfH);
       return { activeMinX, activeMaxX, lowBoundY, highBoundY };
@@ -1057,37 +1160,244 @@ export class VisorFxController {
       );
     };
 
-    // Depth-aware soft local repulsion + radial Core sphere keep-out
-    for (let pass = 0; pass < 6; pass++) {
+    const priorityId = this.activePodNodeId ?? this.autoBloomNodeId;
+    const priorityCard = priorityId ? coords.find((item) => item.id === priorityId) ?? null : null;
+
+    // Pre-compute active tether corridor for non-active card deflection
+    let tetherCorridor: {
+      srcX: number;
+      srcY: number;
+      elbowX: number;
+      podEdgeX: number;
+      podEdgeY: number;
+    } | null = null;
+    if (podOpen && this.activePodNodeId && effectivePodRect && effectivePodRect.width > 40) {
+      const tAnchor = projMap.get(this.activePodNodeId);
+      const tCard = coords.find((item) => item.id === this.activePodNodeId);
+      const srcX = tAnchor && !tAnchor.behind ? tAnchor.x : (tCard?.x ?? coreX);
+      const srcY = tAnchor && !tAnchor.behind ? tAnchor.y : (tCard?.y ?? coreY);
+      const podEdgeX =
+        (w <= 820
+          ? effectivePodRect.left + effectivePodRect.width * 0.5
+          : podDockLeft
+            ? effectivePodRect.right
+            : effectivePodRect.left) + this.tetherPodGlideOffsetPx;
+      const podEdgeY = Math.max(
+        effectivePodRect.top + 38,
+        Math.min(
+          effectivePodRect.bottom - 38,
+          srcY * 0.45 + (effectivePodRect.top + effectivePodRect.height * 0.42) * 0.55
+        )
+      );
+      const elbowX = srcX + (podEdgeX - srcX) * 0.58;
+      tetherCorridor = { srcX, srcY, elbowX, podEdgeX, podEdgeY };
+    }
+
+    const segmentOverlapsBox = (
+      x1: number,
+      y1: number,
+      x2: number,
+      y2: number,
+      cx: number,
+      cy: number,
+      rx: number,
+      ry: number
+    ): { hit: boolean; segYMin: number; segYMax: number } => {
+      const boxMinX = cx - rx;
+      const boxMaxX = cx + rx;
+      const minSegX = Math.min(x1, x2);
+      const maxSegX = Math.max(x1, x2);
+      if (boxMaxX < minSegX || boxMinX > maxSegX) {
+        return { hit: false, segYMin: 0, segYMax: 0 };
+      }
+      let segYMin: number;
+      let segYMax: number;
+      if (Math.abs(x2 - x1) < 0.5) {
+        segYMin = Math.min(y1, y2);
+        segYMax = Math.max(y1, y2);
+      } else {
+        const ovX0 = Math.max(minSegX, boxMinX);
+        const ovX1 = Math.min(maxSegX, boxMaxX);
+        const t0 = (ovX0 - x1) / (x2 - x1);
+        const t1 = (ovX1 - x1) / (x2 - x1);
+        const ya = y1 + t0 * (y2 - y1);
+        const yb = y1 + t1 * (y2 - y1);
+        segYMin = Math.min(ya, yb);
+        segYMax = Math.max(ya, yb);
+      }
+      const hit = cy - ry < segYMax && cy + ry > segYMin;
+      return { hit, segYMin, segYMax };
+    };
+
+    const overlapsTetherCorridor = (c: (typeof coords)[number]): boolean => {
+      if (!tetherCorridor || c.id === this.activePodNodeId) return false;
+      const rx = c.halfW + 14;
+      const ry = c.halfH + 14;
+      return (
+        segmentOverlapsBox(
+          tetherCorridor.srcX,
+          tetherCorridor.srcY,
+          tetherCorridor.elbowX,
+          tetherCorridor.podEdgeY,
+          c.x,
+          c.y,
+          rx,
+          ry
+        ).hit ||
+        segmentOverlapsBox(
+          tetherCorridor.elbowX,
+          tetherCorridor.podEdgeY,
+          tetherCorridor.podEdgeX,
+          tetherCorridor.podEdgeY,
+          c.x,
+          c.y,
+          rx,
+          ry
+        ).hit
+      );
+    };
+
+    const deflectOffTetherSegment = (
+      c: (typeof coords)[number],
+      x1: number,
+      y1: number,
+      x2: number,
+      y2: number
+    ) => {
+      const rx = c.halfW + 14;
+      const ry = c.halfH + 14;
+      const ov = segmentOverlapsBox(x1, y1, x2, y2, c.x, c.y, rx, ry);
+      if (!ov.hit) return;
+      const { lowBoundY, highBoundY } = getCardBounds(c);
+      const aboveY = ov.segYMin - ry - 4;
+      const belowY = ov.segYMax + ry + 4;
+      const canAbove = aboveY >= lowBoundY;
+      const canBelow = belowY <= highBoundY;
+      if (canAbove && canBelow) {
+        c.y = Math.abs(aboveY - c.y) <= Math.abs(belowY - c.y) ? aboveY : belowY;
+      } else if (canAbove) {
+        c.y = aboveY;
+      } else if (canBelow) {
+        c.y = belowY;
+      } else {
+        c.y = c.y <= (ov.segYMin + ov.segYMax) * 0.5 ? lowBoundY : highBoundY;
+      }
+    };
+
+    // 8-Pass Priority Layout Solver: Pinpoint Uncover -> Tether Corridor -> Card-vs-Card AABB -> Core Keep-Out
+    for (let pass = 0; pass < 8; pass++) {
+      if (pass < 3) {
+        for (const c of coords) {
+          const anchor3D = projMap.get(c.id);
+          if (!anchor3D || anchor3D.behind) continue;
+          const dxPin = c.x - anchor3D.x;
+          const dyPin = c.y - anchor3D.y;
+          if (Math.abs(dxPin) < c.halfW + 10 && Math.abs(dyPin) < c.halfH + 10) {
+            const { activeMinX, activeMaxX, lowBoundY, highBoundY } = getCardBounds(c);
+            const rightCandidate = anchor3D.x + c.halfW + 16;
+            const leftCandidate = anchor3D.x - (c.halfW + 16);
+            if (dxPin >= 0 && rightCandidate <= activeMaxX) {
+              c.x = rightCandidate;
+            } else if (dxPin < 0 && leftCandidate >= activeMinX) {
+              c.x = leftCandidate;
+            } else if (rightCandidate <= activeMaxX) {
+              c.x = rightCandidate;
+            } else if (leftCandidate >= activeMinX) {
+              c.x = leftCandidate;
+            } else {
+              const aboveY = anchor3D.y - (c.halfH + 18);
+              const belowY = anchor3D.y + (c.halfH + 18);
+              c.y = aboveY >= lowBoundY ? aboveY : Math.min(highBoundY, belowY);
+            }
+          }
+        }
+      }
+
+      if (tetherCorridor) {
+        for (const c of coords) {
+          if (c.id === this.activePodNodeId) continue;
+          deflectOffTetherSegment(
+            c,
+            tetherCorridor.srcX,
+            tetherCorridor.srcY,
+            tetherCorridor.elbowX,
+            tetherCorridor.podEdgeY
+          );
+          deflectOffTetherSegment(
+            c,
+            tetherCorridor.elbowX,
+            tetherCorridor.podEdgeY,
+            tetherCorridor.podEdgeX,
+            tetherCorridor.podEdgeY
+          );
+        }
+      }
+
       for (let i = 0; i < coords.length; i++) {
         for (let j = i + 1; j < coords.length; j++) {
           const a = coords[i];
           const b = coords[j];
+          const aIsPriority = a.id === priorityId;
+          const bIsPriority = b.id === priorityId;
           const depthDiff = Math.abs(a.camDist - b.camDist);
           const hasOccluded = a.occlusion > 0.42 || b.occlusion > 0.42;
-          if (!podOpen && depthDiff > 1.25 && hasOccluded) continue;
+          if (!podOpen && !aIsPriority && !bIsPriority && depthDiff > 1.25 && hasOccluded) {
+            continue;
+          }
 
+          const padX = 16;
+          const padY = 14;
           const dx = b.x - a.x;
           const dy = b.y - a.y;
-          const overlapX = a.halfW + b.halfW + 12 - Math.abs(dx);
-          const overlapY = a.halfH + b.halfH + 12 - Math.abs(dy);
+          const reqX = a.halfW + b.halfW + padX;
+          const reqY = a.halfH + b.halfH + padY;
+          const overlapX = reqX - Math.abs(dx);
+          const overlapY = reqY - Math.abs(dy);
           if (overlapX > 0 && overlapY > 0) {
-            const weightA = a.focused ? 0.15 : b.focused ? 0.85 : 0.5;
+            const weightA = aIsPriority
+              ? 0
+              : bIsPriority
+                ? 1
+                : a.focused
+                  ? 0.15
+                  : b.focused
+                    ? 0.85
+                    : 0.5;
             const weightB = 1 - weightA;
-            if (overlapY <= overlapX * 1.25 || podOpen) {
-              const dirY = dy !== 0 ? (dy > 0 ? 1 : -1) : a.camDist <= b.camDist ? -1 : 1;
-              const push = Math.min(56, overlapY * 0.72) * dirY;
+
+            const boundsA = getCardBounds(a);
+            const boundsB = getCardBounds(b);
+            let useVertical = overlapY <= overlapX * 1.35 || podOpen;
+            let dirY = dy !== 0 ? (dy > 0 ? 1 : -1) : a.camDist <= b.camDist ? -1 : 1;
+
+            if (aIsPriority) {
+              const candDown = a.y + reqY <= boundsB.highBoundY;
+              const candUp = a.y - reqY >= boundsB.lowBoundY;
+              if (dirY > 0 && !candDown && candUp) dirY = -1;
+              else if (dirY < 0 && !candUp && candDown) dirY = 1;
+              else if (!candDown && !candUp) useVertical = false;
+            } else if (bIsPriority) {
+              const candUp = b.y - reqY >= boundsA.lowBoundY;
+              const candDown = b.y + reqY <= boundsA.highBoundY;
+              if (dirY > 0 && !candUp && candDown) dirY = -1;
+              else if (dirY < 0 && !candDown && candUp) dirY = 1;
+              else if (!candUp && !candDown) useVertical = false;
+            }
+
+            if (useVertical) {
+              const push = Math.min(84, overlapY * 0.94) * dirY;
               a.y -= push * weightA;
               b.y += push * weightB;
             } else {
               const dirX = dx !== 0 ? (dx > 0 ? 1 : -1) : -1;
-              const push = Math.min(44, overlapX * 0.62) * dirX;
+              const push = Math.min(68, overlapX * 0.88) * dirX;
               a.x -= push * weightA;
               b.x += push * weightB;
             }
           }
         }
       }
+
       for (let idx = 0; idx < coords.length; idx++) {
         const c = coords[idx];
         const vx = c.x - coreX;
@@ -1110,34 +1420,15 @@ export class VisorFxController {
       }
     }
 
-    // Pinpoint Uncover Check: guarantee no satellite card sits directly on top of its 3D pinpoint
-    for (const c of coords) {
-      const anchor3D = projMap.get(c.id);
-      if (!anchor3D || anchor3D.behind) continue;
-      const dxPin = c.x - anchor3D.x;
-      const dyPin = c.y - anchor3D.y;
-      if (Math.abs(dxPin) < c.halfW + 10 && Math.abs(dyPin) < c.halfH + 10) {
-        const { activeMinX, activeMaxX, lowBoundY, highBoundY } = getCardBounds(c);
+    // Final post-clamp Core sphere keep-out slide (avoids priorityCard AABB & active tether corridor)
+    const overlapsPriorityCard = (c: (typeof coords)[number]): boolean => {
+      if (!priorityCard || c.id === priorityCard.id) return false;
+      return (
+        Math.abs(c.x - priorityCard.x) < c.halfW + priorityCard.halfW + 16 &&
+        Math.abs(c.y - priorityCard.y) < c.halfH + priorityCard.halfH + 14
+      );
+    };
 
-        const rightCandidate = anchor3D.x + c.halfW + 16;
-        const leftCandidate = anchor3D.x - (c.halfW + 16);
-        if (dxPin >= 0 && rightCandidate <= activeMaxX) {
-          c.x = rightCandidate;
-        } else if (dxPin < 0 && leftCandidate >= activeMinX) {
-          c.x = leftCandidate;
-        } else if (rightCandidate <= activeMaxX) {
-          c.x = rightCandidate;
-        } else if (leftCandidate >= activeMinX) {
-          c.x = leftCandidate;
-        } else {
-          const aboveY = anchor3D.y - (c.halfH + 18);
-          const belowY = anchor3D.y + (c.halfH + 18);
-          c.y = aboveY >= lowBoundY ? aboveY : Math.min(highBoundY, belowY);
-        }
-      }
-    }
-
-    // Final post-clamp Core sphere keep-out slide (respects Pod + viewport corridor bounds)
     for (const c of coords) {
       if (!overlapsCoreKeepOut(c)) continue;
       const { activeMinX, activeMaxX, lowBoundY, highBoundY } = getCardBounds(c);
@@ -1166,28 +1457,65 @@ export class VisorFxController {
       if (candBelow <= highBoundY) {
         candidates.push({ x: c.x, y: candBelow, cost: Math.abs(candBelow - c.y) });
       }
+      if (priorityCard && c.id !== priorityCard.id) {
+        const safeAbovePri = priorityCard.y - (priorityCard.halfH + c.halfH + 16);
+        const safeBelowPri = priorityCard.y + (priorityCard.halfH + c.halfH + 16);
+        if (safeAbovePri >= lowBoundY) {
+          candidates.push({ x: c.x, y: safeAbovePri, cost: Math.abs(safeAbovePri - c.y) + 24 });
+        }
+        if (safeBelowPri <= highBoundY) {
+          candidates.push({ x: c.x, y: safeBelowPri, cost: Math.abs(safeBelowPri - c.y) + 24 });
+        }
+      }
 
-      let resolved = false;
-      candidates.sort((a, b) => a.cost - b.cost);
       for (const cand of candidates) {
         const prevX = c.x;
         const prevY = c.y;
         c.x = cand.x;
         c.y = cand.y;
-        if (!overlapsCoreKeepOut(c)) {
-          resolved = true;
-          break;
-        }
+        const coreClear = !overlapsCoreKeepOut(c);
+        const priClear = !overlapsPriorityCard(c);
+        const tetherClear = !overlapsTetherCorridor(c);
         c.x = prevX;
         c.y = prevY;
+        if (!coreClear) cand.cost += 20000;
+        if (!priClear) cand.cost += 10000;
+        if (!tetherClear) cand.cost += 6000;
       }
 
-      if (!resolved && candidates.length > 0) {
+      candidates.sort((a, b) => a.cost - b.cost);
+      if (candidates.length > 0 && candidates[0].cost < 20000) {
         c.x = candidates[0].x;
         c.y = candidates[0].y;
-      } else if (!resolved) {
+      } else {
         c.y = vy <= 0 ? lowBoundY : highBoundY;
         c.x = Math.max(activeMinX, Math.min(activeMaxX, c.x));
+      }
+    }
+
+    // Final non-priority vs priorityCard AABB + bounds guard after Core slide
+    if (priorityCard) {
+      for (const c of coords) {
+        if (c.id === priorityCard.id) continue;
+        if (overlapsPriorityCard(c)) {
+          const { activeMinX, activeMaxX, lowBoundY, highBoundY } = getCardBounds(c);
+          const reqY = priorityCard.halfH + c.halfH + 14;
+          const aboveY = priorityCard.y - reqY;
+          const belowY = priorityCard.y + reqY;
+          if (aboveY >= lowBoundY && (c.y <= priorityCard.y || belowY > highBoundY)) {
+            c.y = aboveY;
+          } else if (belowY <= highBoundY) {
+            c.y = belowY;
+          } else {
+            const reqX = priorityCard.halfW + c.halfW + 16;
+            const rightX = priorityCard.x + reqX;
+            const leftX = priorityCard.x - reqX;
+            if (rightX <= activeMaxX) c.x = rightX;
+            else if (leftX >= activeMinX) c.x = leftX;
+          }
+          c.x = Math.max(activeMinX, Math.min(activeMaxX, c.x));
+          c.y = Math.max(lowBoundY, Math.min(highBoundY, c.y));
+        }
       }
     }
 
@@ -1243,7 +1571,6 @@ export class VisorFxController {
     for (const c of coords) {
       const isBrakedNode = this.lockedBrakeNodeId === c.id;
       const isFocused = this.autoBloomNodeId === c.id || this.activePodNodeId === c.id;
-      const isRackDimmed = rackFocusId !== null && c.id !== rackFocusId && !isBrakedNode;
       c.dom.anchor.classList.toggle(
         'is-decluttered',
         podOpen && c.id !== this.activePodNodeId
@@ -1256,11 +1583,15 @@ export class VisorFxController {
       const emph = isBrakedNode || isFocused ? 1.04 : 1.0;
       const finalScale = c.dom.depthScale * emph;
       c.dom.finalScale = finalScale;
-      const occ = isFocused || isBrakedNode ? 0 : c.dom.occlusion;
-      let alpha = Math.max(0.38, 1 - occ * 0.58);
-      if (isRackDimmed && !podOpen) {
-        alpha *= 0.72;
-      }
+      const targetAlpha =
+        isFocused || isBrakedNode
+          ? 1.0
+          : rackFocusId !== null || podOpen
+            ? 0.32
+            : Math.max(0.42, 1 - c.dom.occlusion * 0.52);
+      const alphaRate = 1 - Math.exp(-10 * clampedDt);
+      c.dom.displayAlpha += (Math.max(0.32, targetAlpha) - c.dom.displayAlpha) * alphaRate;
+      const alpha = Math.max(0.32, c.dom.displayAlpha);
 
       c.dom.anchor.style.transform = `translate3d(${c.dom.x.toFixed(1)}px, ${c.dom.y.toFixed(1)}px, 0)`;
       c.dom.anchor.style.opacity = alpha.toFixed(3);
@@ -1296,8 +1627,8 @@ export class VisorFxController {
         : rackFocusId !== null
           ? isBrakedNode
             ? 0.72
-            : 0.09
-          : Math.max(0.22, alpha * 0.72);
+            : 0.14
+          : Math.max(0.24, alpha * 0.72);
 
       const isCogNode = c.dom.btn.classList.contains('is-cognition-active');
       const isOkNode =
@@ -1323,24 +1654,174 @@ export class VisorFxController {
       c.dom.cornerDot.setAttribute('opacity', leaderOpacity.toFixed(2));
     }
 
-    // 3. Glowing Energy Tether from 3D Satellite Pinpoint to Active Full Inspector Pod Edge
-    if (this.activePodNodeId && this.orbitalPodEl.classList.contains('is-open')) {
+    // 3. Laser SVG Tether Retract (~110ms) & Shoot-Out Lock-On (~190ms)
+    let targetTetherGeom: {
+      srcX: number;
+      srcY: number;
+      elbowX: number;
+      podEdgeX: number;
+      podEdgeY: number;
+    } | null = null;
+    if (podOpen && this.activePodNodeId && effectivePodRect && effectivePodRect.width > 40) {
       const node = this.nodeMap.get(this.activePodNodeId);
       const anchor3D = projMap.get(this.activePodNodeId);
-      const podRect = this.cachedPodRect;
-      if (node && podRect.width > 40) {
+      if (node) {
         const srcX = anchor3D && !anchor3D.behind ? anchor3D.x : node.x;
         const srcY = anchor3D && !anchor3D.behind ? anchor3D.y : node.y;
         const dockLeft = this.orbitalPodEl.dataset.dock === 'left';
         const podEdgeX =
-          w <= 820 ? podRect.left + podRect.width * 0.5 : dockLeft ? podRect.right : podRect.left;
+          (w <= 820
+            ? effectivePodRect.left + effectivePodRect.width * 0.5
+            : dockLeft
+              ? effectivePodRect.right
+              : effectivePodRect.left) + this.tetherPodGlideOffsetPx;
         const podEdgeY = Math.max(
-          podRect.top + 38,
-          Math.min(podRect.bottom - 38, srcY * 0.45 + (podRect.top + podRect.height * 0.42) * 0.55)
+          effectivePodRect.top + 38,
+          Math.min(
+            effectivePodRect.bottom - 38,
+            srcY * 0.45 + (effectivePodRect.top + effectivePodRect.height * 0.42) * 0.55
+          )
         );
         const elbowX = srcX + (podEdgeX - srcX) * 0.58;
-        const pathD = `M ${srcX.toFixed(1)} ${srcY.toFixed(1)} L ${elbowX.toFixed(1)} ${podEdgeY.toFixed(1)} L ${podEdgeX.toFixed(1)} ${podEdgeY.toFixed(1)}`;
+        targetTetherGeom = { srcX, srcY, elbowX, podEdgeX, podEdgeY };
+      }
+    }
 
+    const clearLaserDashStyles = () => {
+      this.tetherPodPath.classList.remove('is-laser-draw');
+      this.tetherPodPath.style.strokeDasharray = '';
+      this.tetherPodPath.style.strokeDashoffset = '';
+      this.tetherPodGlowPath.style.strokeDasharray = '';
+      this.tetherPodGlowPath.style.strokeDashoffset = '';
+    };
+
+    const hideTetherAll = () => {
+      clearLaserDashStyles();
+      this.tetherPodGlowPath.setAttribute('opacity', '0');
+      this.tetherPodPath.setAttribute('opacity', '0');
+      this.tetherPodDot.setAttribute('opacity', '0');
+      this.tetherPodEndDot.setAttribute('opacity', '0');
+    };
+
+    if (this.tetherPhase === 'HIDDEN' && targetTetherGeom) {
+      this.tetherPhase = 'SHOOTING';
+      this.tetherPhaseElapsed = 0;
+    }
+
+    if (this.tetherPhase === 'RETRACTING') {
+      if (!this.lastTetherGeom.valid) {
+        this.tetherPhase = targetTetherGeom ? 'SHOOTING' : 'HIDDEN';
+        this.tetherPhaseElapsed = 0;
+      } else {
+        this.tetherPhaseElapsed += clampedDt;
+        const u = Math.min(1, this.tetherPhaseElapsed / 0.11);
+        const g = this.lastTetherGeom;
+        const seg1 = Math.hypot(g.elbowX - g.srcX, g.podEdgeY - g.srcY);
+        const seg2 = Math.abs(g.podEdgeX - g.elbowX);
+        const totalLen = Math.max(1, seg1 + seg2);
+        const easeOut = 1 - Math.pow(1 - u, 2);
+        const pathD = `M ${g.srcX.toFixed(1)} ${g.srcY.toFixed(1)} L ${g.elbowX.toFixed(1)} ${g.podEdgeY.toFixed(1)} L ${g.podEdgeX.toFixed(1)} ${g.podEdgeY.toFixed(1)}`;
+        const dashArray = `${totalLen.toFixed(1)} ${totalLen.toFixed(1)}`;
+        const dashOffset = `${(-totalLen * easeOut).toFixed(1)}`;
+
+        this.tetherPodPath.classList.add('is-laser-draw');
+        this.tetherPodGlowPath.setAttribute('d', pathD);
+        this.tetherPodPath.setAttribute('d', pathD);
+        this.tetherPodPath.style.strokeDasharray = dashArray;
+        this.tetherPodPath.style.strokeDashoffset = dashOffset;
+        this.tetherPodGlowPath.style.strokeDasharray = dashArray;
+        this.tetherPodGlowPath.style.strokeDashoffset = dashOffset;
+
+        this.tetherPodDot.setAttribute('cx', g.srcX.toFixed(1));
+        this.tetherPodDot.setAttribute('cy', g.srcY.toFixed(1));
+        this.tetherPodEndDot.setAttribute('cx', g.podEdgeX.toFixed(1));
+        this.tetherPodEndDot.setAttribute('cy', g.podEdgeY.toFixed(1));
+
+        const fade = Math.max(0, 1 - u);
+        this.tetherPodGlowPath.setAttribute('opacity', (0.85 * fade).toFixed(2));
+        this.tetherPodPath.setAttribute('opacity', Math.max(0.15, fade).toFixed(2));
+        this.tetherPodDot.setAttribute('opacity', fade.toFixed(2));
+        this.tetherPodEndDot.setAttribute('opacity', (fade * 0.65).toFixed(2));
+
+        if (u >= 1) {
+          if (
+            this.tetherPendingLockNode &&
+            !this.tetherWaitForAnchor &&
+            targetTetherGeom &&
+            this.activePodNodeId === this.tetherPendingLockNode
+          ) {
+            this.tetherPhase = 'SHOOTING';
+            this.tetherPhaseElapsed = 0;
+            this.tetherPendingLockNode = null;
+          } else {
+            this.tetherPhase = 'HIDDEN';
+            hideTetherAll();
+          }
+        }
+      }
+    }
+
+    if (this.tetherPhase === 'SHOOTING') {
+      if (!targetTetherGeom) {
+        this.tetherPhase = 'HIDDEN';
+        hideTetherAll();
+      } else {
+        this.lastTetherGeom = { ...targetTetherGeom, valid: true };
+        this.tetherPhaseElapsed += clampedDt;
+        const u = Math.min(1, this.tetherPhaseElapsed / 0.19);
+        const easeOutCubic = 1 - Math.pow(1 - u, 3);
+        const { srcX, srcY, elbowX, podEdgeX, podEdgeY } = targetTetherGeom;
+        const seg1 = Math.hypot(elbowX - srcX, podEdgeY - srcY);
+        const seg2 = Math.abs(podEdgeX - elbowX);
+        const totalLen = Math.max(1, seg1 + seg2);
+        const pathD = `M ${srcX.toFixed(1)} ${srcY.toFixed(1)} L ${elbowX.toFixed(1)} ${podEdgeY.toFixed(1)} L ${podEdgeX.toFixed(1)} ${podEdgeY.toFixed(1)}`;
+        const dashArray = `${totalLen.toFixed(1)} ${totalLen.toFixed(1)}`;
+        const dashOffset = `${(totalLen * (1 - easeOutCubic)).toFixed(1)}`;
+
+        const tipDist = totalLen * easeOutCubic;
+        let tipX = podEdgeX;
+        let tipY = podEdgeY;
+        if (tipDist <= seg1 && seg1 > 0.5) {
+          const t1 = tipDist / seg1;
+          tipX = srcX + (elbowX - srcX) * t1;
+          tipY = srcY + (podEdgeY - srcY) * t1;
+        } else if (seg2 > 0.5) {
+          const t2 = Math.min(1, (tipDist - seg1) / seg2);
+          tipX = elbowX + (podEdgeX - elbowX) * t2;
+          tipY = podEdgeY;
+        }
+
+        this.tetherPodPath.classList.add('is-laser-draw');
+        this.tetherPodGlowPath.setAttribute('d', pathD);
+        this.tetherPodPath.setAttribute('d', pathD);
+        this.tetherPodPath.style.strokeDasharray = dashArray;
+        this.tetherPodPath.style.strokeDashoffset = dashOffset;
+        this.tetherPodGlowPath.style.strokeDasharray = dashArray;
+        this.tetherPodGlowPath.style.strokeDashoffset = dashOffset;
+        this.tetherPodDot.setAttribute('cx', srcX.toFixed(1));
+        this.tetherPodDot.setAttribute('cy', srcY.toFixed(1));
+        this.tetherPodEndDot.setAttribute('cx', tipX.toFixed(1));
+        this.tetherPodEndDot.setAttribute('cy', tipY.toFixed(1));
+
+        this.tetherPodGlowPath.setAttribute('opacity', '0.95');
+        this.tetherPodPath.setAttribute('opacity', '1');
+        this.tetherPodDot.setAttribute('opacity', '1');
+        this.tetherPodEndDot.setAttribute('opacity', '1');
+
+        if (u >= 1) {
+          this.tetherPhase = 'LOCKED';
+          clearLaserDashStyles();
+        }
+      }
+    } else if (this.tetherPhase === 'LOCKED') {
+      if (!targetTetherGeom) {
+        this.tetherPhase = 'HIDDEN';
+        hideTetherAll();
+      } else {
+        this.lastTetherGeom = { ...targetTetherGeom, valid: true };
+        clearLaserDashStyles();
+        const { srcX, srcY, elbowX, podEdgeX, podEdgeY } = targetTetherGeom;
+        const pathD = `M ${srcX.toFixed(1)} ${srcY.toFixed(1)} L ${elbowX.toFixed(1)} ${podEdgeY.toFixed(1)} L ${podEdgeX.toFixed(1)} ${podEdgeY.toFixed(1)}`;
         this.tetherPodGlowPath.setAttribute('d', pathD);
         this.tetherPodPath.setAttribute('d', pathD);
         this.tetherPodDot.setAttribute('cx', srcX.toFixed(1));
@@ -1353,11 +1834,8 @@ export class VisorFxController {
         this.tetherPodDot.setAttribute('opacity', '1');
         this.tetherPodEndDot.setAttribute('opacity', '1');
       }
-    } else {
-      this.tetherPodGlowPath.setAttribute('opacity', '0');
-      this.tetherPodPath.setAttribute('opacity', '0');
-      this.tetherPodDot.setAttribute('opacity', '0');
-      this.tetherPodEndDot.setAttribute('opacity', '0');
+    } else if (this.tetherPhase === 'HIDDEN') {
+      hideTetherAll();
     }
 
     // 4. Unified 2D FX Overlay Canvas (Sparks & 360° Radar Sonar Pings)
