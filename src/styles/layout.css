@@ -507,15 +507,18 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   left: 0;
   right: auto;
   bottom: auto;
-  width: clamp(340px, 43vw, 640px);
+  width: clamp(336px, 37vw, 548px);
   height: 280px;
   min-height: 244px;
   max-height: clamp(260px, 56vh, calc(100vh - 220px));
   padding: 10px 14px;
   display: flex;
   flex-direction: column;
-  background: #070b10;
+  background: var(--bg-pod, rgba(4, 8, 14, 0.96));
   border: 1px solid rgba(var(--accent-primary-rgb), 0.34);
+  box-shadow:
+    0 20px 52px rgba(0, 0, 0, 0.88),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.03);
   perspective: 1100px;
   pointer-events: none;
   opacity: 0;

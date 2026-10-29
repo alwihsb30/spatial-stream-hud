@@ -186,11 +186,7 @@ export class CinematicDirector {
     this.recomputeGear();
   }
 
-  private resolveNodeZone(nodeId: OrbitalNodeId, requested?: PodZone): PodZone {
-    if (nodeId === 'TELEMETRY') return 'right-upper';
-    if (nodeId === 'ARTIFACT_BAY') {
-      return requested && requested.startsWith('right') ? requested : 'right-lower';
-    }
+  private resolveNodeZone(_nodeId: OrbitalNodeId, requested?: PodZone): PodZone {
     return requested ?? this.pickNextSafeZone();
   }
 

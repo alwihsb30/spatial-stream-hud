@@ -334,9 +334,8 @@ export class ReadoutView {
   private shellAnimElapsedSec = 0;
   private sweepWaitElapsedSec = 0;
   private sweepMode: 'CROSS_SIDE' | 'FROM_STANDBY' = 'CROSS_SIDE';
-  private sweepStartedBehind = false;
   private shellCurrentAlpha = 0;
-  private podUnfoldScale = 0.58;
+  private podUnfoldScale = 0.86;
   private podCurrentTiltDeg = 0;
   private podSpringX = 0;
   private podSpringY = 84;
@@ -492,7 +491,7 @@ export class ReadoutView {
     if (viewportW <= 820) {
       return Math.max(200, viewportW - 28);
     }
-    return Math.min(640, Math.max(340, Math.round(viewportW * 0.43)));
+    return Math.min(548, Math.max(336, Math.round(viewportW * 0.37)));
   }
 
   private computePodMaxHeightPx(): number {
@@ -1351,15 +1350,7 @@ export class ReadoutView {
     opts: { source?: 'manual' | 'director'; zone?: PodZone } = {}
   ): void {
     const source = opts.source ?? 'manual';
-    const requestedZone = opts.zone ?? this.getDefaultZoneForNode(nodeId);
-    const zone: PodZone =
-      nodeId === 'TELEMETRY'
-        ? 'right-upper'
-        : nodeId === 'ARTIFACT_BAY'
-          ? requestedZone.startsWith('right')
-            ? requestedZone
-            : 'right-lower'
-          : requestedZone;
+    const zone: PodZone = opts.zone ?? this.getDefaultZoneForNode(nodeId);
     const dockSide: 'left' | 'right' = zone.startsWith('left') ? 'left' : 'right';
     const curDock = (this.podEl.dataset.dock as 'left' | 'right' | undefined) ?? dockSide;
     const isDesktop = window.innerWidth > 820;
@@ -1367,43 +1358,29 @@ export class ReadoutView {
     this.podInteractionHoldSec = 0;
 
     if (this.shellAnimState === 'CROSS_OUT' || this.shellAnimState === 'SWEEP_WAIT') {
-      if (curDock !== dockSide && isDesktop) {
-        this.openNodeId = nodeId;
-        this.activePodZone = zone;
-        this.pendingStageMount = { nodeId, zone, dockSide, source };
-        this.renderTimelineNodes();
-        this.callbacks.onPodStateChange(nodeId, dockSide, zone, source);
-        if (this.shellAnimState === 'SWEEP_WAIT') {
-          this.podEl.classList.add('is-height-snap', 'is-sweeping');
-          this.mountPodStageDomAndContent(nodeId, zone, dockSide, source);
-          this.updatePodHeightDeterministically({ allowShrink: true, forceWhileTransit: true });
-          this.sweepMode = 'CROSS_SIDE';
-          this.sweepStartedBehind = true;
-          this.sweepWaitElapsedSec = 0;
-        } else {
-          this.callbacks.onPodTetherSync?.('retract-only', nodeId);
-        }
-        return;
-      }
+      const samePendingTarget =
+        this.pendingStageMount?.nodeId === nodeId && this.pendingStageMount?.dockSide === dockSide;
+      this.openNodeId = nodeId;
+      this.activePodZone = zone;
+      this.pendingStageMount = { nodeId, zone, dockSide, source };
+      document.querySelectorAll<HTMLButtonElement>('[data-pod-switch]').forEach((btn) => {
+        btn.classList.toggle('is-active', btn.dataset.podSwitch === nodeId);
+      });
+      this.renderTimelineNodes();
+
       if (this.shellAnimState === 'SWEEP_WAIT') {
-        this.openNodeId = nodeId;
-        this.activePodZone = zone;
-        this.pendingStageMount = { nodeId, zone, dockSide, source };
         this.podEl.classList.add('is-height-snap', 'is-sweeping');
         this.mountPodStageDomAndContent(nodeId, zone, dockSide, source);
         this.updatePodHeightDeterministically({ allowShrink: true, forceWhileTransit: true });
+        if (!samePendingTarget) {
+          this.sweepMode = curDock !== dockSide ? 'CROSS_SIDE' : 'FROM_STANDBY';
+          this.sweepWaitElapsedSec = 0;
+        }
         this.callbacks.onPodStateChange(nodeId, dockSide, zone, source);
-        return;
+      } else {
+        this.callbacks.onPodStateChange(nodeId, dockSide, zone, source);
+        this.callbacks.onPodTetherSync?.('retract-only', nodeId);
       }
-      this.podEl.classList.remove('is-shell-exiting', 'is-sweeping');
-      this.mountPodStageDomAndContent(nodeId, zone, dockSide, source);
-      this.updatePodHeightDeterministically({ allowShrink: true, forceWhileTransit: true });
-      this.pendingStageMount = null;
-      this.callbacks.onPodStateChange(nodeId, dockSide, zone, source);
-      this.callbacks.onPodTetherSync?.('lock-now', nodeId, 0);
-      this.triggerBracketLockPulse();
-      this.shellAnimState = 'ENTERING';
-      this.shellAnimElapsedSec = Math.max(0.035, this.shellCurrentAlpha * 0.26);
       return;
     }
 
@@ -1411,9 +1388,14 @@ export class ReadoutView {
       this.podEl.classList.contains('is-open') &&
       this.shellAnimState !== 'CLOSED' &&
       this.shellAnimState !== 'CLOSING';
+    const sameNodeVisible =
+      shellIsVisible &&
+      this.openNodeId === nodeId &&
+      this.displayedPaneId === nodeId &&
+      this.pendingStageMount === null;
 
-    // Case A: Same-Side Switch (100% locked opaque outer shell, 2D spring physical glide + cross-fade inner body)
-    if (shellIsVisible && (curDock === dockSide || !isDesktop)) {
+    // Case A: Same-node in-place update or mobile body cross-fade
+    if (shellIsVisible && ((sameNodeVisible && curDock === dockSide) || !isDesktop)) {
       const needsBodySwap =
         this.displayedPaneId !== nodeId ||
         this.pendingStageMount !== null ||
@@ -1455,8 +1437,8 @@ export class ReadoutView {
       return;
     }
 
-    // Case B: Cross-Side Switch (Beat 1: 200ms pull-in -> Beat 2: visible sweep wait -> Beat 3: 260ms anchor unfold)
-    if (shellIsVisible && curDock !== dockSide && isDesktop) {
+    // Case B: Desktop Node/Side Switch (Beat 1: 160ms fold + retract -> Beat 2: flight wait -> Beat 3: arrival unfold)
+    if (shellIsVisible && isDesktop) {
       this.resetBodyAnimationImmediate();
       this.sameSideGlideTimerSec = 0;
       this.lastClosingNodeId = this.displayedPaneId ?? this.openNodeId;
@@ -1464,7 +1446,6 @@ export class ReadoutView {
       this.activePodZone = zone;
       this.pendingStageMount = { nodeId, zone, dockSide, source };
       this.sweepMode = 'CROSS_SIDE';
-      this.sweepStartedBehind = true;
       kineticText.setActivePhase('__POD_TRANSIT__');
       document.querySelectorAll<HTMLButtonElement>('[data-pod-switch]').forEach((btn) => {
         btn.classList.toggle('is-active', btn.dataset.podSwitch === nodeId);
@@ -1483,7 +1464,7 @@ export class ReadoutView {
       return;
     }
 
-    // Case C: Opening from CLOSED or CLOSING (Beat 2 sweep if behind Core -> Beat 3 tether shoot + 260ms anchor-origin unfold)
+    // Case C: Opening from CLOSED or CLOSING (flight wait -> tether shoot + arrival unfold)
     this.resetBodyAnimationImmediate();
     this.pendingStageMount = null;
     this.lastClosingNodeId = null;
@@ -1500,12 +1481,11 @@ export class ReadoutView {
     kineticText.setActivePhase('__POD_TRANSIT__');
 
     this.sweepMode = 'FROM_STANDBY';
-    this.sweepStartedBehind = false;
     this.shellAnimState = 'SWEEP_WAIT';
     this.sweepWaitElapsedSec = 0;
     this.shellAnimElapsedSec = 0;
     this.shellCurrentAlpha = 0;
-    this.podUnfoldScale = 0.58;
+    this.podUnfoldScale = 0.86;
     this.podEl.style.opacity = '0';
 
     this.callbacks.onPodStateChange(nodeId, dockSide, zone, source);
@@ -1641,7 +1621,7 @@ export class ReadoutView {
       this.lastClosingNodeId = null;
       this.shellAnimState = 'CLOSED';
       this.shellCurrentAlpha = 0;
-      this.podUnfoldScale = 0.58;
+      this.podUnfoldScale = 0.86;
       this.podSpringInitialized = false;
       this.podVelX.value = 0;
       this.podVelY.value = 0;
@@ -4006,33 +3986,24 @@ export class ReadoutView {
     nodeId: OrbitalNodeId | null,
     projection: CoreProjectionSnapshot,
     dockSide: 'left' | 'right',
-    isExiting = false
+    _isExiting = false
   ): { x: number; y: number } {
     const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
     if (nodeId) {
       const callout = projection.callouts.find((c) => c.id === nodeId);
-      const onDockSide =
-        w <= 820 ||
-        (callout
-          ? dockSide === 'right'
-            ? callout.x > projection.coreX + 14
-            : callout.x < projection.coreX - 14
-          : false);
-      if (callout && !callout.behind && (isExiting || (!callout.behindCore && onDockSide))) {
+      if (callout && !callout.behind) {
         return { x: callout.x, y: callout.y };
-      }
-      if (!isExiting && nodeId === this.openNodeId && projection.dockTargetActive) {
-        return { x: projection.dockTargetX, y: projection.dockTargetY };
       }
     }
     return {
-      x: dockSide === 'right' ? projection.coreX + 160 : projection.coreX - 160,
-      y: projection.coreY
+      x: dockSide === 'left' ? w * 0.73 : w * 0.27,
+      y: h * 0.5
     };
   }
 
   private computeTargetPodOrigin(
-    anchorX: number,
+    _anchorX: number,
     anchorY: number,
     podW: number,
     podH: number,
@@ -4054,12 +4025,10 @@ export class ReadoutView {
       rawX = 14;
       rawY = anchorY + 24;
     } else {
-      const tetherGap = 36;
-      rawX =
-        dockSide === 'right'
-          ? Math.max(anchorX + tetherGap, w * 0.44)
-          : Math.min(anchorX - tetherGap - podW, w * 0.56 - podW);
-      rawY = anchorY - podH * 0.46;
+      const outerMargin = Math.max(20, Math.min(36, Math.round(w * 0.022)));
+      rawX = dockSide === 'left' ? outerMargin : w - outerMargin - podW;
+      const bandBias = this.activePodZone.endsWith('upper') ? -26 : 26;
+      rawY = anchorY - podH * 0.48 + bandBias;
     }
     return {
       x: softClamp(rawX, minX, maxX, 24),
@@ -4163,11 +4132,11 @@ export class ReadoutView {
 
     if (this.shellAnimState === 'CROSS_OUT') {
       this.shellAnimElapsedSec += clampedDt;
-      const u = Math.min(1, this.shellAnimElapsedSec / 0.20);
+      const u = Math.min(1, this.shellAnimElapsedSec / 0.16);
       const easeIn = Math.pow(u, 1.85);
       pullInFactor = easeIn;
       this.shellCurrentAlpha = Math.max(0, 1 - Math.pow(u, 1.35));
-      this.podUnfoldScale = 1 - 0.42 * easeIn;
+      this.podUnfoldScale = 1 - 0.14 * easeIn;
 
       if (u >= 1) {
         const next = this.pendingStageMount;
@@ -4178,11 +4147,10 @@ export class ReadoutView {
           this.updatePodHeightDeterministically({ allowShrink: true, forceWhileTransit: true });
           kineticText.setActivePhase('__POD_TRANSIT__');
           this.sweepMode = 'CROSS_SIDE';
-          this.sweepStartedBehind = true;
           this.shellAnimState = 'SWEEP_WAIT';
           this.sweepWaitElapsedSec = 0;
           this.shellCurrentAlpha = 0;
-          this.podUnfoldScale = 0.58;
+          this.podUnfoldScale = 0.86;
           pullInFactor = 0;
         } else {
           this.settleShellToSteady();
@@ -4194,24 +4162,18 @@ export class ReadoutView {
       (this.podEl.dataset.dock as 'left' | 'right' | undefined) ?? dockSide;
 
     if (this.shellAnimState === 'SWEEP_WAIT') {
-      const prevElapsed = this.sweepWaitElapsedSec;
       this.sweepWaitElapsedSec += clampedDt;
       const nextId = this.pendingStageMount?.nodeId ?? this.openNodeId;
       const nextAnchor = nextId ? projection.callouts.find((c) => c.id === nextId) : null;
-      const sweptIntoArc =
+      const cameraArrived =
         w <= 820 ||
-        (projection.dockTargetInFrontArc &&
+        (projection.cameraSettled &&
           Boolean(nextAnchor && !nextAnchor.behind && !nextAnchor.behindCore));
 
-      if (this.sweepMode === 'FROM_STANDBY' && prevElapsed === 0) {
-        this.sweepStartedBehind = !sweptIntoArc;
-      }
-
-      const minBeatSec =
-        this.sweepMode === 'CROSS_SIDE' ? 0.24 : this.sweepStartedBehind ? 0.24 : 0;
+      const minBeatSec = this.sweepMode === 'CROSS_SIDE' ? 0.14 : 0.06;
       const readyToUnfold =
-        (sweptIntoArc && this.sweepWaitElapsedSec >= minBeatSec) ||
-        this.sweepWaitElapsedSec >= 0.85;
+        (cameraArrived && this.sweepWaitElapsedSec >= minBeatSec) ||
+        this.sweepWaitElapsedSec >= 1.05;
 
       if (readyToUnfold) {
         this.pendingStageMount = null;
@@ -4241,7 +4203,7 @@ export class ReadoutView {
         this.shellAnimState = 'ENTERING';
         this.shellAnimElapsedSec = 0;
         this.shellCurrentAlpha = 0;
-        this.podUnfoldScale = 0.58;
+        this.podUnfoldScale = 0.86;
         unfoldPushFactor = 1;
         this.callbacks.onPodTetherSync?.('lock-now', nextId ?? null, 0);
         this.triggerBracketLockPulse();
@@ -4254,7 +4216,7 @@ export class ReadoutView {
           visible: false,
           tetherActive: false,
           nodeId: this.openNodeId,
-          mergedNodeId: null,
+          mergedNodeId: this.openNodeId,
           dockSide: updatedDockSide,
           rect: { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 },
           tetherEdgeX: 0,
@@ -4323,12 +4285,12 @@ export class ReadoutView {
         this.podEl.classList.remove('is-height-snap');
       }
       this.shellAnimElapsedSec += clampedDt;
-      const leadSec = 0.035;
-      const unfoldU = Math.max(0, Math.min(1, (this.shellAnimElapsedSec - leadSec) / 0.26));
+      const leadSec = 0.06;
+      const unfoldU = Math.max(0, Math.min(1, (this.shellAnimElapsedSec - leadSec) / 0.22));
       const easeOut = 1 - Math.pow(1 - unfoldU, 3);
       unfoldPushFactor = 1 - easeOut;
       this.shellCurrentAlpha = unfoldU <= 0 ? 0 : Math.min(1, Math.pow(unfoldU, 0.78));
-      this.podUnfoldScale = 0.58 + 0.42 * easeOut;
+      this.podUnfoldScale = 0.86 + 0.14 * easeOut;
 
       if (unfoldU >= 1) {
         unfoldPushFactor = 0;
@@ -4336,18 +4298,18 @@ export class ReadoutView {
       }
     } else if (this.shellAnimState === 'CLOSING') {
       this.shellAnimElapsedSec += clampedDt;
-      const u = Math.min(1, this.shellAnimElapsedSec / 0.20);
+      const u = Math.min(1, this.shellAnimElapsedSec / 0.16);
       const easeIn = Math.pow(u, 1.85);
       pullInFactor = easeIn;
       this.shellCurrentAlpha = Math.max(0, 1 - Math.pow(u, 1.35));
-      this.podUnfoldScale = 1 - 0.42 * easeIn;
+      this.podUnfoldScale = 1 - 0.14 * easeIn;
 
       if (u >= 1) {
         this.displayedPaneId = null;
         this.lastClosingNodeId = null;
         this.shellAnimState = 'CLOSED';
         this.shellCurrentAlpha = 0;
-        this.podUnfoldScale = 0.58;
+        this.podUnfoldScale = 0.86;
         this.podSpringInitialized = false;
         this.podVelX.value = 0;
         this.podVelY.value = 0;
@@ -4397,18 +4359,11 @@ export class ReadoutView {
     const originY = Math.max(38, Math.min(activePodH - 38, anchor.y - this.podSpringY));
 
     let pullShiftX = 0;
-    let pullShiftY = 0;
-    if (pullInFactor > 0.001) {
-      const dotOffsetX = anchor.x - (this.podSpringX + originX);
-      const dotOffsetY = anchor.y - (this.podSpringY + originY);
-      pullShiftX = dotOffsetX * pullInFactor;
-      pullShiftY = dotOffsetY * pullInFactor;
-    } else if (unfoldPushFactor > 0.001) {
-      const tipGap = w <= 820 ? 0 : updatedDockSide === 'right' ? 8 : -8;
-      const startOffsetX = anchor.x + tipGap - (this.podSpringX + originX);
-      const startOffsetY = (anchor.y - (this.podSpringY + originY)) * 0.75;
-      pullShiftX = startOffsetX * unfoldPushFactor;
-      pullShiftY = startOffsetY * unfoldPushFactor;
+    const pullShiftY = 0;
+    if (pullInFactor > 0.001 || unfoldPushFactor > 0.001) {
+      const edgeSign = updatedDockSide === 'left' ? 1 : -1;
+      const shiftFactor = pullInFactor > 0.001 ? pullInFactor : unfoldPushFactor;
+      pullShiftX = edgeSign * 22 * shiftFactor;
     }
 
     const settledPaused =
@@ -4437,11 +4392,8 @@ export class ReadoutView {
     const effTop = renderY + originY * (1 - this.podUnfoldScale);
 
     const tetherActive = this.shellAnimState === 'ENTERING' || this.shellAnimState === 'OPEN_STEADY';
-    const mergedNodeId: OrbitalNodeId | null = tetherActive
-      ? this.openNodeId
-      : isExitingState
-        ? this.lastClosingNodeId
-        : null;
+    const mergedNodeId: OrbitalNodeId | null =
+      this.openNodeId ?? (isExitingState ? this.lastClosingNodeId : null);
 
     return {
       open: Boolean(this.openNodeId) && this.shellAnimState !== 'CLOSING',
