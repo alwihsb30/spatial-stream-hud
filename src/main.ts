@@ -389,6 +389,7 @@ class AegisApp {
       onPodTetherSync: (event, nodeId, glideOffsetPx) => {
         this.visorFx.syncTetherChoreography(event, nodeId, glideOffsetPx);
       },
+      isPodTetherLocked: (nodeId) => this.visorFx.isTetherLockedFor(nodeId),
       onTurnProjected: (turn) => {
         this.syncTelemetryFromTurn(turn);
       },

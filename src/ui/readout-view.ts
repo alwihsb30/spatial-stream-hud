@@ -38,6 +38,7 @@ export interface ReadoutCallbacks {
     nodeId: OrbitalNodeId | null,
     glideOffsetPx?: number
   ) => void;
+  isPodTetherLocked?: (nodeId: OrbitalNodeId | null) => boolean;
   onPodGlideOffset?: (offsetPx: number) => void;
   onTurnProjected?: (turn: TurnRecord) => void;
   onCognitionStageBeat?: (stageLabel: string, stageCount: number) => void;
@@ -68,6 +69,14 @@ export interface PodSpatialSnapshot {
   mergedNodeId: OrbitalNodeId | null;
   dockSide: 'left' | 'right';
   rect: {
+    left: number;
+    right: number;
+    top: number;
+    bottom: number;
+    width: number;
+    height: number;
+  };
+  corridorRect: {
     left: number;
     right: number;
     top: number;
@@ -330,12 +339,17 @@ export class ReadoutView {
     | 'ENTERING'
     | 'CROSS_OUT'
     | 'SWEEP_WAIT'
+    | 'TETHER_SHOOT'
     | 'CLOSING' = 'CLOSED';
   private shellAnimElapsedSec = 0;
   private sweepWaitElapsedSec = 0;
   private sweepMode: 'CROSS_SIDE' | 'FROM_STANDBY' = 'CROSS_SIDE';
   private shellCurrentAlpha = 0;
-  private podUnfoldScale = 0.86;
+  private podScaleX = 0.12;
+  private podScaleY = 0.80;
+  private exitStartScaleX = 1;
+  private exitStartScaleY = 1;
+  private exitStartAlpha = 1;
   private podCurrentTiltDeg = 0;
   private podSpringX = 0;
   private podSpringY = 84;
@@ -669,7 +683,8 @@ export class ReadoutView {
   private settleShellToSteady(): void {
     this.shellAnimState = 'OPEN_STEADY';
     this.shellCurrentAlpha = 1;
-    this.podUnfoldScale = 1;
+    this.podScaleX = 1;
+    this.podScaleY = 1;
     this.podEl.classList.remove('is-height-snap', 'is-shell-exiting', 'is-sweeping');
     this.callbacks.onPodGlideOffset?.(0);
   }
@@ -1357,9 +1372,28 @@ export class ReadoutView {
 
     this.podInteractionHoldSec = 0;
 
-    if (this.shellAnimState === 'CROSS_OUT' || this.shellAnimState === 'SWEEP_WAIT') {
+    if (
+      this.shellAnimState === 'TETHER_SHOOT' &&
+      this.openNodeId === nodeId &&
+      curDock === dockSide &&
+      this.pendingStageMount === null
+    ) {
+      this.activePodZone = zone;
+      this.podEl.dataset.zone = zone;
+      this.mountStageContentForOpen(nodeId, false);
+      this.callbacks.onPodStateChange(nodeId, dockSide, zone, source);
+      this.updatePodHeightDeterministically({ allowShrink: false });
+      return;
+    }
+
+    if (
+      this.shellAnimState === 'CROSS_OUT' ||
+      this.shellAnimState === 'SWEEP_WAIT' ||
+      this.shellAnimState === 'TETHER_SHOOT'
+    ) {
       const samePendingTarget =
-        this.pendingStageMount?.nodeId === nodeId && this.pendingStageMount?.dockSide === dockSide;
+        (this.pendingStageMount?.nodeId ?? this.openNodeId) === nodeId &&
+        (this.pendingStageMount?.dockSide ?? curDock) === dockSide;
       this.openNodeId = nodeId;
       this.activePodZone = zone;
       this.pendingStageMount = { nodeId, zone, dockSide, source };
@@ -1368,13 +1402,19 @@ export class ReadoutView {
       });
       this.renderTimelineNodes();
 
-      if (this.shellAnimState === 'SWEEP_WAIT') {
+      if (this.shellAnimState === 'SWEEP_WAIT' || this.shellAnimState === 'TETHER_SHOOT') {
         this.podEl.classList.add('is-height-snap', 'is-sweeping');
         this.mountPodStageDomAndContent(nodeId, zone, dockSide, source);
         this.updatePodHeightDeterministically({ allowShrink: true, forceWhileTransit: true });
-        if (!samePendingTarget) {
+        if (!samePendingTarget || this.shellAnimState === 'TETHER_SHOOT') {
           this.sweepMode = curDock !== dockSide ? 'CROSS_SIDE' : 'FROM_STANDBY';
+          this.shellAnimState = 'SWEEP_WAIT';
           this.sweepWaitElapsedSec = 0;
+          this.shellCurrentAlpha = 0;
+          this.podScaleX = 0.12;
+          this.podScaleY = 0.80;
+          this.podEl.style.opacity = '0';
+          this.callbacks.onPodTetherSync?.('retract-only', nodeId);
         }
         this.callbacks.onPodStateChange(nodeId, dockSide, zone, source);
       } else {
@@ -1456,11 +1496,12 @@ export class ReadoutView {
 
       this.podEl.classList.add('is-shell-exiting');
       this.podEl.classList.remove('is-height-snap', 'is-sweeping');
+      this.exitStartScaleX = this.podScaleX;
+      this.exitStartScaleY = this.podScaleY;
+      this.exitStartAlpha = Math.max(0.05, this.shellCurrentAlpha);
       this.shellAnimState = 'CROSS_OUT';
       this.shellAnimElapsedSec = 0;
       this.sweepWaitElapsedSec = 0;
-      this.shellCurrentAlpha = 1;
-      this.podUnfoldScale = 1;
       return;
     }
 
@@ -1485,7 +1526,8 @@ export class ReadoutView {
     this.sweepWaitElapsedSec = 0;
     this.shellAnimElapsedSec = 0;
     this.shellCurrentAlpha = 0;
-    this.podUnfoldScale = 0.86;
+    this.podScaleX = 0.12;
+    this.podScaleY = 0.80;
     this.podEl.style.opacity = '0';
 
     this.callbacks.onPodStateChange(nodeId, dockSide, zone, source);
@@ -1515,7 +1557,13 @@ export class ReadoutView {
       btn.classList.toggle('is-active', btn.dataset.podSwitch === nodeId);
     });
 
-    kineticText.setActivePhase(this.turnPresentationActive ? nodeId : null);
+    const shellInTransit =
+      this.shellAnimState === 'CROSS_OUT' ||
+      this.shellAnimState === 'SWEEP_WAIT' ||
+      this.shellAnimState === 'TETHER_SHOOT';
+    kineticText.setActivePhase(
+      shellInTransit ? '__POD_TRANSIT__' : this.turnPresentationActive ? nodeId : null
+    );
     this.setTelemetryValueDirect(this.podNodeTagEl, POD_HEADERS[nodeId]);
     const badgeStr =
       nodeId === 'COGNITION' && this.turnPresentationActive
@@ -1616,12 +1664,18 @@ export class ReadoutView {
     this.callbacks.onPodStateChange(null, 'right', this.activePodZone, source);
     this.callbacks.onPodTetherSync?.('retract-only', null);
 
-    if (opts.immediate || this.shellAnimState === 'CLOSED' || this.shellAnimState === 'SWEEP_WAIT') {
+    if (
+      opts.immediate ||
+      this.shellAnimState === 'CLOSED' ||
+      this.shellAnimState === 'SWEEP_WAIT' ||
+      this.shellAnimState === 'TETHER_SHOOT'
+    ) {
       this.displayedPaneId = null;
       this.lastClosingNodeId = null;
       this.shellAnimState = 'CLOSED';
       this.shellCurrentAlpha = 0;
-      this.podUnfoldScale = 0.86;
+      this.podScaleX = 0.12;
+      this.podScaleY = 0.80;
       this.podSpringInitialized = false;
       this.podVelX.value = 0;
       this.podVelY.value = 0;
@@ -1635,6 +1689,9 @@ export class ReadoutView {
 
     this.podEl.classList.add('is-shell-exiting');
     this.podEl.classList.remove('is-height-snap', 'is-sweeping');
+    this.exitStartScaleX = this.podScaleX;
+    this.exitStartScaleY = this.podScaleY;
+    this.exitStartAlpha = Math.max(0.05, this.shellCurrentAlpha);
     this.shellAnimState = 'CLOSING';
     this.shellAnimElapsedSec = 0;
   }
@@ -1745,7 +1802,8 @@ export class ReadoutView {
     if (
       this.pendingStageMount !== null ||
       this.shellAnimState === 'CROSS_OUT' ||
-      this.shellAnimState === 'SWEEP_WAIT'
+      this.shellAnimState === 'SWEEP_WAIT' ||
+      this.shellAnimState === 'TETHER_SHOOT'
     ) {
       return false;
     }
@@ -4110,6 +4168,7 @@ export class ReadoutView {
         mergedNodeId: null,
         dockSide: 'right',
         rect: { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 },
+        corridorRect: { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 },
         tetherEdgeX: 0,
         tetherEdgeY: 0,
         hovered: false,
@@ -4127,16 +4186,13 @@ export class ReadoutView {
     const dockSide: 'left' | 'right' =
       (this.podEl.dataset.dock as 'left' | 'right' | undefined) ?? 'right';
 
-    let pullInFactor = 0;
-    let unfoldPushFactor = 0;
-
     if (this.shellAnimState === 'CROSS_OUT') {
       this.shellAnimElapsedSec += clampedDt;
-      const u = Math.min(1, this.shellAnimElapsedSec / 0.16);
+      const u = Math.min(1, this.shellAnimElapsedSec / 0.15);
       const easeIn = Math.pow(u, 1.85);
-      pullInFactor = easeIn;
-      this.shellCurrentAlpha = Math.max(0, 1 - Math.pow(u, 1.35));
-      this.podUnfoldScale = 1 - 0.14 * easeIn;
+      this.shellCurrentAlpha = Math.max(0, this.exitStartAlpha * (1 - Math.pow(u, 1.35)));
+      this.podScaleX = this.exitStartScaleX * (1 - 0.84 * easeIn);
+      this.podScaleY = this.exitStartScaleY * (1 - 0.18 * easeIn);
 
       if (u >= 1) {
         const next = this.pendingStageMount;
@@ -4150,8 +4206,8 @@ export class ReadoutView {
           this.shellAnimState = 'SWEEP_WAIT';
           this.sweepWaitElapsedSec = 0;
           this.shellCurrentAlpha = 0;
-          this.podUnfoldScale = 0.86;
-          pullInFactor = 0;
+          this.podScaleX = 0.12;
+          this.podScaleY = 0.80;
         } else {
           this.settleShellToSteady();
         }
@@ -4165,48 +4221,64 @@ export class ReadoutView {
       this.sweepWaitElapsedSec += clampedDt;
       const nextId = this.pendingStageMount?.nodeId ?? this.openNodeId;
       const nextAnchor = nextId ? projection.callouts.find((c) => c.id === nextId) : null;
+      const focusMatched = !projection.focusedNodeId || projection.focusedNodeId === nextId;
+      const anchorInForeground = Boolean(
+        nextAnchor &&
+          !nextAnchor.behind &&
+          !nextAnchor.behindCore &&
+          (!projection.focusedNodeId || nextAnchor.viewZ < projection.coreViewZ - 0.28) &&
+          nextAnchor.x >= 20 &&
+          nextAnchor.x <= w - 20 &&
+          nextAnchor.y >= 44 &&
+          nextAnchor.y <= h - 64
+      );
       const cameraArrived =
-        w <= 820 ||
-        (projection.cameraSettled &&
+        w <= 820 || (focusMatched && projection.cameraSettled && anchorInForeground);
+
+      const minBeatSec = this.sweepMode === 'CROSS_SIDE' ? 0.10 : 0.04;
+      const safeFallbackReady =
+        this.sweepWaitElapsedSec >= 2.6 &&
+        (projection.callouts.length === 0 ||
           Boolean(nextAnchor && !nextAnchor.behind && !nextAnchor.behindCore));
+      const readyToShootTether =
+        (cameraArrived && this.sweepWaitElapsedSec >= minBeatSec) || safeFallbackReady;
 
-      const minBeatSec = this.sweepMode === 'CROSS_SIDE' ? 0.14 : 0.06;
-      const readyToUnfold =
-        (cameraArrived && this.sweepWaitElapsedSec >= minBeatSec) ||
-        this.sweepWaitElapsedSec >= 1.05;
+      const waitPodH = Math.max(
+        minPodH,
+        Math.min(maxPodH, this.cachedPodLayoutH > 120 ? this.cachedPodLayoutH : this.targetPodHeightPx)
+      );
+      const waitAnchorPt = this.resolvePodAnchorCoords(
+        nextId ?? null,
+        projection,
+        updatedDockSide,
+        false
+      );
+      const corridorOrigin = this.computeTargetPodOrigin(
+        waitAnchorPt.x,
+        waitAnchorPt.y,
+        podW,
+        waitPodH,
+        updatedDockSide,
+        w,
+        h
+      );
 
-      if (readyToUnfold) {
+      if (readyToShootTether) {
         this.pendingStageMount = null;
         this.lastClosingNodeId = null;
-        this.podEl.classList.remove('is-sweeping');
-        const freshPodH = Math.max(
-          minPodH,
-          Math.min(maxPodH, this.cachedPodLayoutH > 120 ? this.cachedPodLayoutH : this.targetPodHeightPx)
-        );
-        const anchorPt = this.resolvePodAnchorCoords(nextId, projection, updatedDockSide, false);
-        const snapOrigin = this.computeTargetPodOrigin(
-          anchorPt.x,
-          anchorPt.y,
-          podW,
-          freshPodH,
-          updatedDockSide,
-          w,
-          h
-        );
-        this.podSpringX = snapOrigin.x;
-        this.podSpringY = snapOrigin.y;
+        this.podSpringX = corridorOrigin.x;
+        this.podSpringY = corridorOrigin.y;
         this.podVelX.value = 0;
         this.podVelY.value = 0;
         this.podSpringInitialized = true;
         this.podCurrentTiltDeg = w <= 820 ? 0 : updatedDockSide === 'left' ? 2.6 : -2.6;
-        kineticText.setActivePhase(this.turnPresentationActive && nextId ? nextId : null);
-        this.shellAnimState = 'ENTERING';
+        this.shellAnimState = 'TETHER_SHOOT';
         this.shellAnimElapsedSec = 0;
         this.shellCurrentAlpha = 0;
-        this.podUnfoldScale = 0.86;
-        unfoldPushFactor = 1;
+        this.podScaleX = 0.12;
+        this.podScaleY = 0.80;
+        this.podEl.style.opacity = '0';
         this.callbacks.onPodTetherSync?.('lock-now', nextId ?? null, 0);
-        this.triggerBracketLockPulse();
       } else {
         this.podEl.style.opacity = '0';
         this.podHoverBlend += (0 - this.podHoverBlend) * (1 - Math.exp(-12 * clampedDt));
@@ -4219,6 +4291,14 @@ export class ReadoutView {
           mergedNodeId: this.openNodeId,
           dockSide: updatedDockSide,
           rect: { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 },
+          corridorRect: {
+            left: corridorOrigin.x,
+            right: corridorOrigin.x + podW,
+            top: corridorOrigin.y,
+            bottom: corridorOrigin.y + waitPodH,
+            width: podW,
+            height: waitPodH
+          },
           tetherEdgeX: 0,
           tetherEdgeY: 0,
           hovered: false,
@@ -4228,6 +4308,26 @@ export class ReadoutView {
           readingLockBlend: this.interactionPauseBlend,
           paneStreaming: false
         };
+      }
+    } else if (this.shellAnimState === 'TETHER_SHOOT') {
+      this.shellAnimElapsedSec += clampedDt;
+      this.shellCurrentAlpha = 0;
+      this.podScaleX = 0.12;
+      this.podScaleY = 0.80;
+      const trackId = this.openNodeId ?? this.displayedPaneId;
+      const tetherLocked = this.callbacks.isPodTetherLocked
+        ? this.callbacks.isPodTetherLocked(trackId)
+        : this.shellAnimElapsedSec >= 0.16;
+      const tetherFallback =
+        ((w <= 820 || projection.callouts.length === 0) && this.shellAnimElapsedSec >= 0.24) ||
+        this.shellAnimElapsedSec >= 0.45;
+
+      if (tetherLocked || tetherFallback) {
+        this.podEl.classList.remove('is-sweeping', 'is-height-snap');
+        kineticText.setActivePhase(this.turnPresentationActive && trackId ? trackId : null);
+        this.shellAnimState = 'ENTERING';
+        this.shellAnimElapsedSec = 0;
+        this.triggerBracketLockPulse();
       }
     }
 
@@ -4261,7 +4361,7 @@ export class ReadoutView {
       const springSmoothTime =
         this.sameSideGlideTimerSec > 0
           ? 0.18
-          : this.shellAnimState === 'ENTERING'
+          : this.shellAnimState === 'ENTERING' || this.shellAnimState === 'TETHER_SHOOT'
             ? 0.105
             : 0.115;
       this.podSpringX = smoothDamp1D(
@@ -4285,31 +4385,30 @@ export class ReadoutView {
         this.podEl.classList.remove('is-height-snap');
       }
       this.shellAnimElapsedSec += clampedDt;
-      const leadSec = 0.06;
-      const unfoldU = Math.max(0, Math.min(1, (this.shellAnimElapsedSec - leadSec) / 0.22));
-      const easeOut = 1 - Math.pow(1 - unfoldU, 3);
-      unfoldPushFactor = 1 - easeOut;
-      this.shellCurrentAlpha = unfoldU <= 0 ? 0 : Math.min(1, Math.pow(unfoldU, 0.78));
-      this.podUnfoldScale = 0.86 + 0.14 * easeOut;
+      const u = Math.min(1, this.shellAnimElapsedSec / 0.20);
+      const easeOut = 1 - Math.pow(1 - u, 3.2);
+      this.podScaleX = 0.12 + 0.88 * easeOut;
+      this.podScaleY = 0.80 + 0.20 * easeOut;
+      this.shellCurrentAlpha = Math.min(1, Math.pow(u, 0.62));
 
-      if (unfoldU >= 1) {
-        unfoldPushFactor = 0;
+      if (u >= 1) {
         this.settleShellToSteady();
       }
     } else if (this.shellAnimState === 'CLOSING') {
       this.shellAnimElapsedSec += clampedDt;
-      const u = Math.min(1, this.shellAnimElapsedSec / 0.16);
+      const u = Math.min(1, this.shellAnimElapsedSec / 0.15);
       const easeIn = Math.pow(u, 1.85);
-      pullInFactor = easeIn;
-      this.shellCurrentAlpha = Math.max(0, 1 - Math.pow(u, 1.35));
-      this.podUnfoldScale = 1 - 0.14 * easeIn;
+      this.shellCurrentAlpha = Math.max(0, this.exitStartAlpha * (1 - Math.pow(u, 1.35)));
+      this.podScaleX = this.exitStartScaleX * (1 - 0.84 * easeIn);
+      this.podScaleY = this.exitStartScaleY * (1 - 0.18 * easeIn);
 
       if (u >= 1) {
         this.displayedPaneId = null;
         this.lastClosingNodeId = null;
         this.shellAnimState = 'CLOSED';
         this.shellCurrentAlpha = 0;
-        this.podUnfoldScale = 0.86;
+        this.podScaleX = 0.12;
+        this.podScaleY = 0.80;
         this.podSpringInitialized = false;
         this.podVelX.value = 0;
         this.podVelY.value = 0;
@@ -4328,6 +4427,7 @@ export class ReadoutView {
           mergedNodeId: null,
           dockSide: updatedDockSide,
           rect: { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 },
+          corridorRect: { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 },
           tetherEdgeX: 0,
           tetherEdgeY: 0,
           hovered: false,
@@ -4340,7 +4440,8 @@ export class ReadoutView {
       }
     } else if (this.shellAnimState === 'OPEN_STEADY') {
       this.shellCurrentAlpha = 1;
-      this.podUnfoldScale = 1;
+      this.podScaleX = 1;
+      this.podScaleY = 1;
     }
 
     const canInteract = this.shellAnimState === 'OPEN_STEADY' || this.shellAnimState === 'ENTERING';
@@ -4358,40 +4459,33 @@ export class ReadoutView {
     const originX = w <= 820 ? podW * 0.5 : updatedDockSide === 'left' ? podW : 0;
     const originY = Math.max(38, Math.min(activePodH - 38, anchor.y - this.podSpringY));
 
-    let pullShiftX = 0;
-    const pullShiftY = 0;
-    if (pullInFactor > 0.001 || unfoldPushFactor > 0.001) {
-      const edgeSign = updatedDockSide === 'left' ? 1 : -1;
-      const shiftFactor = pullInFactor > 0.001 ? pullInFactor : unfoldPushFactor;
-      pullShiftX = edgeSign * 22 * shiftFactor;
-    }
-
     const settledPaused =
       this.interactionPauseBlend > 0.96 &&
       Math.abs(this.podVelX.value) < 0.35 &&
       Math.abs(this.podVelY.value) < 0.35;
     const baseRenderX = settledPaused ? Math.round(this.podSpringX) : this.podSpringX;
     const baseRenderY = settledPaused ? Math.round(this.podSpringY) : this.podSpringY;
-    const renderX = baseRenderX + pullShiftX;
-    const renderY = baseRenderY + pullShiftY;
 
     const tiltStr =
       Math.abs(this.podCurrentTiltDeg) < 0.02
         ? '0deg'
         : `${this.podCurrentTiltDeg.toFixed(2)}deg`;
     this.podEl.style.transformOrigin = `${originX.toFixed(1)}px ${originY.toFixed(1)}px`;
-    this.podEl.style.transform = `translate3d(${renderX.toFixed(2)}px, ${renderY.toFixed(2)}px, 0) perspective(1100px) rotateY(${tiltStr}) scale(${this.podUnfoldScale.toFixed(4)})`;
+    this.podEl.style.transform = `translate3d(${baseRenderX.toFixed(2)}px, ${baseRenderY.toFixed(2)}px, 0) perspective(1100px) rotateY(${tiltStr}) scale3d(${this.podScaleX.toFixed(4)}, ${this.podScaleY.toFixed(4)}, 1)`;
 
     const drawerCap =
       document.body.classList.contains('has-drawer-open') && updatedDockSide === 'right' ? 0.22 : 1;
     this.podEl.style.opacity = Math.min(Math.max(0, this.shellCurrentAlpha), drawerCap).toFixed(3);
 
-    const effW = podW * this.podUnfoldScale;
-    const effH = activePodH * this.podUnfoldScale;
-    const effLeft = renderX + originX * (1 - this.podUnfoldScale);
-    const effTop = renderY + originY * (1 - this.podUnfoldScale);
+    const effW = podW * this.podScaleX;
+    const effH = activePodH * this.podScaleY;
+    const effLeft = baseRenderX + originX * (1 - this.podScaleX);
+    const effTop = baseRenderY + originY * (1 - this.podScaleY);
 
-    const tetherActive = this.shellAnimState === 'ENTERING' || this.shellAnimState === 'OPEN_STEADY';
+    const tetherActive =
+      this.shellAnimState === 'TETHER_SHOOT' ||
+      this.shellAnimState === 'ENTERING' ||
+      this.shellAnimState === 'OPEN_STEADY';
     const mergedNodeId: OrbitalNodeId | null =
       this.openNodeId ?? (isExitingState ? this.lastClosingNodeId : null);
 
@@ -4410,8 +4504,16 @@ export class ReadoutView {
         width: effW,
         height: effH
       },
-      tetherEdgeX: renderX + originX,
-      tetherEdgeY: renderY + originY,
+      corridorRect: {
+        left: baseRenderX,
+        right: baseRenderX + podW,
+        top: baseRenderY,
+        bottom: baseRenderY + activePodH,
+        width: podW,
+        height: activePodH
+      },
+      tetherEdgeX: baseRenderX + originX,
+      tetherEdgeY: baseRenderY + originY,
       hovered: isHovered,
       hoverBlend: this.podHoverBlend,
       interactionPaused: isPaused,

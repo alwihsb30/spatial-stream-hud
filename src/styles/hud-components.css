@@ -229,7 +229,10 @@
 
 .orbital-node-anchor.is-merged,
 .orbital-node-anchor.is-merged .orbital-node,
-.orbital-node-anchor.is-merged .orbital-quick-btn {
+.orbital-node-anchor.is-merged .orbital-quick-btn,
+.orbital-node-anchor.is-quieted,
+.orbital-node-anchor.is-quieted .orbital-node,
+.orbital-node-anchor.is-quieted .orbital-quick-btn {
   pointer-events: none !important;
 }
 
