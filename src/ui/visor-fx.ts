@@ -1689,9 +1689,10 @@ export class VisorFxController {
 
       const dxCore = Math.max(0, Math.abs(c.dom.x - coreX) - c.halfW);
       const dyCore = Math.max(0, Math.abs(c.dom.y - coreY) - c.halfH);
-      const coreQuietInner = projection.heartRadiusPx * 1.15 + 14;
-      const coreQuietOuter =
-        Math.min(projection.coreRadiusPx * 0.90, projection.heartRadiusPx * 1.65) + 32;
+      const effHeartR = Math.min(projection.heartRadiusPx, h * 0.28);
+      const effCoreR = Math.min(projection.coreRadiusPx, h * 0.42);
+      const coreQuietInner = effHeartR * 1.15 + 14;
+      const coreQuietOuter = Math.min(effCoreR * 0.90, effHeartR * 1.65) + 32;
       const coreDiskKeep = smoothstep01(Math.hypot(dxCore, dyCore), coreQuietInner, coreQuietOuter);
 
       let underCoreKeep = 1;
@@ -1700,13 +1701,13 @@ export class VisorFxController {
           1 -
           smoothstep01(
             Math.abs(c.dom.x - coreX),
-            projection.heartRadiusPx * 0.72 + c.halfW * 0.45,
-            projection.coreRadiusPx * 0.88 + c.halfW
+            effHeartR * 0.72 + c.halfW * 0.45,
+            effCoreR * 0.88 + c.halfW
           );
         const underVert = smoothstep01(
           c.dom.y - coreY,
-          projection.heartRadiusPx * 0.20,
-          projection.heartRadiusPx * 0.88
+          effHeartR * 0.20,
+          effHeartR * 0.88
         );
         underCoreKeep = 1 - underHoriz * underVert;
       }
@@ -1727,7 +1728,8 @@ export class VisorFxController {
       if (actAnchor && !actAnchor.behind) {
         const dxProbe = Math.max(0, Math.abs(c.dom.x - actAnchor.x) - c.halfW);
         const dyProbe = Math.max(0, Math.abs(c.dom.y - actAnchor.y) - c.halfH);
-        probeKeep = smoothstep01(Math.hypot(dxProbe, dyProbe), 26, 96);
+        const macroProbeR = Math.max(76, Math.round(h * 0.21));
+        probeKeep = smoothstep01(Math.hypot(dxProbe, dyProbe), macroProbeR * 0.65, macroProbeR + 46);
 
         if (podSnap.tetherActive && corrRect.width > 40) {
           const elbowX = actAnchor.x + (podSnap.tetherEdgeX - actAnchor.x) * 0.58;
