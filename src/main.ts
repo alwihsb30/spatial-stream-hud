@@ -57,6 +57,13 @@ import { flushSmartScrollFrame } from './ui/smart-scroll';
 import { TactileHudController } from './ui/tactile-hud';
 import { VisorFxController } from './ui/visor-fx';
 import { KernelValues, RadialAction, WingsController } from './ui/wings-controller';
+import {
+  AegisRuntimeSnapshot,
+  buildSanitizedRuntimeSnapshot,
+  pushBoundedRuntimeEvent,
+  RuntimeEventEntry,
+  shouldTriggerSnapshotShortcut
+} from './utils/runtime-snapshot';
 import { renderArtifactSafe } from './utils/safe-markdown';
 
 declare global {
@@ -189,6 +196,11 @@ class AegisApp {
   private voiceToast = document.getElementById('voice-toast')!;
   private voiceBasePrefix = '';
   private voiceToastTimer: number | null = null;
+  private runtimeEvents: RuntimeEventEntry[] = [];
+  private runtimeEventSeq = 0;
+  private snapshotStatusTimer: number | null = null;
+  private snapshotStatusRestoreText: string | null = null;
+  private snapshotStatusActiveText: string | null = null;
 
   private vaultModal = document.getElementById('vault-modal')!;
   private vaultInput = document.getElementById('vault-key-input') as HTMLInputElement;
@@ -373,6 +385,10 @@ class AegisApp {
         this.wings.openDrawer('wiretap');
       },
       onPodStateChange: (openNodeId, dockSide, zone, source) => {
+        this.logRuntimeEvent(
+          'POD',
+          openNodeId ? `OPEN ${openNodeId} (${zone}) [${source}]` : `CLOSE [${source}]`
+        );
         this.visorFx.setActivePodNode(openNodeId);
         if (source === 'manual') {
           if (openNodeId) {
@@ -587,6 +603,7 @@ class AegisApp {
     this.worker.onmessage = (ev: MessageEvent<WorkerOutMessage>) =>
       this.handleWorkerMessage(ev.data);
     this.worker.onerror = (err) => {
+      this.logRuntimeEvent('ERROR', `WORKER_CRASH: ${err.message || 'Stream worker terminated'}`);
       this.exitUplinkInit(false);
       this.readout.fadeOutAmbientProtocolRail(true);
       audioEngine.cancelSpeech();
@@ -684,8 +701,172 @@ class AegisApp {
     }
   }
 
+  private logRuntimeEvent(kind: RuntimeEventEntry['kind'], summary: string): void {
+    pushBoundedRuntimeEvent(this.runtimeEvents, {
+      seq: ++this.runtimeEventSeq,
+      tsIso: new Date().toISOString(),
+      elapsedMs: performance.now(),
+      kind,
+      summary
+    });
+  }
+
+  private showSnapshotStatusHint(message: string): void {
+    if (this.snapshotStatusTimer !== null) {
+      window.clearTimeout(this.snapshotStatusTimer);
+      this.snapshotStatusTimer = null;
+    } else {
+      this.snapshotStatusRestoreText = this.cmdStatusLeft.textContent ?? DEFAULT_CMD_STATUS_HINT;
+    }
+    this.snapshotStatusActiveText = message;
+    this.cmdStatusLeft.textContent = message;
+    this.snapshotStatusTimer = window.setTimeout(() => {
+      this.snapshotStatusTimer = null;
+      if (
+        this.snapshotStatusActiveText &&
+        this.cmdStatusLeft.textContent === this.snapshotStatusActiveText
+      ) {
+        this.cmdStatusLeft.textContent = this.snapshotStatusRestoreText ?? DEFAULT_CMD_STATUS_HINT;
+      }
+      this.snapshotStatusRestoreText = null;
+      this.snapshotStatusActiveText = null;
+    }, 2400);
+  }
+
+  private collectRuntimeSnapshot(): AegisRuntimeSnapshot {
+    const diag = this.core3D.getDiagnostics();
+    const projection = this.core3D.projectCallouts(this.viewportW, this.viewportH);
+    const readoutDiag = this.readout.getRuntimeDiagnostics();
+    const kernel = this.wings.getKernelValues();
+
+    return buildSanitizedRuntimeSnapshot({
+      capturedAtIso: new Date().toISOString(),
+      uptimeMs: performance.now(),
+      demoActive: this.demoActive,
+      demoSandboxActive: readoutDiag.demoSandboxActive,
+      presentationActive: this.presentationActive,
+      vaultConfigured: Boolean(this.getStoredApiKey()),
+      viewport: {
+        width: this.viewportW,
+        height: this.viewportH,
+        devicePixelRatio: window.devicePixelRatio || 1,
+        documentHidden: document.hidden
+      },
+      system: {
+        state: this.state,
+        theme: this.theme,
+        gfxMode: this.gfxMode,
+        mood: this.activeMood,
+        focusTopic: this.activeFocusTopic,
+        audio: {
+          sfxMuted: audioEngine.isMuted(),
+          vocalOutEnabled: audioEngine.isVocalOutEnabled(),
+          ttsSpeaking: audioEngine.isTtsSpeaking(),
+          micActive: audioEngine.isVoiceActive()
+        },
+        kernel: {
+          personaId: kernel.personaId,
+          temperature: kernel.temperature,
+          thinkingMode: kernel.thinkingMode,
+          thinkingLevel: kernel.thinkingLevel,
+          thinkingBudget: kernel.thinkingBudget
+        }
+      },
+      camera: {
+        focusedNodeId: projection.focusedNodeId,
+        hasActiveSatelliteFocus: this.core3D.hasActiveSatelliteFocus(),
+        hasManualFocusDisplacement: this.core3D.hasManualFocusDisplacement(),
+        cameraSettled: projection.cameraSettled,
+        flightProgress: projection.cameraFlightProgress,
+        zoomRatio: this.core3D.getZoomRatio(),
+        fov: diag.cameraFov,
+        rackFocus: diag.rackFocus,
+        orbitalBrake: diag.orbitalBrake,
+        orbitYaw: diag.orbitYaw,
+        orbitPitch: diag.orbitPitch,
+        camPos: diag.camPos,
+        camLook: diag.camLook,
+        director: {
+          target: this.director.getCurrentTarget(),
+          zone: this.director.getCurrentZone(),
+          gear: this.director.getGearState(),
+          gearMultiplier: kineticText.getGearMultiplier(),
+          manualOverride: this.director.isManualOverride(),
+          queuedSatellites: this.director.getQueuedCount(),
+          answerStaged: this.director.isAnswerStaged()
+        }
+      },
+      pod: {
+        ...readoutDiag.pod,
+        autoBloomNodeId: this.visorFx.getAutoBloomNodeId(),
+        lockedBrakeNodeId: this.visorFx.getLockedBrakeNodeId()
+      },
+      protocolRail: readoutDiag.protocolRail,
+      telemetry: {
+        httpStatus: this.liveHttpStatus,
+        modelVersion: this.liveModelVersion,
+        ttfbMs: this.liveTtfbMs,
+        lastDeltaMs: this.liveLastDeltaMs,
+        tokPerSec: this.currentTokPerSec,
+        tokens: {
+          prompt: this.livePromptTokens,
+          thoughts: this.liveThoughtsTokens,
+          output: this.liveOutputTokens
+        },
+        signatureBytes: this.liveSigBytes,
+        exposure: diag.exposure,
+        bloomThreshold: diag.bloomThreshold,
+        corePulseActive: this.corePulse.isActive(),
+        kineticActiveStreams: kineticText.getActiveCount()
+      },
+      recentEvents: this.runtimeEvents
+    });
+  }
+
+  private async captureAndExportRuntimeSnapshot(): Promise<void> {
+    const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const snapshot = this.collectRuntimeSnapshot();
+    const json = JSON.stringify(snapshot, null, 2);
+
+    let copied = false;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(json);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (copied) {
+      this.showSnapshotStatusHint('DIAG // SANITIZED RUNTIME SNAPSHOT COPIED TO CLIPBOARD');
+    } else {
+      console.info('[AEGIS RUNTIME SNAPSHOT // Alt+Shift+D]', snapshot);
+      try {
+        const blob = new Blob([json], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `aegis-runtime-snapshot-${Date.now()}.json`;
+        link.click();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch {
+        // Console log already captured the snapshot payload.
+      }
+      this.showSnapshotStatusHint('DIAG // SNAPSHOT LOGGED TO CONSOLE & DOWNLOADED');
+    }
+
+    if (prevFocused && document.activeElement !== prevFocused && prevFocused.isConnected) {
+      prevFocused.focus({ preventScroll: true });
+    }
+  }
+
   private setState(next: SystemState): void {
+    const prev = this.state;
     this.state = next;
+    if (prev !== next) {
+      this.logRuntimeEvent('STATE', `${prev} -> ${next}`);
+    }
     this.statePill.setAttribute('data-state', next);
     kineticText.morphLabel(this.stateLabel, next);
     document.body.dataset.visorState = next;
@@ -1216,6 +1397,31 @@ class AegisApp {
       this.syncVocalAndAudioButtons();
     });
 
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        const activeInputValueLength =
+          activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement
+            ? activeEl.value.length
+            : 0;
+        if (
+          shouldTriggerSnapshotShortcut(e, {
+            vaultModalOpen: this.vaultModal.classList.contains('is-open'),
+            activeTagName: activeEl?.tagName ?? null,
+            activeInputType: activeEl instanceof HTMLInputElement ? activeEl.type : null,
+            activeInputValueLength,
+            isContentEditable: Boolean(activeEl?.isContentEditable)
+          })
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          void this.captureAndExportRuntimeSnapshot();
+        }
+      },
+      { capture: true }
+    );
+
     window.addEventListener('keydown', (e) => {
       if (e.key === ' ' || e.code === 'Space') {
         const activeTag = document.activeElement?.tagName;
@@ -1324,6 +1530,7 @@ class AegisApp {
           micBtn.classList.toggle('is-voice-error', Boolean(isError));
           micBtn.textContent = active ? 'MIC:LIVE' : 'MIC';
           if (isError) {
+            this.logRuntimeEvent('ERROR', `VOICE_ERR: ${status}`);
             this.showVoiceToast(status, true);
           } else if (active) {
             this.hideVoiceToast();
@@ -1548,7 +1755,11 @@ class AegisApp {
   }
 
   private applyGfxMode(mode: GfxMode): void {
+    const prev = this.gfxMode;
     this.gfxMode = mode;
+    if (prev !== mode) {
+      this.logRuntimeEvent('MODE', `GFX -> ${mode}`);
+    }
     localStorage.setItem(GFX_STORAGE, mode);
     this.core3D.setGfxMode(mode);
     const btn = document.getElementById('gfx-toggle');
@@ -1603,6 +1814,9 @@ class AegisApp {
   }
 
   private stopDemo(opts: { returnDirector?: boolean; nextState?: SystemState } = {}): void {
+    if (this.demoActive) {
+      this.logRuntimeEvent('MODE', 'DEMO_SANDBOX_EXIT');
+    }
     this.demoRunId += 1;
     this.clearDemoTimers();
     this.demoActive = false;
@@ -1944,6 +2158,7 @@ class AegisApp {
 
   private switchTheme(themeId: ThemeId, originX: number, originY: number): void {
     if (this.theme === themeId) return;
+    this.logRuntimeEvent('MODE', `THEME -> ${themeId}`);
     const apply = () => {
       this.theme = themeId;
       localStorage.setItem(THEME_STORAGE, themeId);
@@ -2835,6 +3050,7 @@ class AegisApp {
         break;
       }
       case 'STREAM_ERROR': {
+        this.logRuntimeEvent('ERROR', `STREAM_ERROR HTTP ${msg.status} (${msg.code}): ${msg.message}`);
         this.exitUplinkInit(false);
         this.readout.fadeOutAmbientProtocolRail(true);
         this.presentationActive = false;
@@ -3262,6 +3478,7 @@ class AegisApp {
     const runId = ++this.demoRunId;
     const turnGen = ++this.turnGenId;
     this.demoActive = true;
+    this.logRuntimeEvent('MODE', 'DEMO_SANDBOX_START');
     this.presentationActive = true;
     this.phaseLockPlayed = false;
     this.openedCognitionForTurn = false;
