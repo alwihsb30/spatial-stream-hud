@@ -1,4 +1,4 @@
-import {
+import type {
   CoreMood,
   GfxMode,
   OrbitalNodeId,
@@ -8,7 +8,7 @@ import {
   ThinkingLevel,
   ThinkingMode
 } from '../types/protocol';
-import { DirectorTarget, PacingGear } from '../ui/camera-director';
+import type { DirectorTarget, PacingGear } from '../ui/camera-director';
 
 export type RuntimeEventKind = 'STATE' | 'MODE' | 'POD' | 'DIRECTOR' | 'ERROR';
 
@@ -108,6 +108,10 @@ export interface AegisRuntimeSnapshotInput {
     currentCps: number;
     packetCount: number;
     turnGenId: number;
+    anchor?: 'bottom-left';
+    responsiveHidden?: boolean;
+    commandBarClearancePx?: number | null;
+    visibleLines?: readonly string[];
   };
   telemetry: {
     httpStatus: number;
@@ -149,7 +153,24 @@ export interface AegisRuntimeSnapshot {
   system: AegisRuntimeSnapshotInput['system'];
   camera: AegisRuntimeSnapshotInput['camera'];
   pod: AegisRuntimeSnapshotInput['pod'];
-  protocolRail: AegisRuntimeSnapshotInput['protocolRail'];
+  protocolRail: {
+    active: boolean;
+    fadedOut: boolean;
+    drained: boolean;
+    handshakeSeeded: boolean;
+    handshakePhase: boolean;
+    streamCompleted: boolean;
+    queuedLines: number;
+    queuedChars: number;
+    renderedDomLines: number;
+    currentCps: number;
+    packetCount: number;
+    turnGenId: number;
+    anchor: 'bottom-left';
+    responsiveHidden: boolean;
+    commandBarClearancePx: number | null;
+    visibleLines: string[];
+  };
   telemetry: AegisRuntimeSnapshotInput['telemetry'];
   recentEvents: RuntimeEventEntry[];
 }
@@ -363,7 +384,17 @@ export function buildSanitizedRuntimeSnapshot(
       renderedDomLines: Math.max(0, Math.round(input.protocolRail.renderedDomLines)),
       currentCps: roundTo(input.protocolRail.currentCps, 1),
       packetCount: Math.max(0, Math.round(input.protocolRail.packetCount)),
-      turnGenId: Math.max(0, Math.round(input.protocolRail.turnGenId))
+      turnGenId: Math.max(0, Math.round(input.protocolRail.turnGenId)),
+      anchor: input.protocolRail.anchor ?? 'bottom-left',
+      responsiveHidden: Boolean(input.protocolRail.responsiveHidden),
+      commandBarClearancePx:
+        typeof input.protocolRail.commandBarClearancePx === 'number' &&
+        Number.isFinite(input.protocolRail.commandBarClearancePx)
+          ? Math.round(input.protocolRail.commandBarClearancePx)
+          : null,
+      visibleLines: Array.isArray(input.protocolRail.visibleLines)
+        ? input.protocolRail.visibleLines.slice(-4).map((line) => String(line))
+        : []
     },
     telemetry: {
       httpStatus: Math.round(input.telemetry.httpStatus),

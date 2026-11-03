@@ -2673,7 +2673,6 @@ class AegisApp {
 
   private openSpeechAndCoreGate(): void {
     this.speechGateOpen = true;
-    this.readout.fadeOutAmbientProtocolRail(false);
     this.setState('SYNTHESIS_STREAM');
     this.corePulse.setGateOpen(true);
     if (!this.phaseLockPlayed) {
@@ -2754,10 +2753,15 @@ class AegisApp {
           detail: `${msg.protocolUsed} · STREAM`,
           instant: true
         });
-        this.readout.pushAmbientProtocolLine(
-          `RX#00 // HTTP ${msg.status} SSE_PIPE_OPEN (${msg.protocolUsed}) — AWAITING_TTFT`,
-          'header-rx',
-          true
+        this.readout.pushAmbientProtocolJson(
+          {
+            protocolFrame: 'STREAM_OPEN',
+            httpStatus: msg.status,
+            contentType: 'text/event-stream',
+            thinkingProtocol: msg.protocolUsed
+          },
+          'RX',
+          'META'
         );
         this.visorFx.spawnOrbitalPulse('CORE', 'TELEMETRY', 'accent');
         break;
@@ -2771,6 +2775,15 @@ class AegisApp {
       }
       case 'AFFECTIVE_LOCK': {
         this.setMoodState(msg.mood, msg.focus);
+        this.readout.pushAmbientProtocolJson(
+          {
+            stateFrame: 'AFFECTIVE_LOCK',
+            mood: msg.mood,
+            focus: msg.focus
+          },
+          'SYS',
+          'META'
+        );
         this.visorFx.setNodeStatus('AGENT_OPS', {
           detail: `${msg.mood} · ${msg.focus}`
         });
@@ -4123,6 +4136,23 @@ class AegisApp {
     this.director.enqueueCoreSpeak(() => {
       if (!isCurrentDemo()) return;
       this.syncDemoMetrics(finalTokPerSec, 0);
+      this.readout.pushAmbientProtocolJson(
+        {
+          candidates: [
+            {
+              content: {
+                role: 'model',
+                parts: [{ text: DEMO_SPEECH }]
+              },
+              finishReason: 'STOP'
+            }
+          ],
+          usageMetadata: finalUsagePayload.usageMetadata
+        },
+        'RX',
+        'SYNTH'
+      );
+      this.readout.markAmbientRailStreamComplete();
       audioEngine.prepareVocalTurn(DEMO_SPEECH, 'en-US');
       this.openSpeechAndCoreGate();
     });

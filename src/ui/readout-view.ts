@@ -16,8 +16,15 @@ import {
   WiretapPacket
 } from '../types/protocol';
 import {
-  extractAmbientRailPacketBodyLines,
+  AmbientRailQueuedLine,
+  AmbientRailTone,
+  buildUplinkHandshakeRailLines,
+  formatAmbientRailJsonLines,
+  formatAmbientRailPacketLines,
+  MAX_AMBIENT_RAIL_DOM_LINES,
+  MAX_AMBIENT_RAIL_QUEUE_LINES,
   normalizeRailSegments,
+  pushBoundedAmbientRailLines,
   smoothDamp1D,
   softClamp
 } from '../utils/protocol-helpers';
@@ -130,14 +137,6 @@ interface LiveAgentStepDom {
   statusEl: HTMLElement;
   ioEl: HTMLElement;
   fullText: string;
-}
-
-type AmbientRailTone = 'header-tx' | 'header-rx' | 'header-sys' | 'key' | 'body';
-
-interface AmbientRailQueuedLine {
-  text: string;
-  tone: AmbientRailTone;
-  isPacketStart?: boolean;
 }
 
 const POD_HEADERS: Record<OrbitalNodeId, string> = {
@@ -1347,6 +1346,10 @@ export class ReadoutView {
       currentCps: number;
       packetCount: number;
       turnGenId: number;
+      anchor: 'bottom-left';
+      responsiveHidden: boolean;
+      commandBarClearancePx: number | null;
+      visibleLines: string[];
     };
   } {
     const open = Boolean(this.openNodeId) && this.shellAnimState !== 'CLOSING';
@@ -1361,6 +1364,18 @@ export class ReadoutView {
     let queuedChars = activeRem;
     for (const item of this.railQueue) {
       queuedChars += item.text.length;
+    }
+    const visibleLines = Array.from(this.ambientRailLinesEl.children)
+      .slice(-MAX_AMBIENT_RAIL_DOM_LINES)
+      .map((row) => row.firstChild?.nodeValue ?? '');
+    const responsiveHidden = window.innerWidth <= 1080 || window.innerHeight <= 520;
+    let commandBarClearancePx: number | null = null;
+    if (!responsiveHidden && this.commandCrosshairEl) {
+      const railRect = this.ambientRailEl.getBoundingClientRect();
+      const cmdRect = this.commandCrosshairEl.getBoundingClientRect();
+      if (railRect.width > 0 && cmdRect.width > 0) {
+        commandBarClearancePx = Math.round(cmdRect.left - railRect.right);
+      }
     }
     return {
       demoSandboxActive: this.demoSandboxActive,
@@ -1392,7 +1407,11 @@ export class ReadoutView {
         renderedDomLines: this.ambientRailLinesEl.childElementCount,
         currentCps: Number(this.railCurrentCps.toFixed(1)),
         packetCount: this.railPacketCounter,
-        turnGenId: this.railTurnGenId
+        turnGenId: this.railTurnGenId,
+        anchor: 'bottom-left',
+        responsiveHidden,
+        commandBarClearancePx,
+        visibleLines
       }
     };
   }
@@ -3529,22 +3548,24 @@ export class ReadoutView {
     );
   }
 
+  private enqueueAmbientBatch(entries: readonly AmbientRailQueuedLine[]): void {
+    if (entries.length === 0) return;
+    pushBoundedAmbientRailLines(this.railQueue, entries, MAX_AMBIENT_RAIL_QUEUE_LINES);
+  }
+
   private enqueueAmbientLine(
     rawText: string,
     tone: AmbientRailTone,
     isPacketStart = false
   ): void {
     const segments = normalizeRailSegments(rawText);
-    segments.forEach((seg, idx) => {
-      if (this.railQueue.length >= 220) {
-        this.railQueue.shift();
-      }
-      this.railQueue.push({
+    this.enqueueAmbientBatch(
+      segments.map((seg, idx) => ({
         text: seg,
         tone,
         isPacketStart: isPacketStart && idx === 0
-      });
-    });
+      }))
+    );
   }
 
   private mountNextAmbientRailLine(): boolean {
@@ -3554,7 +3575,7 @@ export class ReadoutView {
       return false;
     }
 
-    while (this.ambientRailLinesEl.childElementCount >= 4) {
+    while (this.ambientRailLinesEl.childElementCount >= MAX_AMBIENT_RAIL_DOM_LINES) {
       this.ambientRailLinesEl.firstElementChild?.remove();
     }
 
@@ -3578,12 +3599,12 @@ export class ReadoutView {
         next.text.length +
         this.railQueue.reduce((acc, item) => acc + item.text.length, 0);
       let basePause: number;
-      if (this.railStreamCompleted || queuedChars > 600) {
-        basePause = 0.025 + ((this.railPacketCounter * 11) % 16) * 0.001;
-      } else if (queuedChars > 240) {
-        basePause = 0.035 + ((this.railPacketCounter * 13) % 11) * 0.001;
+      if (this.railStreamCompleted || queuedChars > 480) {
+        basePause = 0.014;
+      } else if (queuedChars > 200) {
+        basePause = 0.024;
       } else {
-        basePause = 0.055 + ((this.railPacketCounter * 17) % 26) * 0.001;
+        basePause = 0.042;
       }
       this.railHoldSec = basePause;
       this.railCharAccum = Math.min(this.railCharAccum, 1);
@@ -3597,7 +3618,7 @@ export class ReadoutView {
     this.railActiveLine = null;
     this.railCharAccum = 0;
     this.railHoldSec = 0;
-    this.railCurrentCps = 64;
+    this.railCurrentCps = 74;
     this.railTurnElapsedSec = 0;
     this.railPacketCounter = 0;
     this.railFadedOut = false;
@@ -3626,26 +3647,15 @@ export class ReadoutView {
     this.railHandshakeSeeded = true;
     this.railHandshakePhase = true;
     this.railStreamCompleted = false;
-    this.railCurrentCps = 66;
+    this.railCurrentCps = 74;
     this.railFadedOut = false;
     this.ambientRailEl.classList.add('is-active');
 
-    this.enqueueAmbientLine(
-      `TX#01 // UPLINK -> ${params.model} [SSE_STREAM]`,
-      'header-tx',
-      false
-    );
-    this.enqueueAmbientLine(
-      `MANIFEST // ${params.protoLabel} · TEMP:${params.temperature.toFixed(2)} · TOOLS:${params.toolCount}_ARMED · CTX:${params.contextTurns}T`,
-      'key',
-      false
-    );
-    this.enqueueAmbientLine(
-      `PAYLOAD // TX_BYTES:${params.promptBytes}B · MEDIA:${params.mediaCount} · AUTH:VAULT_OK`,
-      'body',
-      false
-    );
-    this.enqueueAmbientLine('STATUS: AWAITING_FIRST_TOKEN...', 'header-sys', false);
+    const handshakeLines = buildUplinkHandshakeRailLines(params).map((entry) => ({
+      ...entry,
+      isPacketStart: false
+    }));
+    this.enqueueAmbientBatch(handshakeLines);
 
     if (!this.railActiveLine && this.mountNextAmbientRailLine() && this.railActiveLine) {
       const active = this.railActiveLine as { textNode: Text; target: string; cursor: number };
@@ -3654,6 +3664,22 @@ export class ReadoutView {
         active.cursor = 1;
       }
     }
+  }
+
+  public pushAmbientProtocolJson(
+    payload: unknown,
+    dir: 'TX' | 'RX' | 'SYS' = 'RX',
+    kind: WiretapPacket['kind'] = 'META'
+  ): void {
+    if (this.railFadedOut) return;
+    this.railHandshakePhase = false;
+    this.ambientRailEl.classList.add('is-active');
+    const jsonLines = formatAmbientRailJsonLines(payload, {
+      dir,
+      kind,
+      queueDepth: this.railQueue.length
+    });
+    this.enqueueAmbientBatch(jsonLines);
   }
 
   public pushAmbientProtocolLine(
@@ -3701,23 +3727,8 @@ export class ReadoutView {
     }
     this.ambientRailEl.classList.add('is-active');
 
-    const skipDuplicateTxHeader =
-      this.railHandshakeSeeded && pkt.id === 1 && pkt.dir === 'TX' && pkt.kind === 'REQ';
-    if (!skipDuplicateTxHeader) {
-      const dirTone: AmbientRailTone =
-        pkt.dir === 'TX' ? 'header-tx' : pkt.dir === 'RX' ? 'header-rx' : 'header-sys';
-      const summaryText = (pkt.summary || pkt.rawLine || '').replace(/\s+/g, ' ').trim();
-      this.enqueueAmbientLine(
-        `RAW#${String(pkt.id).padStart(2, '0')} [${pkt.dir}/${pkt.kind}] +${pkt.deltaMs}ms · ${pkt.bytes}B // ${summaryText}`,
-        dirTone,
-        true
-      );
-    }
-
-    const bodyLines = extractAmbientRailPacketBodyLines(pkt, this.railQueue.length);
-    for (const entry of bodyLines) {
-      this.enqueueAmbientLine(entry.text, entry.tone, false);
-    }
+    const jsonLines = formatAmbientRailPacketLines(pkt, this.railQueue.length);
+    this.enqueueAmbientBatch(jsonLines);
   }
 
   private tickAmbientProtocolRail(dt: number): void {
@@ -3769,15 +3780,15 @@ export class ReadoutView {
     const gearMult = kineticText.getGearMultiplier();
     let desiredCps: number;
     if (this.railHandshakePhase) {
-      desiredCps = 66;
+      desiredCps = 74;
     } else if (this.railStreamCompleted) {
-      desiredCps = Math.min(320, Math.max(190, queuedChars / 0.75));
-    } else if (queuedChars <= 240) {
-      desiredCps = 58 + (queuedChars / 240) * 16;
+      desiredCps = Math.min(440, Math.max(220, queuedChars / 0.65));
+    } else if (queuedChars <= 220) {
+      desiredCps = 68 + (queuedChars / 220) * 24;
     } else {
-      const norm = Math.min(1, (queuedChars - 240) / 1050);
-      const gearBoost = gearMult > 1.2 ? 1.18 : 1.0;
-      desiredCps = Math.min(315, (74 + norm * 236) * gearBoost);
+      const norm = Math.min(1, (queuedChars - 220) / 1150);
+      const gearBoost = gearMult > 1.2 ? 1.16 : 1.0;
+      desiredCps = Math.min(480, (92 + norm * 340) * gearBoost);
     }
 
     this.railCurrentCps += (desiredCps - this.railCurrentCps) * (1 - Math.exp(-10 * dt));
@@ -3793,7 +3804,7 @@ export class ReadoutView {
       this.railCharAccum += dt * this.railCurrentCps;
     }
 
-    this.railCharAccum = Math.min(28, this.railCharAccum);
+    this.railCharAccum = Math.min(34, this.railCharAccum);
 
     while (this.railCharAccum >= 1) {
       if (

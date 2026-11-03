@@ -744,19 +744,21 @@ body.shock-pulse .orbital-inspector-pod::after {
   --pulse-text: #fca5a5;
 }
 
-/* Layer 4A: Fixed 4-Line Persistent Ambient Protocol Rail */
+/* Layer 4A: Bottom-Left 4-Line Ambient Protocol Rail (Zero Command-Bar Collision) */
 .ambient-protocol-rail {
   position: fixed;
-  left: 50%;
-  bottom: calc(30px + var(--cmd-crosshair-h, 66px) + 8px);
-  transform: translate3d(-50%, 0, 0);
-  width: min(560px, 88vw);
-  height: 66px;
-  max-height: 66px;
+  left: 20px;
+  bottom: 22px;
+  transform: translate3d(0, 0, 0);
+  width: min(440px, calc(50vw - 320px));
+  max-width: calc(50vw - 320px);
+  height: 60px;
+  max-height: 60px;
   margin: 0;
-  padding: 0 2px;
+  padding: 0 0 0 7px;
   background: transparent;
   border: none;
+  border-left: 1px solid rgba(var(--accent-rgb), 0.18);
   box-shadow: none;
   overflow: hidden;
   pointer-events: none;
@@ -764,32 +766,31 @@ body.shock-pulse .orbital-inspector-pod::after {
   contain: layout style paint;
   z-index: 24;
   opacity: 0;
-  will-change: opacity, transform;
+  will-change: opacity;
   -webkit-mask-image: linear-gradient(
     to bottom,
-    transparent 0%,
-    rgba(0, 0, 0, 0.35) 35%,
-    #000 78%
+    rgba(0, 0, 0, 0.34) 0%,
+    rgba(0, 0, 0, 0.72) 32%,
+    #000 68%
   );
   mask-image: linear-gradient(
     to bottom,
-    transparent 0%,
-    rgba(0, 0, 0, 0.35) 35%,
-    #000 78%
+    rgba(0, 0, 0, 0.34) 0%,
+    rgba(0, 0, 0, 0.72) 32%,
+    #000 68%
   );
   transition:
     opacity 320ms var(--ease-snap),
-    bottom 0.42s var(--ease-expo),
-    width 0.42s var(--ease-expo);
+    border-color 0.25s ease;
 }
 
 .ambient-protocol-rail.is-active {
-  opacity: 1;
+  opacity: 0.88;
 }
 
 body.has-projection .ambient-protocol-rail {
-  bottom: calc(26px + var(--cmd-crosshair-h, 66px) + 8px);
-  width: min(540px, 86vw);
+  width: min(440px, calc(50vw - 310px));
+  max-width: calc(50vw - 310px);
 }
 
 /* Layer 4: Floating Command Crosshair */
@@ -823,10 +824,25 @@ body.has-projection .command-crosshair {
   border-color: var(--accent-primary);
 }
 
+@media (max-width: 1240px) {
+  .ambient-protocol-rail,
+  body.has-projection .ambient-protocol-rail {
+    left: 14px;
+    width: min(380px, calc(50vw - 310px));
+    max-width: calc(50vw - 310px);
+  }
+}
+
 @media (max-width: 1180px) {
   .visor-perimeter {
     left: 12px;
     right: 12px;
+  }
+}
+
+@media (max-width: 1080px), (max-height: 520px) {
+  .ambient-protocol-rail {
+    display: none;
   }
 }
 

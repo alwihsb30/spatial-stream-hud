@@ -749,51 +749,58 @@
   height: 100%;
   width: 100%;
   overflow: hidden;
+  pointer-events: none;
+  user-select: none;
 }
 
 .ambient-protocol-rail__line {
-  flex: 0 0 16.5px;
-  height: 16.5px;
-  min-height: 16.5px;
-  max-height: 16.5px;
+  flex: 0 0 15px;
+  height: 15px;
+  min-height: 15px;
+  max-height: 15px;
   font-family: var(--font-mono);
-  font-size: 11px;
-  line-height: 1.5;
+  font-size: 10px;
+  line-height: 15px;
+  letter-spacing: 0.01em;
   text-align: left;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  color: rgba(var(--accent-rgb), 0.78);
+  pointer-events: none;
+  user-select: none;
+  color: rgba(var(--accent-rgb), 0.54);
   text-shadow: 0 1px 6px rgba(0, 0, 0, 0.92);
 }
 
 .ambient-protocol-rail__line--header-tx {
-  color: rgba(var(--accent-rgb), 0.86);
+  color: rgba(var(--accent-rgb), 0.66);
 }
 
 .ambient-protocol-rail__line--header-rx {
-  color: rgba(var(--accent-cognition-rgb), 0.86);
+  color: rgba(var(--accent-cognition-rgb), 0.66);
 }
 
 .ambient-protocol-rail__line--header-sys {
-  color: rgba(var(--accent-ok-rgb), 0.84);
+  color: rgba(var(--accent-ok-rgb), 0.62);
 }
 
 .ambient-protocol-rail__line--key {
-  color: rgba(var(--accent-rgb), 0.76);
+  color: rgba(var(--accent-rgb), 0.56);
 }
 
 .ambient-protocol-rail__line--body {
-  color: rgba(190, 216, 234, 0.74);
+  color: var(--text-muted);
+  opacity: 0.78;
 }
 
 .ambient-protocol-rail__caret {
   display: inline-block;
   margin-left: 1px;
-  color: rgba(var(--accent-rgb), 0.92);
-  font-size: 10px;
+  color: rgba(var(--accent-rgb), 0.72);
+  font-size: 9.5px;
   line-height: 1;
   vertical-align: baseline;
+  pointer-events: none;
 }
 
 @keyframes ambientCaretBlink {
@@ -1268,8 +1275,9 @@
   opacity: 0.85;
 }
 
-/* 1-Line Narrow Live Wire Ticker (Replaces Live Chat Waterfall) */
+/* Legacy 1-Line Live Wire Ticker (Superseded by Bottom-Left 4-Line JSON Protocol Rail) */
 .live-wire-ticker {
+  display: none !important;
   position: fixed;
   left: 24px;
   bottom: 22px;
