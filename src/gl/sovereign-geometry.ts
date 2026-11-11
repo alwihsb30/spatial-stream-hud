@@ -33,6 +33,14 @@ export const CORE_ARCHITECTURE_SPECS = {
   maxCoreAssemblyRadius: 1.43
 } as const;
 
+export const CORE_KINETIC_BOUNDS = {
+  innerCoreHitRadius: 0.86,
+  fullCoreHitRadius: CORE_ARCHITECTURE_SPECS.maxCoreAssemblyRadius,
+  irisMinApertureRad: -0.042,
+  irisMaxApertureRad: 0.088,
+  sonarDatumRadius: 6.4
+} as const;
+
 export const SATELLITE_ENVELOPE_SPECS = {
   maxBodyRadius: 0.0215,
   maxInnerMechRadius: 0.0265,
@@ -1402,4 +1410,14 @@ export function buildSatelliteInstrumentGeometries(
     case 'VERNIER_RADAR':
       return { spec, ...buildTelemetryInstrument() };
   }
+}
+
+/**
+ * Builds the pre-allocated unit spherical wavefront shell used for 3D Sonar Sweep pulses.
+ * Scaled uniformly via GPU transform (`mesh.scale.setScalar(radius)`) with zero per-frame allocations.
+ */
+export function buildSonarSweepShellGeometry(): THREE.BufferGeometry {
+  const geom = new THREE.SphereGeometry(1.0, 40, 28);
+  geom.computeBoundingSphere();
+  return geom;
 }

@@ -5,6 +5,29 @@ import { SpokenTimingSnapshot } from '../ui/core-pulse-word';
 const MUTE_KEY = 'aegis_mk85_sfx_mute';
 const VOCAL_KEY = 'aegis_mk85_vocal_v2';
 
+export interface SpeechSafeGainInput {
+  baseGain: number;
+  intensity?: number;
+  ttsSpeaking: boolean;
+  muted: boolean;
+  maxGain?: number;
+}
+
+/**
+ * Pure gain-staging helper ensuring heavy machinery SFX yield cleanly to TTS voice
+ * (`0.28x` ducking) and never clip or exceed master headroom (`<= 0.44`).
+ */
+export function computeSpeechSafeSfxGain(input: SpeechSafeGainInput): number {
+  if (input.muted) return 0;
+  const safeBase = Number.isFinite(input.baseGain) ? Math.max(0, input.baseGain) : 0;
+  const rawIntensity = input.intensity ?? 1;
+  const safeIntensity = Number.isFinite(rawIntensity) ? Math.max(0, Math.min(1.5, rawIntensity)) : 1;
+  const rawMax = input.maxGain ?? 0.44;
+  const maxCeiling = Number.isFinite(rawMax) ? Math.max(0, Math.min(0.44, rawMax)) : 0.44;
+  const duckScale = input.ttsSpeaking ? 0.28 : 1.0;
+  return Math.min(maxCeiling, safeBase * safeIntensity * duckScale);
+}
+
 export interface VoiceTranscriptUpdate {
   committed: string;
   interim: string;
@@ -210,7 +233,8 @@ class AudioEngine {
   private preCompressorBus: GainNode | null = null;
   private masterGain: GainNode | null = null;
   private turbineNoiseBuffer: AudioBuffer | null = null;
-  private muted: boolean = localStorage.getItem(MUTE_KEY) === '1';
+  private muted: boolean =
+    typeof localStorage !== 'undefined' && localStorage.getItem(MUTE_KEY) === '1';
 
   // Voice Input & Dual-Feed Mic FFT
   private recognition: SpeechRecognitionInstance | null = null;
@@ -228,7 +252,8 @@ class AudioEngine {
   private activeVoiceCallbacks: VoiceCallbacks | null = null;
 
   // Natural Spoken AI (VOCAL: ON Default) + Dual-Lock Syllable Envelope
-  private vocalOutEnabled: boolean = localStorage.getItem(VOCAL_KEY) !== '0';
+  private vocalOutEnabled: boolean =
+    typeof localStorage === 'undefined' || localStorage.getItem(VOCAL_KEY) !== '0';
   private cachedVoices: SpeechSynthesisVoice[] = [];
   private turnLangLock: 'id' | 'en' | null = null;
   private preferredLocaleLock: string | null = null;
@@ -258,8 +283,16 @@ class AudioEngine {
   // Continuous Overcharge Turbine Synth
   private overchargeOsc1: OscillatorNode | null = null;
   private overchargeOsc2: OscillatorNode | null = null;
+  private overchargeSubOsc: OscillatorNode | null = null;
   private overchargeFilter: BiquadFilterNode | null = null;
   private overchargeGain: GainNode | null = null;
+
+  // Rate limiters for Core Sovereign OS tactile machinery cues
+  private lastVernierRatchetPerf = 0;
+  private lastBrakePerf = 0;
+  private lastResonanceTapPerf = 0;
+  private lastFocusLockPerf = 0;
+  private lastSonarPerf = 0;
 
   // Heavy Reactor Compute Turbine (42Hz + 84Hz + 126Hz + Detuned Saw + LFO Modulated Resonant Lowpass)
   private cogOscSub42: OscillatorNode | null = null;
@@ -367,7 +400,9 @@ class AudioEngine {
 
   public setMuted(mute: boolean): void {
     this.muted = mute;
-    localStorage.setItem(MUTE_KEY, mute ? '1' : '0');
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(MUTE_KEY, mute ? '1' : '0');
+    }
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(mute ? 0 : 0.46, this.ctx.currentTime, 0.02);
     }
@@ -375,7 +410,9 @@ class AudioEngine {
 
   public setVocalOutEnabled(enabled: boolean): void {
     this.vocalOutEnabled = enabled;
-    localStorage.setItem(VOCAL_KEY, enabled ? '1' : '0');
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(VOCAL_KEY, enabled ? '1' : '0');
+    }
     if (!enabled) {
       this.cancelSpeech();
     }
@@ -1849,14 +1886,24 @@ class AudioEngine {
 
     const now = this.ctx.currentTime;
     if (clamped > 0.02) {
-      if (!this.overchargeOsc1 || !this.overchargeOsc2 || !this.overchargeGain || !this.overchargeFilter) {
+      if (
+        !this.overchargeOsc1 ||
+        !this.overchargeOsc2 ||
+        !this.overchargeSubOsc ||
+        !this.overchargeGain ||
+        !this.overchargeFilter
+      ) {
         const osc1 = this.ctx.createOscillator();
         const osc2 = this.ctx.createOscillator();
+        const subOsc = this.ctx.createOscillator();
+        const subMix = this.ctx.createGain();
         const filter = this.ctx.createBiquadFilter();
         const gain = this.ctx.createGain();
 
         osc1.type = 'sawtooth';
         osc2.type = 'triangle';
+        subOsc.type = 'sine';
+        subMix.gain.value = 0.45;
         filter.type = 'lowpass';
         filter.Q.value = 3.6;
 
@@ -1864,20 +1911,32 @@ class AudioEngine {
         osc1.connect(filter);
         osc2.connect(filter);
         filter.connect(gain);
+        subOsc.connect(subMix);
+        subMix.connect(gain);
         gain.connect(this.preCompressorBus);
 
         osc1.start(now);
         osc2.start(now);
+        subOsc.start(now);
         this.overchargeOsc1 = osc1;
         this.overchargeOsc2 = osc2;
+        this.overchargeSubOsc = subOsc;
         this.overchargeFilter = filter;
         this.overchargeGain = gain;
       }
 
+      const targetGain = computeSpeechSafeSfxGain({
+        baseGain: 0.06 + clamped * 0.24,
+        intensity: 1.0,
+        ttsSpeaking: this.ttsSpeaking,
+        muted: this.muted,
+        maxGain: 0.32
+      });
       this.overchargeOsc1.frequency.setTargetAtTime(52 + clamped * 240, now, 0.04);
       this.overchargeOsc2.frequency.setTargetAtTime(104 + clamped * 480, now, 0.04);
+      this.overchargeSubOsc.frequency.setTargetAtTime(36 + clamped * 22, now, 0.04);
       this.overchargeFilter.frequency.setTargetAtTime(240 + clamped * 2400, now, 0.05);
-      this.overchargeGain.gain.setTargetAtTime(0.06 + clamped * 0.28, now, 0.04);
+      this.overchargeGain.gain.setTargetAtTime(Math.max(0.0001, targetGain), now, 0.04);
     } else if (this.overchargeGain) {
       this.overchargeGain.gain.setTargetAtTime(0.0001, now, 0.035);
     }
@@ -1887,61 +1946,510 @@ class AudioEngine {
     this.setOverchargeLevel(0);
     if (!this.canPlaySfx() || !this.ctx || !this.preCompressorBus) return;
     const now = this.ctx.currentTime;
-    const power = Math.max(0.4, Math.min(1, intensity));
+    const power = Math.max(0.35, Math.min(1.0, intensity));
 
-    const osc = this.ctx.createOscillator();
-    const harm = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.type = 'sine';
-    harm.type = 'sawtooth';
-    osc.frequency.setValueAtTime(180, now);
-    osc.frequency.exponentialRampToValueAtTime(30, now + 0.38);
-    harm.frequency.setValueAtTime(90, now);
-    harm.frequency.exponentialRampToValueAtTime(30, now + 0.38);
+    const subPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.42,
+      intensity: power,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.44
+    });
+    const ventPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.20,
+      intensity: power,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.26
+    });
+    const latchPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.14,
+      intensity: power,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.18
+    });
 
-    const lpf = this.ctx.createBiquadFilter();
-    lpf.type = 'lowpass';
-    lpf.frequency.setValueAtTime(950, now);
-    lpf.frequency.exponentialRampToValueAtTime(140, now + 0.36);
-
-    gain.gain.setValueAtTime(0.52 * power, now);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.42);
-    osc.connect(lpf);
-    harm.connect(lpf);
-    lpf.connect(gain);
-    gain.connect(this.preCompressorBus);
-    osc.start(now);
-    harm.start(now);
-    osc.stop(now + 0.44);
-    harm.stop(now + 0.44);
-  }
-
-  public playSonarPing(): void {
-    if (!this.canPlaySfx() || !this.ctx || !this.preCompressorBus) return;
-    const now = this.ctx.currentTime;
-    [
-      { offset: 0, gainVal: 0.22 },
-      { offset: 0.24, gainVal: 0.075 }
-    ].forEach(({ offset, gainVal }) => {
-      if (!this.ctx || !this.preCompressorBus) return;
+    if (subPeak > 0.0005) {
       const osc = this.ctx.createOscillator();
-      const sub = this.ctx.createOscillator();
+      const harm = this.ctx.createOscillator();
+      const lpf = this.ctx.createBiquadFilter();
       const gain = this.ctx.createGain();
       osc.type = 'sine';
-      sub.type = 'triangle';
-      osc.frequency.setValueAtTime(1180, now + offset);
-      sub.frequency.setValueAtTime(590, now + offset);
-      gain.gain.setValueAtTime(0.0001, now + offset);
-      gain.gain.linearRampToValueAtTime(gainVal, now + offset + 0.008);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + 0.32);
-      osc.connect(gain);
-      sub.connect(gain);
+      harm.type = 'sawtooth';
+      osc.frequency.setValueAtTime(168, now);
+      osc.frequency.exponentialRampToValueAtTime(27, now + 0.42);
+      harm.frequency.setValueAtTime(84, now);
+      harm.frequency.exponentialRampToValueAtTime(27, now + 0.42);
+
+      lpf.type = 'lowpass';
+      lpf.frequency.setValueAtTime(920, now);
+      lpf.frequency.exponentialRampToValueAtTime(120, now + 0.40);
+
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(subPeak, now + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.44);
+      osc.connect(lpf);
+      harm.connect(lpf);
+      lpf.connect(gain);
       gain.connect(this.preCompressorBus);
-      osc.start(now + offset);
-      sub.start(now + offset);
-      osc.stop(now + offset + 0.34);
-      sub.stop(now + offset + 0.34);
+      osc.start(now);
+      harm.start(now);
+      osc.stop(now + 0.46);
+      harm.stop(now + 0.46);
+    }
+
+    if (this.turbineNoiseBuffer && ventPeak > 0.0005) {
+      const air = this.ctx.createBufferSource();
+      air.buffer = this.turbineNoiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.Q.value = 2.0;
+      bp.frequency.setValueAtTime(620, now);
+      bp.frequency.exponentialRampToValueAtTime(140, now + 0.26);
+
+      const nGain = this.ctx.createGain();
+      nGain.gain.setValueAtTime(0.0001, now);
+      nGain.gain.linearRampToValueAtTime(ventPeak, now + 0.015);
+      nGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.28);
+      air.connect(bp);
+      bp.connect(nGain);
+      nGain.connect(this.preCompressorBus);
+      air.start(now);
+      air.stop(now + 0.30);
+    }
+
+    if (latchPeak > 0.0005) {
+      const tLatch = now + 0.03;
+      const latchA = this.ctx.createOscillator();
+      const latchB = this.ctx.createOscillator();
+      const bp = this.ctx.createBiquadFilter();
+      const gain = this.ctx.createGain();
+      latchA.type = 'triangle';
+      latchB.type = 'sine';
+      latchA.frequency.setValueAtTime(760, tLatch);
+      latchA.frequency.exponentialRampToValueAtTime(310, tLatch + 0.065);
+      latchB.frequency.setValueAtTime(1240, tLatch);
+      latchB.frequency.exponentialRampToValueAtTime(620, tLatch + 0.065);
+
+      bp.type = 'bandpass';
+      bp.Q.value = 4.6;
+      bp.frequency.setValueAtTime(980, tLatch);
+
+      gain.gain.setValueAtTime(0.0001, tLatch);
+      gain.gain.linearRampToValueAtTime(latchPeak, tLatch + 0.004);
+      gain.gain.exponentialRampToValueAtTime(0.0001, tLatch + 0.075);
+
+      latchA.connect(bp);
+      latchB.connect(bp);
+      bp.connect(gain);
+      gain.connect(this.preCompressorBus);
+      latchA.start(tLatch);
+      latchB.start(tLatch);
+      latchA.stop(tLatch + 0.08);
+      latchB.stop(tLatch + 0.08);
+    }
+  }
+
+  /**
+   * Metallic titanium/brass vernier escapement ratchet ticks synced to Astrolabe flywheel speed.
+   */
+  public playCoreVernierRatchet(speedNorm: number, panX = 0): void {
+    const nowPerf = performance.now();
+    if (nowPerf - this.lastVernierRatchetPerf < 36) return;
+    this.lastVernierRatchetPerf = nowPerf;
+    if (!this.canPlaySfx() || !this.ctx || !this.preCompressorBus) return;
+
+    const norm = Math.max(0, Math.min(1, speedNorm));
+    const tickPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.065 + norm * 0.045,
+      intensity: 1.0,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.11
     });
+    if (tickPeak <= 0.0005) return;
+
+    const now = this.ctx.currentTime;
+    const dest = this.createStereoTarget(panX);
+    const jitter = 0.97 + Math.random() * 0.06;
+
+    const clickOsc = this.ctx.createOscillator();
+    const harmOsc = this.ctx.createOscillator();
+    const bp = this.ctx.createBiquadFilter();
+    const clickGain = this.ctx.createGain();
+    clickOsc.type = 'triangle';
+    harmOsc.type = 'sine';
+    clickOsc.frequency.setValueAtTime(1650 * jitter, now);
+    clickOsc.frequency.exponentialRampToValueAtTime(920 * jitter, now + 0.024);
+    harmOsc.frequency.setValueAtTime(2480 * jitter, now);
+    harmOsc.frequency.exponentialRampToValueAtTime(1820 * jitter, now + 0.024);
+
+    bp.type = 'bandpass';
+    bp.Q.value = 6.2;
+    bp.frequency.setValueAtTime(1550 * jitter, now);
+
+    clickGain.gain.setValueAtTime(0.0001, now);
+    clickGain.gain.linearRampToValueAtTime(tickPeak, now + 0.0025);
+    clickGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.028);
+
+    clickOsc.connect(bp);
+    harmOsc.connect(bp);
+    bp.connect(clickGain);
+    clickGain.connect(dest);
+    clickOsc.start(now);
+    harmOsc.start(now);
+    clickOsc.stop(now + 0.032);
+    harmOsc.stop(now + 0.032);
+
+    const detent = this.ctx.createOscillator();
+    const detentGain = this.ctx.createGain();
+    detent.type = 'triangle';
+    detent.frequency.setValueAtTime((195 + 85 * norm) * jitter, now);
+    detent.frequency.exponentialRampToValueAtTime(92, now + 0.034);
+    detentGain.gain.setValueAtTime(0.0001, now);
+    detentGain.gain.linearRampToValueAtTime(tickPeak * 0.65, now + 0.003);
+    detentGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.038);
+
+    detent.connect(detentGain);
+    detentGain.connect(dest);
+    detent.start(now);
+    detent.stop(now + 0.042);
+  }
+
+  /**
+   * Heavy Magnetic Brake arrest: sub-bass kinetic thud + solenoid clamp + iris lock detent.
+   */
+  public playCoreMagneticBrake(intensity = 1.0, panX = 0): void {
+    const nowPerf = performance.now();
+    if (nowPerf - this.lastBrakePerf < 160) return;
+    this.lastBrakePerf = nowPerf;
+    if (!this.canPlaySfx() || !this.ctx || !this.preCompressorBus) return;
+
+    const pwr = Math.max(0.3, Math.min(1.2, intensity));
+    const subPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.34,
+      intensity: pwr,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.42
+    });
+    const clampPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.22,
+      intensity: pwr,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.30
+    });
+    const latchPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.18,
+      intensity: pwr,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.24
+    });
+    if (subPeak <= 0.0005) return;
+
+    const now = this.ctx.currentTime;
+    const dest = this.createStereoTarget(panX);
+
+    const sub = this.ctx.createOscillator();
+    const subHarm = this.ctx.createOscillator();
+    const subGain = this.ctx.createGain();
+    sub.type = 'sine';
+    subHarm.type = 'triangle';
+    sub.frequency.setValueAtTime(124, now);
+    sub.frequency.exponentialRampToValueAtTime(28, now + 0.22);
+    subHarm.frequency.setValueAtTime(62, now);
+    subHarm.frequency.exponentialRampToValueAtTime(28, now + 0.22);
+    subGain.gain.setValueAtTime(0.0001, now);
+    subGain.gain.linearRampToValueAtTime(subPeak, now + 0.006);
+    subGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.24);
+    sub.connect(subGain);
+    subHarm.connect(subGain);
+    subGain.connect(dest);
+    sub.start(now);
+    subHarm.start(now);
+    sub.stop(now + 0.25);
+    subHarm.stop(now + 0.25);
+
+    const clampOsc = this.ctx.createOscillator();
+    const clampBp = this.ctx.createBiquadFilter();
+    const clampGain = this.ctx.createGain();
+    clampOsc.type = 'sawtooth';
+    clampOsc.frequency.setValueAtTime(540, now);
+    clampOsc.frequency.exponentialRampToValueAtTime(130, now + 0.14);
+    clampBp.type = 'bandpass';
+    clampBp.Q.value = 3.6;
+    clampBp.frequency.setValueAtTime(680, now);
+    clampBp.frequency.exponentialRampToValueAtTime(180, now + 0.14);
+    clampGain.gain.setValueAtTime(0.0001, now);
+    clampGain.gain.linearRampToValueAtTime(clampPeak, now + 0.005);
+    clampGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
+    clampOsc.connect(clampBp);
+    clampBp.connect(clampGain);
+    clampGain.connect(dest);
+    clampOsc.start(now);
+    clampOsc.stop(now + 0.17);
+
+    const tLatch = now + 0.022;
+    const latchA = this.ctx.createOscillator();
+    const latchB = this.ctx.createOscillator();
+    const latchBp = this.ctx.createBiquadFilter();
+    const latchGain = this.ctx.createGain();
+    latchA.type = 'triangle';
+    latchB.type = 'sine';
+    latchA.frequency.setValueAtTime(740, tLatch);
+    latchA.frequency.exponentialRampToValueAtTime(420, tLatch + 0.05);
+    latchB.frequency.setValueAtTime(1190, tLatch);
+    latchB.frequency.exponentialRampToValueAtTime(710, tLatch + 0.05);
+    latchBp.type = 'bandpass';
+    latchBp.Q.value = 5.0;
+    latchBp.frequency.setValueAtTime(920, tLatch);
+    latchGain.gain.setValueAtTime(0.0001, tLatch);
+    latchGain.gain.linearRampToValueAtTime(latchPeak, tLatch + 0.003);
+    latchGain.gain.exponentialRampToValueAtTime(0.0001, tLatch + 0.06);
+    latchA.connect(latchBp);
+    latchB.connect(latchBp);
+    latchBp.connect(latchGain);
+    latchGain.connect(dest);
+    latchA.start(tLatch);
+    latchB.start(tLatch);
+    latchA.stop(tLatch + 0.065);
+    latchB.stop(tLatch + 0.065);
+  }
+
+  /**
+   * Direct Core Calibration Pulse: deep servo micro-thump + twin iris aperture flutter resonant pings.
+   */
+  public playCoreResonanceTap(panX = 0): void {
+    const nowPerf = performance.now();
+    if (nowPerf - this.lastResonanceTapPerf < 120) return;
+    this.lastResonanceTapPerf = nowPerf;
+    if (!this.canPlaySfx() || !this.ctx || !this.preCompressorBus) return;
+
+    const thumpPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.22,
+      intensity: 1.0,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.28
+    });
+    const pingPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.11,
+      intensity: 1.0,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.15
+    });
+    if (thumpPeak <= 0.0005) return;
+
+    const now = this.ctx.currentTime;
+    const dest = this.createStereoTarget(panX);
+
+    const thump = this.ctx.createOscillator();
+    const thumpGain = this.ctx.createGain();
+    thump.type = 'sine';
+    thump.frequency.setValueAtTime(148, now);
+    thump.frequency.exponentialRampToValueAtTime(48, now + 0.085);
+    thumpGain.gain.setValueAtTime(0.0001, now);
+    thumpGain.gain.linearRampToValueAtTime(thumpPeak, now + 0.005);
+    thumpGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.095);
+    thump.connect(thumpGain);
+    thumpGain.connect(dest);
+    thump.start(now);
+    thump.stop(now + 0.10);
+
+    const fireIrisPing = (offsetSec: number, fStart: number, fEnd: number) => {
+      if (!this.ctx) return;
+      const t0 = now + offsetSec;
+      const osc = this.ctx.createOscillator();
+      const bp = this.ctx.createBiquadFilter();
+      const g = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(fStart, t0);
+      osc.frequency.exponentialRampToValueAtTime(fEnd, t0 + 0.055);
+      bp.type = 'bandpass';
+      bp.Q.value = 4.4;
+      bp.frequency.setValueAtTime((fStart + fEnd) * 0.55, t0);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(pingPeak, t0 + 0.004);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.068);
+      osc.connect(bp);
+      bp.connect(g);
+      g.connect(dest);
+      osc.start(t0);
+      osc.stop(t0 + 0.072);
+    };
+
+    fireIrisPing(0, 415, 622);
+    fireIrisPing(0.042, 588, 392);
+  }
+
+  /**
+   * Weighted Orbital Focus Lock: low-end iris servo sweep + machined lock detent clack.
+   */
+  public playOrbitalFocusLock(panX = 0, isCoreReturn = false): void {
+    const nowPerf = performance.now();
+    if (nowPerf - this.lastFocusLockPerf < 140) return;
+    this.lastFocusLockPerf = nowPerf;
+    if (!this.canPlaySfx() || !this.ctx || !this.preCompressorBus) return;
+
+    const servoPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.24,
+      intensity: 1.0,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.32
+    });
+    const clackPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.14,
+      intensity: 1.0,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.19
+    });
+    if (servoPeak <= 0.0005) return;
+
+    const now = this.ctx.currentTime;
+    const dest = this.createStereoTarget(panX);
+
+    const servo = this.ctx.createOscillator();
+    const sub = this.ctx.createOscillator();
+    const lpf = this.ctx.createBiquadFilter();
+    const gain = this.ctx.createGain();
+
+    servo.type = 'sawtooth';
+    sub.type = 'sine';
+    servo.frequency.setValueAtTime(isCoreReturn ? 210 : 120, now);
+    servo.frequency.exponentialRampToValueAtTime(isCoreReturn ? 82 : 240, now + 0.14);
+    sub.frequency.setValueAtTime(isCoreReturn ? 105 : 60, now);
+    sub.frequency.exponentialRampToValueAtTime(isCoreReturn ? 41 : 96, now + 0.16);
+
+    lpf.type = 'lowpass';
+    lpf.Q.value = 2.8;
+    lpf.frequency.setValueAtTime(isCoreReturn ? 680 : 320, now);
+    lpf.frequency.exponentialRampToValueAtTime(isCoreReturn ? 220 : 940, now + 0.15);
+
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(servoPeak, now + 0.014);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
+
+    servo.connect(lpf);
+    sub.connect(lpf);
+    lpf.connect(gain);
+    gain.connect(dest);
+    servo.start(now);
+    sub.start(now);
+    servo.stop(now + 0.19);
+    sub.stop(now + 0.19);
+
+    const tClack = now + 0.045;
+    const clack = this.ctx.createOscillator();
+    const clackBp = this.ctx.createBiquadFilter();
+    const clackGain = this.ctx.createGain();
+    clack.type = 'triangle';
+    clack.frequency.setValueAtTime(isCoreReturn ? 520 : 880, tClack);
+    clack.frequency.exponentialRampToValueAtTime(isCoreReturn ? 280 : 490, tClack + 0.048);
+    clackBp.type = 'bandpass';
+    clackBp.Q.value = 4.8;
+    clackBp.frequency.setValueAtTime(isCoreReturn ? 520 : 860, tClack);
+    clackGain.gain.setValueAtTime(0.0001, tClack);
+    clackGain.gain.linearRampToValueAtTime(clackPeak, tClack + 0.003);
+    clackGain.gain.exponentialRampToValueAtTime(0.0001, tClack + 0.056);
+    clack.connect(clackBp);
+    clackBp.connect(clackGain);
+    clackGain.connect(dest);
+    clack.start(tClack);
+    clack.stop(tClack + 0.06);
+  }
+
+  public playSonarPing(panX = 0): void {
+    const nowPerf = performance.now();
+    if (nowPerf - this.lastSonarPerf < 140) return;
+    this.lastSonarPerf = nowPerf;
+    if (!this.canPlaySfx() || !this.ctx || !this.preCompressorBus) return;
+
+    const subPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.26,
+      intensity: 1.0,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.34
+    });
+    const bellPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.16,
+      intensity: 1.0,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.22
+    });
+    if (subPeak <= 0.0005 && bellPeak <= 0.0005) return;
+
+    const now = this.ctx.currentTime;
+    const mainDest = this.createStereoTarget(panX);
+
+    // 1. Deep chamber sub-bass wave (92Hz -> 38Hz)
+    if (subPeak > 0.0005) {
+      const subWave = this.ctx.createOscillator();
+      const subGain = this.ctx.createGain();
+      subWave.type = 'sine';
+      subWave.frequency.setValueAtTime(92, now);
+      subWave.frequency.exponentialRampToValueAtTime(38, now + 0.46);
+      subGain.gain.setValueAtTime(0.0001, now);
+      subGain.gain.linearRampToValueAtTime(subPeak, now + 0.012);
+      subGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.48);
+      subWave.connect(subGain);
+      subGain.connect(mainDest);
+      subWave.start(now);
+      subWave.stop(now + 0.50);
+    }
+
+    // 2. Resonant Sovereign OS metallic sonar bell triad + distance-timed cavernous echoes
+    if (bellPeak > 0.0005) {
+      const bellFreqs = [528, 1058, 1586];
+      const echoes = [
+        { offset: 0, gainScale: 1.0, dur: 0.55, cutoff: 1900, pan: panX },
+        { offset: 0.36, gainScale: 0.42, dur: 0.44, cutoff: 1150, pan: -panX * 0.4 },
+        { offset: 0.70, gainScale: 0.20, dur: 0.38, cutoff: 780, pan: panX * 0.35 }
+      ];
+
+      for (const echo of echoes) {
+        const t0 = now + echo.offset;
+        const dest = this.createStereoTarget(echo.pan);
+        const bp = this.ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.Q.value = 5.5;
+        bp.frequency.setValueAtTime(920, t0);
+        bp.frequency.exponentialRampToValueAtTime(640, t0 + echo.dur);
+
+        const lpf = this.ctx.createBiquadFilter();
+        lpf.type = 'lowpass';
+        lpf.frequency.setValueAtTime(echo.cutoff, t0);
+
+        const gain = this.ctx.createGain();
+        gain.gain.setValueAtTime(0.0001, t0);
+        gain.gain.linearRampToValueAtTime(bellPeak * echo.gainScale, t0 + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + echo.dur);
+
+        bp.connect(lpf);
+        lpf.connect(gain);
+        gain.connect(dest);
+
+        bellFreqs.forEach((freq, idx) => {
+          if (!this.ctx) return;
+          const osc = this.ctx.createOscillator();
+          const mix = this.ctx.createGain();
+          osc.type = idx === 1 ? 'triangle' : 'sine';
+          osc.frequency.setValueAtTime(freq, t0);
+          mix.gain.value = idx === 0 ? 0.55 : idx === 1 ? 0.32 : 0.16;
+          osc.connect(mix);
+          mix.connect(bp);
+          osc.start(t0);
+          osc.stop(t0 + echo.dur + 0.02);
+        });
+      }
+    }
   }
 
   public playColdBoot(): void {

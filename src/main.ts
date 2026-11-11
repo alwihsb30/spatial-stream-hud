@@ -3,6 +3,7 @@ import './styles/layout.css';
 import './styles/hud-components.css';
 
 import { NeuralCoreScene } from './gl/NeuralCoreScene';
+import { CORE_KINETIC_CONSTANTS, CoreKineticController } from './gl/core-kinetics';
 import { audioEngine } from './services/audio-engine';
 import {
   buildDemoChunks,
@@ -214,15 +215,11 @@ class AegisApp {
   private slashIndex = 0;
   private suppressLineBreak = false;
 
-  // Direct 3D Core Drag-to-Orbit & Hold-to-Overcharge state
-  private coreGestureActive = false;
-  private coreGestureDragging = false;
-  private coreGestureStartX = 0;
-  private coreGestureStartY = 0;
-  private coreLastX = 0;
-  private coreLastY = 0;
+  // Direct 3D Core Kinetic Gestures (Inertia Spin, Sonar Sweep, Iris Overcharge, Magnetic Brake, Resonance Tap)
+  private coreKinetics = new CoreKineticController();
   private coreHoldTimer: number | null = null;
-  private coreOverchargeArmed = false;
+  private coreCameraOrbiting = false;
+  private lastCorePanX = 0;
 
   constructor() {
     localStorage.removeItem('aegis_mk85_kernel');
@@ -277,6 +274,7 @@ class AegisApp {
         if (target !== 'IDLE' && target !== 'CORE_SPEAK') {
           const activeZone: PodZone = zone ?? 'right-upper';
           this.core3D.triggerEnergyShockwaveRing(0.32, false, 0.48);
+          audioEngine.playOrbitalFocusLock(this.visorFx.getNodePanX(target), false);
 
           this.visorFx.setAutoBloomNode(target);
           this.readout.openPod(target, { source: 'director', zone: activeZone });
@@ -291,6 +289,7 @@ class AegisApp {
           this.visorFx.setAutoBloomNode(null);
           this.readout.closePod({ source: 'director' });
           this.core3D.triggerEnergyShockwaveRing(0.32, false, 0.48);
+          audioEngine.playOrbitalFocusLock(this.lastCorePanX, true);
           this.directorTargetLabel.textContent = 'CORE_SPEAK';
         } else {
           this.visorFx.setAutoBloomNode(null);
@@ -330,8 +329,10 @@ class AegisApp {
         if (nodeId) {
           this.visorFx.setAutoBloomNode(null);
           this.core3D.setManualPodFocus(nodeId, dockSide, zone);
+          audioEngine.playOrbitalFocusLock(this.visorFx.getNodePanX(nodeId), false);
         } else {
           this.core3D.resetCameraToDefault();
+          audioEngine.playOrbitalFocusLock(this.lastCorePanX, true);
         }
         this.syncPodTelemetryUI();
       }
@@ -567,7 +568,8 @@ class AegisApp {
       answerStagedWaiting: this.director.isAnswerStaged(),
       presentationActive: this.presentationActive,
       autoBloomNode: this.visorFx.getAutoBloomNodeId(),
-      corePulseActive: this.corePulse.isActive()
+      corePulseActive: this.corePulse.isActive(),
+      coreKinetics: this.coreKinetics.getDiagnosticsSnapshot(performance.now())
     });
 
     const initialKernel = this.loadKernelPrefs();
@@ -819,6 +821,7 @@ class AegisApp {
         corePulseActive: this.corePulse.isActive(),
         kineticActiveStreams: kineticText.getActiveCount()
       },
+      coreKinetics: this.coreKinetics.getDiagnosticsSnapshot(performance.now()),
       recentEvents: this.runtimeEvents
     });
   }
@@ -1004,14 +1007,24 @@ class AegisApp {
 
       const audioLevel = audioEngine.sampleSpectrum(this.fftBins, ts / 1000);
       this.core3D.feedFftBins(this.fftBins, audioLevel);
+
+      const kineticFrame = this.coreKinetics.tick(dt, ts);
+      if (kineticFrame.emitVernierTick) {
+        audioEngine.playCoreVernierRatchet(kineticFrame.vernierSpeedNorm, this.lastCorePanX);
+      }
+      this.core3D.setCoreKineticFrame(kineticFrame);
       this.core3D.updateAndRender(dt);
 
-      const ocLevel = this.core3D.getOverchargeLevel();
-      if (this.coreOverchargeArmed || ocLevel > 0.02) {
+      const ocLevel = Math.max(this.core3D.getOverchargeLevel(), kineticFrame.overchargeLevel);
+      if (this.coreKinetics.isOverchargeArmed() || ocLevel > 0.02) {
         audioEngine.setOverchargeLevel(ocLevel);
       }
 
       const projection = this.core3D.projectCallouts(this.viewportW, this.viewportH);
+      this.lastCorePanX = Math.max(
+        -0.85,
+        Math.min(0.85, (projection.coreX / Math.max(1, this.viewportW)) * 2 - 1)
+      );
       this.tactileHud.updateCoreBounds(
         projection.coreX,
         projection.coreY,
@@ -1156,10 +1169,37 @@ class AegisApp {
     return target.id === 'webgl-core' || target.id === 'visor-hud';
   }
 
+  private triggerTacticalSonar(bypassCooldown = false): boolean {
+    const launched = this.coreKinetics.triggerSonarSweep(performance.now(), bypassCooldown);
+    if (!launched) return false;
+    this.core3D.triggerKineticImpact('sonar', 1.0);
+    this.visorFx.triggerSonarPing();
+    this.logRuntimeEvent('MODE', 'CORE_SONAR_SWEEP');
+    return true;
+  }
+
   private bindGlobalUi(): void {
     document.addEventListener('visibilitychange', () => {
       this.pausedByVisibility = document.hidden;
-      if (!document.hidden) {
+      if (document.hidden) {
+        this.cancelHoldTimer();
+        if (this.coreKinetics.isPointerActive()) {
+          this.coreKinetics.onPointerUp({
+            x: 0,
+            y: 0,
+            nowMs: performance.now(),
+            hasOpenPod: false,
+            cancelled: true
+          });
+        }
+        if (this.coreCameraOrbiting) {
+          this.coreCameraOrbiting = false;
+          this.core3D.endOrbitDrag();
+        }
+        document.body.classList.remove('is-orbiting');
+        this.core3D.setOverchargeTarget(0);
+        audioEngine.setOverchargeLevel(0);
+      } else {
         this.lastRafTime = performance.now();
       }
     });
@@ -1183,37 +1223,51 @@ class AegisApp {
       (e) => {
         this.core3D.setPointerScreen(e.clientX, e.clientY);
 
-        if (this.coreGestureActive) {
-          const dx = e.clientX - this.coreLastX;
-          const dy = e.clientY - this.coreLastY;
-          this.coreLastX = e.clientX;
-          this.coreLastY = e.clientY;
+        if (!this.coreKinetics.isPointerActive()) return;
+        const hasOpenPod = Boolean(this.readout.getOpenNodeId());
+        const hit = this.core3D.hitTestCore(e.clientX, e.clientY, hasOpenPod);
+        const moveOutcome = this.coreKinetics.onPointerMove({
+          x: e.clientX,
+          y: e.clientY,
+          nowMs: performance.now(),
+          hitCoreNow: hit.hit,
+          hasOpenPod,
+          coreX: hit.coreX,
+          coreY: hit.coreY,
+          coreRadiusPx: hit.coreRadiusPx
+        });
+        if (!moveOutcome.active) return;
 
-          const totalMoved = Math.hypot(
-            e.clientX - this.coreGestureStartX,
-            e.clientY - this.coreGestureStartY
-          );
-          if (!this.coreGestureDragging && totalMoved >= 8) {
-            this.coreGestureDragging = true;
+        if (moveOutcome.justEnteredDrag) {
+          this.cancelHoldTimer();
+          this.core3D.setOverchargeTarget(0);
+          audioEngine.setOverchargeLevel(0);
+          document.body.classList.add('is-orbiting');
+          if (moveOutcome.mode === 'CAMERA_ORBIT') {
             if (!this.core3D.hasActiveSatelliteFocus()) {
               this.director.engageManualOverride();
             }
-            this.cancelHoldTimer();
-            this.coreOverchargeArmed = false;
-            this.core3D.setOverchargeTarget(0);
-            audioEngine.setOverchargeLevel(0);
             this.core3D.beginOrbitDrag();
-            document.body.classList.add('is-orbiting');
+            this.coreCameraOrbiting = true;
           }
-          if (this.coreGestureDragging) {
-            if (this.core3D.hasActiveSatelliteFocus() && this.readout.getOpenNodeId()) {
-              const { shouldDismiss } = this.core3D.addFocusedOrbitDelta(dx, dy);
-              if (shouldDismiss) {
-                this.dismissFocusedPodByCameraDeparture(0);
-              }
-            } else {
-              this.core3D.addOrbitDelta(dx, dy);
+        }
+
+        if (moveOutcome.mode === 'CORE_SPIN') {
+          if (moveOutcome.emitVernierTick) {
+            const panX = (hit.coreX / Math.max(1, this.viewportW)) * 2 - 1;
+            audioEngine.playCoreVernierRatchet(moveOutcome.vernierSpeedNorm, panX);
+          }
+        } else if (moveOutcome.mode === 'CAMERA_ORBIT') {
+          if (this.core3D.hasActiveSatelliteFocus() && this.readout.getOpenNodeId()) {
+            const { shouldDismiss } = this.core3D.addFocusedOrbitDelta(
+              moveOutcome.dx,
+              moveOutcome.dy
+            );
+            if (shouldDismiss) {
+              this.dismissFocusedPodByCameraDeparture(0);
             }
+          } else {
+            this.core3D.addOrbitDelta(moveOutcome.dx, moveOutcome.dy);
           }
         }
       },
@@ -1223,26 +1277,54 @@ class AegisApp {
     window.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
       const target = e.target as HTMLElement | null;
-      if (this.isCoreBackgroundTarget(target)) {
-        this.coreGestureActive = true;
-        this.coreGestureDragging = false;
-        this.coreGestureStartX = e.clientX;
-        this.coreGestureStartY = e.clientY;
-        this.coreLastX = e.clientX;
-        this.coreLastY = e.clientY;
+      const blockedOverlay =
+        this.visorFx.isColdBootRunning() ||
+        this.wings.isRadialOpen() ||
+        this.wings.isAnyDrawerOpen() ||
+        this.vaultModal.classList.contains('is-open') ||
+        Boolean(document.getElementById('optical-modal')?.classList.contains('is-open')) ||
+        this.readout.isPointerOverPod();
+
+      if (!blockedOverlay && this.isCoreBackgroundTarget(target)) {
+        audioEngine.unlock();
+        const hasOpenPod = Boolean(this.readout.getOpenNodeId());
+        const hit = this.core3D.hitTestCore(e.clientX, e.clientY, hasOpenPod);
+        const downOutcome = this.coreKinetics.onPointerDown({
+          x: e.clientX,
+          y: e.clientY,
+          nowMs: performance.now(),
+          hitCore: hit.hit,
+          hasOpenPod,
+          coreX: hit.coreX,
+          coreY: hit.coreY,
+          coreRadiusPx: hit.coreRadiusPx
+        });
+
+        if (downOutcome.gesture === 'MAGNETIC_BRAKE') {
+          const panX = (hit.coreX / Math.max(1, this.viewportW)) * 2 - 1;
+          audioEngine.playCoreMagneticBrake(downOutcome.arrestSpeedNorm, panX);
+          this.core3D.triggerKineticImpact('brake', downOutcome.arrestSpeedNorm);
+          this.tactileHud.triggerShockwave(e.clientX, e.clientY);
+          this.logRuntimeEvent('MODE', 'CORE_MAGNETIC_BRAKE');
+        }
 
         this.cancelHoldTimer();
-        this.coreHoldTimer = window.setTimeout(() => {
-          if (this.coreGestureActive && !this.coreGestureDragging) {
-            if (this.readout.getOpenNodeId()) {
+        if (downOutcome.shouldArmHoldTimer) {
+          this.coreHoldTimer = window.setTimeout(() => {
+            const hasOpenPodNow = Boolean(this.readout.getOpenNodeId());
+            const holdOutcome = this.coreKinetics.onHoldThresholdReached({
+              nowMs: performance.now(),
+              hasOpenPod: hasOpenPodNow
+            });
+            if (!holdOutcome.armed) return;
+            if (holdOutcome.shouldDismissPodFirst) {
               this.dismissFocusedPodByCameraDeparture(0);
-            } else {
+            } else if (!this.core3D.hasActiveSatelliteFocus()) {
               this.director.engageManualOverride();
             }
-            this.coreOverchargeArmed = true;
             this.core3D.setOverchargeTarget(1);
-          }
-        }, 250);
+          }, CORE_KINETIC_CONSTANTS.holdOverchargeMs);
+        }
       } else if (
         target?.closest('[data-tactile]') &&
         !target.closest('.orbital-node, .orbital-quick-btn, [data-pod-switch], #btn-close-orbital-pod')
@@ -1252,15 +1334,26 @@ class AegisApp {
       }
     });
 
-    const releaseCoreGesture = (clientX: number, clientY: number) => {
-      if (!this.coreGestureActive) return;
+    const releaseCoreGesture = (clientX: number, clientY: number, cancelled: boolean) => {
+      if (!this.coreKinetics.isPointerActive()) return;
       this.cancelHoldTimer();
-      this.coreGestureActive = false;
 
-      if (this.coreGestureDragging) {
-        this.coreGestureDragging = false;
+      const hasOpenPod = Boolean(this.readout.getOpenNodeId());
+      const upOutcome = this.coreKinetics.onPointerUp({
+        x: clientX,
+        y: clientY,
+        nowMs: performance.now(),
+        hasOpenPod,
+        cancelled
+      });
+
+      document.body.classList.remove('is-orbiting');
+      if (this.coreCameraOrbiting) {
+        this.coreCameraOrbiting = false;
         this.core3D.endOrbitDrag();
-        document.body.classList.remove('is-orbiting');
+      }
+
+      if (upOutcome.wasOrbitDrag) {
         if (
           this.core3D.hasActiveSatelliteFocus() &&
           this.readout.getOpenNodeId() &&
@@ -1268,23 +1361,54 @@ class AegisApp {
         ) {
           this.dismissFocusedPodByCameraDeparture(0);
         }
-      } else if (this.coreOverchargeArmed) {
-        const level = Math.max(0.35, this.core3D.getOverchargeLevel());
-        this.coreOverchargeArmed = false;
-        this.core3D.triggerOverchargeBurst(clientX, clientY);
-        this.tactileHud.triggerShockwave(clientX, clientY);
-        audioEngine.playOverchargeRelease(level);
-      } else {
-        if (this.readout.getOpenNodeId()) {
-          this.readout.closePod();
+        return;
+      }
+
+      switch (upOutcome.gesture) {
+        case 'INERTIA_SPIN':
+          this.logRuntimeEvent('MODE', 'CORE_INERTIA_SPIN');
+          break;
+        case 'IRIS_OVERCHARGE': {
+          const level = Math.max(0.35, upOutcome.overchargeReleaseIntensity);
+          this.core3D.triggerOverchargeBurst(clientX, clientY);
+          this.core3D.triggerKineticImpact('overcharge_release', level);
+          this.tactileHud.triggerShockwave(clientX, clientY);
+          audioEngine.playOverchargeRelease(level);
+          this.logRuntimeEvent('MODE', `CORE_OVERCHARGE_RELEASE (${Math.round(level * 100)}%)`);
+          break;
         }
-        this.core3D.triggerShockwave(clientX, clientY);
-        this.tactileHud.triggerShockwave(clientX, clientY);
+        case 'SONAR_SWEEP':
+          this.core3D.triggerKineticImpact('sonar', 1.0);
+          this.visorFx.triggerSonarPing();
+          this.tactileHud.triggerShockwave(clientX, clientY);
+          this.logRuntimeEvent('MODE', 'CORE_SONAR_SWEEP');
+          break;
+        case 'RESONANCE_TAP':
+          audioEngine.playCoreResonanceTap(this.lastCorePanX);
+          this.core3D.triggerKineticImpact('tap', 1.0);
+          this.core3D.triggerShockwave(clientX, clientY);
+          this.tactileHud.triggerShockwave(clientX, clientY);
+          this.logRuntimeEvent('MODE', 'CORE_RESONANCE_TAP');
+          break;
+        case 'NONE':
+          if (cancelled) {
+            this.core3D.setOverchargeTarget(0);
+            audioEngine.setOverchargeLevel(0);
+            return;
+          }
+          if (upOutcome.shouldCloseOpenPod && this.readout.getOpenNodeId()) {
+            this.readout.closePod();
+          }
+          if (upOutcome.shouldEmitShockwave) {
+            this.core3D.triggerShockwave(clientX, clientY);
+            this.tactileHud.triggerShockwave(clientX, clientY);
+          }
+          break;
       }
     };
 
-    window.addEventListener('pointerup', (e) => releaseCoreGesture(e.clientX, e.clientY));
-    window.addEventListener('pointercancel', (e) => releaseCoreGesture(e.clientX, e.clientY));
+    window.addEventListener('pointerup', (e) => releaseCoreGesture(e.clientX, e.clientY, false));
+    window.addEventListener('pointercancel', (e) => releaseCoreGesture(e.clientX, e.clientY, true));
 
     window.addEventListener(
       'wheel',
@@ -1342,7 +1466,7 @@ class AegisApp {
     });
 
     document.getElementById('btn-sonar-ping')?.addEventListener('click', () => {
-      this.visorFx.triggerSonarPing();
+      this.triggerTacticalSonar(true);
     });
 
     document.getElementById('btn-new-session-quick')?.addEventListener('click', () => {
@@ -1433,7 +1557,7 @@ class AegisApp {
           !this.visorFx.isColdBootRunning()
         ) {
           e.preventDefault();
-          this.visorFx.triggerSonarPing();
+          this.triggerTacticalSonar(true);
           return;
         }
       }
@@ -2091,7 +2215,7 @@ class AegisApp {
         detail: `${timelineTurnCount} TURNS · ${res.matches.length} INDEXED`
       });
     } else if (toolAction === 'trigger_sonar_ping') {
-      this.visorFx.triggerSonarPing();
+      this.triggerTacticalSonar(true);
       result = { executed: true, sweep: '360deg', activeMood: this.activeMood };
     } else if (toolAction === 'activate_optical_link') {
       result = { opened: true, ...(await this.opticalLink.openWithMode('webcam')) };
@@ -3196,7 +3320,7 @@ class AegisApp {
             const ab = document.getElementById('btn-audio-mute');
             if (ab) ab.textContent = mute ? 'SFX: MUTED' : 'SFX: ON';
           } else if (action === 'trigger_sonar_ping') {
-            this.visorFx.triggerSonarPing();
+            this.triggerTacticalSonar(true);
           } else if (action === 'new_session') {
             await this.spawnNewSession(args.value ? String(args.value) : undefined);
           }
@@ -3419,7 +3543,7 @@ class AegisApp {
         this.readout.showStandbyCore();
         break;
       case '/ping':
-        this.visorFx.triggerSonarPing();
+        this.triggerTacticalSonar(true);
         break;
       case '/boot':
         this.visorFx.runColdBoot();
@@ -3747,7 +3871,7 @@ class AegisApp {
     // ACT 3 — 02 // AGENT_OPS + Wiretap [TAP]
     this.switchDemoPod('AGENT_OPS', 'right-upper', 'COGNITION', 'tool');
     this.setMoodState('TACTICAL_ALERT', 'BUFFER_ISOLATION');
-    this.visorFx.triggerSonarPing();
+    this.triggerTacticalSonar(true);
 
     for (const tool of DEMO_TOOL_STEPS) {
       if (!isCurrentDemo()) return;

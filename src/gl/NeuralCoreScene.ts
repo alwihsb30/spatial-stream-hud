@@ -4,11 +4,13 @@ import particleFrag from './shaders/particle.frag.glsl?raw';
 import { PostPipeline } from './PostPipeline';
 import {
   CORE_ARCHITECTURE_SPECS,
+  CORE_KINETIC_BOUNDS,
   SatelliteInstrumentSpec,
   buildAstrolabeArmillaryGeometries,
   buildAstrolabeRingGeometries,
   buildMachinedIrisRingGeometries,
-  buildSatelliteInstrumentGeometries
+  buildSatelliteInstrumentGeometries,
+  buildSonarSweepShellGeometry
 } from './sovereign-geometry';
 import {
   IRIS_BLADE_LINE_FRAG,
@@ -16,9 +18,12 @@ import {
   IRIS_BLADE_SOLID_VERT,
   MACHINED_CHASSIS_FRAG,
   MACHINED_CHASSIS_VERT,
+  SONAR_SWEEP_FRAG,
+  SONAR_SWEEP_VERT,
   SOVEREIGN_CORE_FRAG,
   SOVEREIGN_CORE_VERT
 } from './sovereign-shaders';
+import { CoreKineticFrame } from './core-kinetics';
 import {
   CoreMood,
   GfxMode,
@@ -219,6 +224,7 @@ interface OrbitalBeacon {
   worldPos: THREE.Vector3;
   activeBoost: number;
   arrivalFlash: number;
+  sonarEcho: number;
   currentRailBase: number;
   currentRailComet: number;
 }
@@ -302,17 +308,23 @@ void main() {
 const WORLD_DUST_VERT = /* glsl */ `
 attribute vec3 aMeta;
 uniform float uPixelRatio;
+uniform float uSonarRadius;
+uniform float uSonarStrength;
 varying float vAlpha;
 varying float vTint;
+varying float vSonarGlow;
 void main() {
   vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
   float viewZ = -mvPos.z;
   float nearFade = smoothstep(0.35, 1.35, viewZ);
   float farFade = 1.0 - smoothstep(22.0, 32.0, viewZ);
-  vAlpha = aMeta.y * nearFade * farFade;
+  float dist = length(position);
+  float wave = exp(-pow((dist - uSonarRadius) / 0.72, 2.0)) * uSonarStrength;
+  vAlpha = clamp((aMeta.y + wave * 0.45) * nearFade * farFade, 0.0, 0.72);
   vTint = aMeta.z;
+  vSonarGlow = wave;
   gl_Position = projectionMatrix * mvPos;
-  gl_PointSize = clamp(aMeta.x * uPixelRatio, 1.0, 2.4);
+  gl_PointSize = clamp((aMeta.x + wave * 0.9) * uPixelRatio, 1.0, 3.0);
 }
 `;
 
@@ -320,12 +332,14 @@ const WORLD_DUST_FRAG = /* glsl */ `
 uniform vec3 uColorPrimary;
 varying float vAlpha;
 varying float vTint;
+varying float vSonarGlow;
 void main() {
   float d = length(gl_PointCoord - vec2(0.5));
   if (d > 0.5) discard;
   float soft = smoothstep(0.5, 0.08, d);
   vec3 baseSlate = vec3(0.76, 0.84, 0.92);
   vec3 col = mix(baseSlate, uColorPrimary, 0.28 * vTint);
+  col = mix(col, mix(uColorPrimary, vec3(1.0), 0.35), clamp(vSonarGlow, 0.0, 1.0));
   float alpha = vAlpha * soft;
   if (alpha < 0.003) discard;
   gl_FragColor = vec4(col, alpha);
@@ -477,6 +491,9 @@ export class NeuralCoreScene {
   private shockRingPool: ShockwaveRingSlot[] = [];
   private shockRingCursor = 0;
   private lastShockRingPerf = 0;
+  private sonarSweepMesh!: THREE.Mesh;
+  private sonarSweepMat!: THREE.ShaderMaterial;
+  private kineticFrame: CoreKineticFrame | null = null;
   private lastSignalKey = '';
   private lastSignalPerf = 0;
   private targetCoreY = 0.12;
@@ -615,6 +632,10 @@ export class NeuralCoreScene {
   private tempForwardZ = new THREE.Vector3(0, 0, 1);
   private tempInvCoreQuat = new THREE.Quaternion();
   private tempRollQuat = new THREE.Quaternion();
+  private hitTestNdc = new THREE.Vector2();
+  private hitTestCenter = new THREE.Vector3();
+  private hitTestSphere = new THREE.Sphere(new THREE.Vector3(), CORE_KINETIC_BOUNDS.fullCoreHitRadius);
+  private hitTestPoint = new THREE.Vector3();
 
   private bgColor: THREE.Color;
   private targetBgColor: THREE.Color;
@@ -670,6 +691,7 @@ export class NeuralCoreScene {
     this.buildOrbitalBeacons();
     this.buildSignalPulses();
     this.buildShockwaveRings();
+    this.buildSonarSweepMesh();
     this.buildFftHalo();
     this.bindContextEvents();
   }
@@ -712,7 +734,9 @@ export class NeuralCoreScene {
     this.worldDustMat = new THREE.ShaderMaterial({
       uniforms: {
         uPixelRatio: { value: this.getDprLimit() },
-        uColorPrimary: { value: this.primaryColor.clone() }
+        uColorPrimary: { value: this.primaryColor.clone() },
+        uSonarRadius: { value: 0 },
+        uSonarStrength: { value: 0 }
       },
       vertexShader: WORLD_DUST_VERT,
       fragmentShader: WORLD_DUST_FRAG,
@@ -923,7 +947,8 @@ export class NeuralCoreScene {
         uBgColor: { value: this.bgColor.clone() },
         uPrimaryColor: { value: this.primaryColor.clone() },
         uActiveBoost: { value: 0 },
-        uRackDim: { value: 1.0 }
+        uRackDim: { value: 1.0 },
+        uKineticSheen: { value: 0 }
       },
       vertexShader: MACHINED_CHASSIS_VERT,
       fragmentShader: MACHINED_CHASSIS_FRAG,
@@ -957,7 +982,10 @@ export class NeuralCoreScene {
         uBreathPhase: { value: 0 },
         uOvercharge: { value: 0 },
         uCoreReadoutActive: { value: 0 },
-        uRackFocus: { value: 0 }
+        uRackFocus: { value: 0 },
+        uKineticSpin: { value: 0 },
+        uKineticPulse: { value: 0 },
+        uBrakeFlash: { value: 0 }
       },
       vertexShader: SOVEREIGN_CORE_VERT,
       fragmentShader: SOVEREIGN_CORE_FRAG,
@@ -1005,7 +1033,10 @@ export class NeuralCoreScene {
           uPrimaryColor: { value: this.primaryColor.clone() },
           uActiveBoost: { value: 0.15 },
           uRackDim: { value: 1.0 },
-          uApertureAngle: { value: 0 }
+          uKineticSheen: { value: 0 },
+          uApertureAngle: { value: 0 },
+          uBladeFlutter: { value: 0 },
+          uTime: { value: 0 }
         },
         vertexShader: IRIS_BLADE_SOLID_VERT,
         fragmentShader: MACHINED_CHASSIS_FRAG,
@@ -1023,7 +1054,8 @@ export class NeuralCoreScene {
           uOpacity: { value: cfg.baseLineOpacity },
           uTime: { value: 0 },
           uEnergyPulse: { value: 0 },
-          uApertureAngle: { value: 0 }
+          uApertureAngle: { value: 0 },
+          uBladeFlutter: { value: 0 }
         },
         vertexShader: IRIS_BLADE_LINE_VERT,
         fragmentShader: IRIS_BLADE_LINE_FRAG,
@@ -1181,6 +1213,30 @@ export class NeuralCoreScene {
         mat
       });
     }
+  }
+
+  private buildSonarSweepMesh(): void {
+    const geom = buildSonarSweepShellGeometry();
+    this.sonarSweepMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uColor: { value: this.primaryColor.clone() },
+        uStrength: { value: 0 },
+        uProgress: { value: 0 },
+        uNearPlane: { value: this.camera.near },
+        uRackFocus: { value: 0 }
+      },
+      vertexShader: SONAR_SWEEP_VERT,
+      fragmentShader: SONAR_SWEEP_FRAG,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: true,
+      side: THREE.DoubleSide
+    });
+    this.sonarSweepMesh = new THREE.Mesh(geom, this.sonarSweepMat);
+    this.sonarSweepMesh.visible = false;
+    this.sonarSweepMesh.frustumCulled = false;
+    this.coreGroup.add(this.sonarSweepMesh);
   }
 
   public triggerEnergyShockwaveRing(
@@ -1428,6 +1484,7 @@ export class NeuralCoreScene {
         worldPos: new THREE.Vector3(),
         activeBoost: 0,
         arrivalFlash: 0,
+        sonarEcho: 0,
         currentRailBase: 0.15,
         currentRailComet: 0.42
       });
@@ -2058,6 +2115,87 @@ export class NeuralCoreScene {
     this.waveStrength = 1;
   }
 
+  public hitTestCore(
+    clientX: number,
+    clientY: number,
+    tightPodMode = false
+  ): { hit: boolean; coreX: number; coreY: number; coreRadiusPx: number } {
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    this.coreGroup.updateMatrixWorld();
+    this.camera.updateMatrixWorld();
+
+    this.hitTestCenter.set(0, 0, 0).applyMatrix4(this.coreGroup.matrixWorld);
+    this.tempViewVec.copy(this.hitTestCenter).applyMatrix4(this.camera.matrixWorldInverse);
+    const coreViewZ = Math.max(0.5, -this.tempViewVec.z);
+
+    this.tempProjVec.copy(this.hitTestCenter).project(this.camera);
+    const coreX = (this.tempProjVec.x * 0.5 + 0.5) * w;
+    const coreY = (-this.tempProjVec.y * 0.5 + 0.5) * h;
+
+    const halfFocalPx =
+      (0.5 * h) / Math.max(0.05, Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5)));
+    const worldHitRadius = tightPodMode
+      ? CORE_KINETIC_BOUNDS.innerCoreHitRadius
+      : CORE_KINETIC_BOUNDS.fullCoreHitRadius;
+    const rawRadiusPx = (halfFocalPx * worldHitRadius) / coreViewZ;
+    const maxScreenRadiusPx = tightPodMode
+      ? Math.min(h * 0.25, 220)
+      : Math.min(h * 0.44, 410);
+    const coreRadiusPx = Math.max(48, Math.min(rawRadiusPx, maxScreenRadiusPx));
+
+    this.hitTestNdc.set((clientX / w) * 2 - 1, -(clientY / h) * 2 + 1);
+    this.raycaster.setFromCamera(this.hitTestNdc, this.camera);
+    this.hitTestSphere.center.copy(this.hitTestCenter);
+    this.hitTestSphere.radius = worldHitRadius;
+
+    const rayHit =
+      this.raycaster.ray.intersectSphere(this.hitTestSphere, this.hitTestPoint) !== null;
+    const screenDist = Math.hypot(clientX - coreX, clientY - coreY);
+    const screenHit = screenDist <= coreRadiusPx;
+
+    const hit = tightPodMode
+      ? rayHit && screenHit
+      : screenHit || (rayHit && screenDist <= maxScreenRadiusPx * 1.05);
+    return { hit, coreX, coreY, coreRadiusPx };
+  }
+
+  public setCoreKineticFrame(frame: CoreKineticFrame): void {
+    this.kineticFrame = frame;
+  }
+
+  public triggerKineticImpact(
+    kind: 'brake' | 'tap' | 'sonar' | 'overcharge_release',
+    intensity = 1.0
+  ): void {
+    const clampedInt = THREE.MathUtils.clamp(intensity, 0.2, 1.4);
+    if (kind === 'brake') {
+      this.shakeDurationSec = 0.145;
+      this.shakeRemainingSec = 0.145;
+      this.shakeAmplitude = 0.018 + clampedInt * 0.022;
+      this.shakeSeed = Math.random() * 100;
+      this.bloomSurge = Math.min(0.12, Math.max(this.bloomSurge, 0.08 + clampedInt * 0.04));
+      this.triggerEnergyShockwaveRing(0.34, false, 0.44);
+      return;
+    }
+    if (kind === 'tap') {
+      this.triggerEnergyShockwaveRing(0.26, false, 0.36);
+      this.bloomSurge = Math.min(0.07, Math.max(this.bloomSurge, 0.05 + clampedInt * 0.02));
+      return;
+    }
+    if (kind === 'sonar') {
+      this.triggerEnergyShockwaveRing(0.42, true, 0.52);
+      this.bloomSurge = Math.min(0.10, Math.max(this.bloomSurge, 0.07 + clampedInt * 0.03));
+      this.shockwaveOrigin.set(0, 0, 0);
+      this.shockwaveTime = 0.001;
+      return;
+    }
+    this.shakeDurationSec = 0.19;
+    this.shakeRemainingSec = 0.19;
+    this.shakeAmplitude = 0.028 + clampedInt * 0.032;
+    this.shakeSeed = Math.random() * 100;
+  }
+
   public triggerKeystrokeImpulse(): void {
     this.keystrokeImpulse = Math.min(1, this.keystrokeImpulse + 0.38);
   }
@@ -2327,13 +2465,19 @@ export class NeuralCoreScene {
     }
 
     // Unified Palette Interpolation
+    const kf = this.kineticFrame;
     this.bgColor.lerp(this.targetBgColor, colorRate);
     this.primaryColor.lerp(this.targetPrimaryColor, colorRate);
     this.cognitionColor.lerp(this.targetCognitionColor, colorRate);
     this.okColor.lerp(this.targetOkColor, colorRate);
     this.faultColor.lerp(this.targetFaultColor, colorRate);
     (this.worldDustMat.uniforms.uColorPrimary.value as THREE.Color).copy(this.primaryColor);
+    (this.worldDustMat.uniforms.uSonarRadius.value as number) = kf ? kf.sonarRadius : 0;
+    (this.worldDustMat.uniforms.uSonarStrength.value as number) =
+      kf && kf.sonarActive ? kf.sonarStrength : 0;
     this.worldDatumMat.color.copy(this.bgColor).lerp(this.primaryColor, 0.65);
+    this.worldDatumMat.opacity =
+      0.052 + (kf ? kf.datumEcho : 0) * 0.22 * (1 - this.currentRackFocus * 0.45);
 
     this.currentMoodTurbulence += (this.targetMoodTurbulence - this.currentMoodTurbulence) * colorRate;
     this.currentMoodSpinFactor += (this.targetMoodSpinFactor - this.currentMoodSpinFactor) * colorRate;
@@ -2388,7 +2532,7 @@ export class NeuralCoreScene {
       ? this.orbitalBeacons.find((b) => b.def.id === activeFocus.nodeId) ?? null
       : null;
 
-    // Subtle magnetic lean on inner core field toward active satellite
+    // Subtle magnetic lean on inner core field toward active satellite (or damped kinetic tilt in standby)
     let targetFieldRotX = 0;
     let targetFieldRotY = 0;
     let targetFieldRotZ = 0;
@@ -2399,6 +2543,10 @@ export class NeuralCoreScene {
       targetFieldRotY = dx * 0.08;
       targetFieldRotX = -dy * 0.075;
       targetFieldRotZ = -dx * 0.045;
+    } else if (kf) {
+      targetFieldRotX = kf.tiltPhaseX * 0.20;
+      targetFieldRotY = kf.tiltPhaseY * 0.20;
+      targetFieldRotZ = -kf.tiltPhaseY * 0.08;
     }
     const fieldLeanRate = 1 - Math.exp(-6.5 * clampedDt);
     this.coreFieldGroup.rotation.x += (targetFieldRotX - this.coreFieldGroup.rotation.x) * fieldLeanRate;
@@ -2762,6 +2910,11 @@ export class NeuralCoreScene {
 
     for (const beacon of this.orbitalBeacons) {
       beacon.arrivalFlash *= Math.exp(-9 * clampedDt);
+      const waveStrike =
+        kf && kf.sonarActive
+          ? Math.exp(-Math.pow((kf.sonarRadius - beacon.def.radius) / 0.36, 2)) * kf.sonarStrength
+          : 0;
+      beacon.sonarEcho = Math.max(waveStrike, beacon.sonarEcho * Math.exp(-3.8 * clampedDt));
       const isTarget = activeFocus?.nodeId === beacon.def.id;
       const targetBoost = isTarget ? 1 : 0;
       beacon.activeBoost += (targetBoost - beacon.activeBoost) * lerpRate;
@@ -2777,7 +2930,9 @@ export class NeuralCoreScene {
       const depthDim = depthNormNow < 0 ? THREE.MathUtils.lerp(0.46, 1.0, depthNormNow + 1) : 1.0;
 
       // Real 1/viewZ perspective scale (zero distComp anti-perspective shrinking)
-      const s = (1 + beacon.activeBoost * 0.05 + beacon.arrivalFlash * 0.14) * bootScale;
+      const s =
+        (1 + beacon.activeBoost * 0.05 + beacon.arrivalFlash * 0.14 + beacon.sonarEcho * 0.09) *
+        bootScale;
       beacon.group.scale.setScalar(s);
 
       const sp = beacon.instrumentSpec.spinProfile;
@@ -2793,7 +2948,7 @@ export class NeuralCoreScene {
       beacon.gimbalOuter.rotation.x += clampedDt * sp.outerX;
       beacon.gimbalOuter.rotation.y += clampedDt * sp.outerY;
 
-      beacon.reticleSpinAngle += clampedDt * (isTarget ? 0.55 : 0.12);
+      beacon.reticleSpinAngle += clampedDt * (isTarget ? 0.55 : 0.12 + beacon.sonarEcho * 0.95);
       this.tempRollQuat.setFromAxisAngle(this.tempForwardZ, beacon.reticleSpinAngle);
       beacon.reticle.quaternion
         .copy(this.tempInvCoreQuat)
@@ -2809,25 +2964,30 @@ export class NeuralCoreScene {
       const cu = beacon.chassisMat.uniforms;
       (cu.uBgColor.value as THREE.Color).copy(this.bgColor);
       (cu.uPrimaryColor.value as THREE.Color).copy(beaconColor);
-      (cu.uActiveBoost.value as number) = Math.min(1.4, beacon.activeBoost + beacon.arrivalFlash * 0.65);
+      (cu.uActiveBoost.value as number) = Math.min(
+        1.4,
+        beacon.activeBoost + beacon.arrivalFlash * 0.65 + beacon.sonarEcho * 0.55
+      );
       (cu.uRackDim.value as number) = THREE.MathUtils.lerp(0.68, 1.0, nonTargetDim);
+      (cu.uKineticSheen.value as number) = beacon.sonarEcho * 0.85;
 
       beacon.edgeMat.color.copy(beaconColor);
       beacon.edgeMat.opacity = Math.min(
         1.0,
-        Math.max(0.24, (0.86 + beacon.activeBoost * 0.14) * nonTargetDim)
+        Math.max(0.24, (0.86 + beacon.activeBoost * 0.14 + beacon.sonarEcho * 0.22) * nonTargetDim)
       );
       beacon.innerPipMat.color.setHex(0xffffff).lerp(beaconColor, 0.18);
       beacon.innerPipMat.opacity = Math.min(
         1.0,
-        Math.max(0.24, (0.76 + beacon.activeBoost * 0.24) * nonTargetDim)
+        Math.max(0.24, (0.76 + beacon.activeBoost * 0.24 + beacon.sonarEcho * 0.24) * nonTargetDim)
       );
       beacon.gimbalInnerMat.color.copy(beaconColor);
       beacon.gimbalInnerMat.opacity = Math.min(
         0.96,
         Math.max(
           0.16,
-          (0.46 + beacon.activeBoost * 0.46 + beacon.arrivalFlash * 0.28) * nonTargetDim
+          (0.46 + beacon.activeBoost * 0.46 + beacon.arrivalFlash * 0.28 + beacon.sonarEcho * 0.36) *
+            nonTargetDim
         )
       );
       beacon.gimbalOuterMat.color.copy(beaconColor);
@@ -2835,7 +2995,8 @@ export class NeuralCoreScene {
         0.88,
         Math.max(
           0.12,
-          (0.32 + beacon.activeBoost * 0.46 + beacon.arrivalFlash * 0.25) * nonTargetDim
+          (0.32 + beacon.activeBoost * 0.46 + beacon.arrivalFlash * 0.25 + beacon.sonarEcho * 0.34) *
+            nonTargetDim
         )
       );
       beacon.reticleMat.color.copy(beaconColor);
@@ -2843,7 +3004,8 @@ export class NeuralCoreScene {
         0.98,
         Math.max(
           0.20,
-          (0.48 + beacon.activeBoost * 0.48 + beacon.arrivalFlash * 0.3) * nonTargetDim
+          (0.48 + beacon.activeBoost * 0.48 + beacon.arrivalFlash * 0.3 + beacon.sonarEcho * 0.38) *
+            nonTargetDim
         )
       );
 
@@ -2859,6 +3021,7 @@ export class NeuralCoreScene {
         targetRailBase = THREE.MathUtils.lerp(0.15, 0.11, this.currentCoreReadoutActive);
         targetRailComet = THREE.MathUtils.lerp(0.42, 0.25, this.currentCoreReadoutActive);
       }
+      targetRailComet += beacon.sonarEcho * 0.32;
 
       beacon.currentRailBase += (targetRailBase - beacon.currentRailBase) * lerpRate;
       beacon.currentRailComet += (targetRailComet - beacon.currentRailComet) * lerpRate;
@@ -2911,7 +3074,20 @@ export class NeuralCoreScene {
       (ringSlot.mat.uniforms.uNearPlane.value as number) = this.camera.near;
     }
 
-    // Sovereign Core (Machined Iris & Astrolabe) physics + STATE_B Overdrive + Pre-Speak Implosion + Rack-Focus Contrast
+    // Expanding 3D Tactical Sonar Sweep Shell
+    if (kf && kf.sonarActive && kf.sonarStrength > 0.01) {
+      this.sonarSweepMesh.visible = true;
+      this.sonarSweepMesh.scale.setScalar(kf.sonarRadius * bootScale);
+      (this.sonarSweepMat.uniforms.uColor.value as THREE.Color).copy(activeAccent);
+      (this.sonarSweepMat.uniforms.uStrength.value as number) = kf.sonarStrength;
+      (this.sonarSweepMat.uniforms.uProgress.value as number) = kf.sonarProgress;
+      (this.sonarSweepMat.uniforms.uNearPlane.value as number) = this.camera.near;
+      (this.sonarSweepMat.uniforms.uRackFocus.value as number) = this.currentRackFocus;
+    } else {
+      this.sonarSweepMesh.visible = false;
+    }
+
+    // Sovereign Core (Machined Iris & Astrolabe) physics + STATE_B Overdrive + Pre-Speak Implosion + Rack-Focus Contrast + Kinetic Gestures
     const spinDir = isCog > 0.4 || this.currentOvercharge > 0.2 ? -1 : 1;
     const baseSpin =
       0.26 +
@@ -2936,9 +3112,16 @@ export class NeuralCoreScene {
         this.vocalBreath * 0.015 +
         this.currentStateBOverdrive * 0.055 -
         this.currentImplosion * 0.14 +
-        this.currentOvercharge * 0.48) *
+        this.currentOvercharge * 0.48 +
+        (kf ? kf.resonancePulse * 0.045 - kf.brakeFlash * 0.032 : 0)) *
       bootScale;
     this.reactorHeart.scale.setScalar(heartPulse);
+
+    const kineticSpinNorm = kf ? kf.flywheelSpeedNorm : 0;
+    const kineticPulse = kf
+      ? Math.max(kf.resonancePulse, kf.sonarActive ? kf.sonarStrength * 0.45 : 0)
+      : 0;
+    const brakeFlash = kf ? kf.brakeFlash : 0;
 
     const hu = this.reactorHeartMat.uniforms;
     (hu.uBgColor.value as THREE.Color).copy(this.bgColor);
@@ -2955,8 +3138,11 @@ export class NeuralCoreScene {
     (hu.uOvercharge.value as number) = this.currentOvercharge;
     (hu.uCoreReadoutActive.value as number) = this.currentCoreReadoutActive;
     (hu.uRackFocus.value as number) = this.currentRackFocus;
+    (hu.uKineticSpin.value as number) = kineticSpinNorm;
+    (hu.uKineticPulse.value as number) = kineticPulse;
+    (hu.uBrakeFlash.value as number) = brakeFlash;
 
-    // Machined Iris Shutter Rings: GPU-articulated leaves respond live to breath, speech, cognition & overcharge
+    // Machined Iris Shutter Rings: GPU-articulated leaves respond live to breath, speech, cognition, overcharge & kinetic gestures
     const coreHardwareDim =
       (1 - this.currentRackFocus * 0.24) * (1 - this.currentCoreReadoutActive * 0.34);
     const coreEnergyPulse = Math.min(
@@ -2977,14 +3163,25 @@ export class NeuralCoreScene {
       -0.040,
       0.082
     );
+    const irisKineticSheen = kf
+      ? Math.min(1.0, kf.flywheelSpeedNorm * 0.65 + kf.brakeFlash * 0.75 + kf.resonancePulse * 0.50)
+      : 0;
+    const irisBladeFlutter = kf ? kf.irisFlutterAmplitude : 0;
 
     this.irisAssemblies.forEach((iris, idx) => {
-      iris.group.rotation.z += clampedDt * spinSpeed * iris.spinMult * spinDir * iris.polarity;
+      iris.group.rotation.z +=
+        clampedDt *
+        (spinSpeed * iris.spinMult * spinDir * iris.polarity +
+          (kf
+            ? kf.spinVel * (0.48 + idx * 0.16) + kf.brakeRecoilImpulse * 1.45 * iris.polarity
+            : 0));
       iris.group.rotation.y +=
         clampedDt *
-        (0.14 + this.currentStateBOverdrive * 0.38) *
-        this.currentOrbitalBrake *
-        iris.polarity;
+        ((0.14 + this.currentStateBOverdrive * 0.38) * this.currentOrbitalBrake * iris.polarity +
+          (kf ? kf.tiltVelY * 0.45 * iris.polarity : 0));
+      if (kf) {
+        iris.group.rotation.x += clampedDt * kf.tiltVelX * 0.40 * iris.polarity;
+      }
       // Preserve concentric clearance around reactorHeart during breathing, speech & overcharge
       const irisScale = Math.max(
         heartPulse * (1.0 + idx * 0.008),
@@ -2993,16 +3190,22 @@ export class NeuralCoreScene {
       iris.group.scale.setScalar(irisScale);
 
       const apertureNow = THREE.MathUtils.clamp(
-        baseIrisAperture + iris.apertureBias + (idx === 1 ? this.currentCoreReadoutActive * 0.024 : 0),
-        -0.042,
-        0.088
+        baseIrisAperture +
+          iris.apertureBias +
+          (idx === 1 ? this.currentCoreReadoutActive * 0.024 : 0) +
+          (kf ? kf.irisApertureOffset : 0),
+        CORE_KINETIC_BOUNDS.irisMinApertureRad,
+        CORE_KINETIC_BOUNDS.irisMaxApertureRad
       );
       const su = iris.solidMat.uniforms;
       (su.uBgColor.value as THREE.Color).copy(this.bgColor);
       (su.uPrimaryColor.value as THREE.Color).copy(activeAccent);
       (su.uActiveBoost.value as number) = 0.12 + coreEnergyPulse * 0.58;
       (su.uRackDim.value as number) = coreHardwareDim;
+      (su.uKineticSheen.value as number) = irisKineticSheen;
       (su.uApertureAngle.value as number) = apertureNow;
+      (su.uBladeFlutter.value as number) = irisBladeFlutter;
+      (su.uTime.value as number) = this.elapsedTime;
 
       const lu = iris.lineMat.uniforms;
       (lu.uColor.value as THREE.Color).copy(activeAccent);
@@ -3011,19 +3214,29 @@ export class NeuralCoreScene {
         (1 - this.currentRackFocus * 0.30) *
         (1 - this.currentCoreReadoutActive * 0.38);
       (lu.uTime.value as number) = this.elapsedTime;
-      (lu.uEnergyPulse.value as number) = coreEnergyPulse;
+      (lu.uEnergyPulse.value as number) = Math.min(
+        1.0,
+        coreEnergyPulse + (kf ? kf.brakeFlash * 0.45 + kf.resonancePulse * 0.38 : 0)
+      );
       (lu.uApertureAngle.value as number) = apertureNow;
+      (lu.uBladeFlutter.value as number) = irisBladeFlutter;
     });
 
     // Inner Precision Armillary Meridian Cage
     this.armillaryGroup.rotation.y +=
       clampedDt *
-      (0.36 + isCog * 1.35 + this.currentStateBOverdrive * 2.6 + this.currentOvercharge * 3.2) *
-      this.currentMoodSpinFactor *
-      this.currentOrbitalBrake *
-      spinDir;
+      ((0.36 + isCog * 1.35 + this.currentStateBOverdrive * 2.6 + this.currentOvercharge * 3.2) *
+        this.currentMoodSpinFactor *
+        this.currentOrbitalBrake *
+        spinDir +
+        (kf ? kf.spinVel * 0.55 + kf.tiltVelY * 0.65 : 0));
     this.armillaryGroup.rotation.x -=
-      clampedDt * (0.26 + this.currentStateBOverdrive * 0.50) * this.currentOrbitalBrake;
+      clampedDt *
+      ((0.26 + this.currentStateBOverdrive * 0.50) * this.currentOrbitalBrake -
+        (kf ? kf.tiltVelX * 0.55 : 0));
+    if (kf) {
+      this.armillaryGroup.rotation.z += clampedDt * kf.brakeRecoilImpulse * 0.85;
+    }
     this.armillaryGroup.scale.setScalar(
       bootScale * implosionScale * (1 + this.vocalPulse * 0.022 + this.vocalBreath * 0.012)
     );
@@ -3032,19 +3245,41 @@ export class NeuralCoreScene {
     (au.uPrimaryColor.value as THREE.Color).copy(activeAccent);
     (au.uActiveBoost.value as number) = 0.08 + coreEnergyPulse * 0.45;
     (au.uRackDim.value as number) = coreHardwareDim;
+    (au.uKineticSheen.value as number) = kf
+      ? Math.min(1.0, kf.flywheelSpeedNorm * 0.55 + kf.brakeFlash * 0.65)
+      : 0;
     this.armillaryLineMat.color.copy(activeAccent);
-    this.armillaryLineMat.opacity =
-      (0.42 - this.currentCoreReadoutActive * 0.22) * (1 - this.currentRackFocus * 0.30);
+    this.armillaryLineMat.opacity = Math.min(
+      0.92,
+      (0.42 - this.currentCoreReadoutActive * 0.22) *
+        (1 - this.currentRackFocus * 0.30) *
+        (1 + (kf ? kf.flywheelSpeedNorm * 0.30 + kf.brakeFlash * 0.40 : 0))
+    );
 
     // Three Calibrated Counter-Rotating Astrolabe Rings
+    const ringKineticSheen = kf
+      ? Math.min(1.0, kf.flywheelSpeedNorm * 0.72 + kf.brakeFlash * 0.80 + kf.resonancePulse * 0.45)
+      : 0;
     this.astrolabeRings.forEach((ring, i) => {
       const sign = i % 2 === 0 ? spinDir : -spinDir;
-      ring.group.rotation.z += clampedDt * spinSpeed * (0.62 + i * 0.26) * sign;
+      const ringKineticSign = i % 2 === 0 ? 1 : -0.68;
+      ring.group.rotation.z +=
+        clampedDt *
+        (spinSpeed * (0.62 + i * 0.26) * sign +
+          (kf
+            ? kf.spinVel * (0.72 + i * 0.24) * ringKineticSign +
+              kf.brakeRecoilImpulse * 1.2 * ringKineticSign +
+              kf.counterSettleOffset * 3.8 * ringKineticSign
+            : 0));
       ring.group.rotation.x +=
         clampedDt *
-        (0.16 * (i + 1) + this.sigSeedOffsets[i] * 0.45 + this.currentStateBOverdrive * 0.62) *
-        this.currentOrbitalBrake *
-        (1 - this.phaseLockImpulse * 0.85);
+        ((0.16 * (i + 1) + this.sigSeedOffsets[i] * 0.45 + this.currentStateBOverdrive * 0.62) *
+          this.currentOrbitalBrake *
+          (1 - this.phaseLockImpulse * 0.85) +
+          (kf ? kf.tiltVelX * (0.42 + i * 0.14) : 0));
+      if (kf) {
+        ring.group.rotation.y += clampedDt * kf.tiltVelY * (0.38 + i * 0.12) * ringKineticSign;
+      }
       const scalePulse =
         (1 +
           this.phaseLockImpulse * 0.10 +
@@ -3052,7 +3287,10 @@ export class NeuralCoreScene {
           this.vocalPulse * 0.018 +
           this.vocalBreath * 0.01 +
           uplinkBreath * 0.45 -
-          this.currentOvercharge * 0.14) *
+          this.currentOvercharge * 0.14 +
+          (kf
+            ? kf.calibrationRecoil * 0.028 * (i === 0 ? 1 : -0.6) - kf.brakeFlash * 0.018
+            : 0)) *
         implosionScale *
         bootScale;
       ring.group.scale.setScalar(scalePulse);
@@ -3062,12 +3300,16 @@ export class NeuralCoreScene {
       (rsu.uPrimaryColor.value as THREE.Color).copy(activeAccent);
       (rsu.uActiveBoost.value as number) = 0.06 + coreEnergyPulse * 0.42;
       (rsu.uRackDim.value as number) = coreHardwareDim;
+      (rsu.uKineticSheen.value as number) = ringKineticSheen;
 
       ring.lineMat.color.copy(activeAccent);
-      ring.lineMat.opacity =
+      ring.lineMat.opacity = Math.min(
+        0.95,
         ring.baseLineOpacity *
-        (1 - this.currentRackFocus * 0.30) *
-        (1 - this.currentCoreReadoutActive * 0.26);
+          (1 - this.currentRackFocus * 0.30) *
+          (1 - this.currentCoreReadoutActive * 0.26) *
+          (1 + (kf ? kf.flywheelSpeedNorm * 0.35 + kf.brakeFlash * 0.45 : 0))
+      );
     });
 
     // Billboarded Organic Voice Ribbons in front of solid Reactor Core
