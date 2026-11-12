@@ -531,12 +531,65 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   will-change: transform, opacity;
   transform-origin: left center;
   transition:
+    width 280ms cubic-bezier(0.22, 1, 0.36, 1),
     height 310ms cubic-bezier(0.22, 1, 0.36, 1),
     border-color 0.22s ease;
 }
 
 .orbital-inspector-pod.is-height-snap {
   transition: border-color 0.22s ease !important;
+}
+
+body.is-focus-mode .orbital-inspector-pod {
+  width: clamp(440px, 46vw, 720px);
+  max-height: clamp(320px, 66vh, calc(100vh - 188px));
+  padding: 13px 18px;
+}
+
+body.is-focus-mode .azimuth-tape,
+body.is-focus-mode .pitch-ladder,
+body.is-focus-mode .visor-frame-arcs {
+  opacity: 0.18;
+  transition: opacity 0.28s ease;
+}
+
+body.is-focus-mode .ambient-protocol-rail.is-active {
+  opacity: 0.45;
+}
+
+[data-theme='DOOMSDAY'] .azimuth-tick,
+[data-theme='DOOMSDAY'] .pitch-rung {
+  color: rgba(var(--accent-bronze-rgb), 0.78);
+}
+
+[data-theme='DOOMSDAY'] .visor-hairline {
+  stroke: rgba(var(--accent-bronze-rgb), 0.28);
+}
+
+[data-theme='DOOMSDAY'] .holo-bracket {
+  border-color: var(--accent-bronze);
+}
+
+[data-theme='CLASSROOM'] .ambient-protocol-rail {
+  display: none !important;
+}
+
+[data-theme='CLASSROOM'] .live-ticker,
+[data-theme='CLASSROOM'] #btn-wiretap-pod {
+  display: none;
+}
+
+[data-theme='CLASSROOM'] .azimuth-tape,
+[data-theme='CLASSROOM'] .pitch-ladder {
+  opacity: 0 !important;
+}
+
+[data-theme='CLASSROOM'] .command-crosshair {
+  width: min(640px, 90vw);
+}
+
+[data-theme='CLASSROOM'] .core-pulse-word {
+  font-size: clamp(16px, 1.75vw, 22px);
 }
 
 .orbital-inspector-pod.is-open {
@@ -852,6 +905,7 @@ body.has-projection .command-crosshair {
     display: none;
   }
   .orbital-inspector-pod,
+  body.is-focus-mode .orbital-inspector-pod,
   .orbital-inspector-pod[data-dock='left'],
   .orbital-inspector-pod[data-zone='left-upper'],
   .orbital-inspector-pod[data-zone='left-lower'],

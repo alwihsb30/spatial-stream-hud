@@ -1,6 +1,7 @@
 import { CoreProjectionSnapshot } from '../gl/NeuralCoreScene';
 import { audioEngine } from '../services/audio-engine';
-import { OrbitalNodeId, SystemState } from '../types/protocol';
+import { OrbitalNodeId, SystemState, ThemeId } from '../types/protocol';
+import { resolveNodeLabels } from '../utils/theme-workspace';
 import { formatRollingMicroWindow, KineticProfile, kineticText } from './kinetic-text';
 import { PodSpatialSnapshot } from './readout-view';
 
@@ -62,6 +63,7 @@ export interface TelemetrySnapshotForCallouts {
 interface OrbitalNodeDom {
   anchor: HTMLElement;
   btn: HTMLButtonElement;
+  titleEl: HTMLElement;
   statusEl: HTMLElement;
   detailEl: HTMLElement;
   microWrapEl: HTMLElement;
@@ -285,6 +287,9 @@ export class VisorFxController {
 
   // Cached satellite card dimensions & palette colors (zero forced reflow / getComputedStyle in RAF)
   private layoutObserver: ResizeObserver | null = null;
+  private currentTheme: ThemeId = 'OBSIDIAN_ARC';
+  private lastMemoryTurnCount = 0;
+  private lastMemorySessionCount = 0;
   private accentHex = '#00f0ff';
   private cogHex = '#38bdf8';
   private okHex = '#22d3ee';
@@ -332,6 +337,37 @@ export class VisorFxController {
     this.accentHex = accentHex;
     this.cogHex = cogHex;
     this.okHex = okHex;
+  }
+
+  public setThemePresentation(theme: ThemeId): void {
+    this.currentTheme = theme;
+    const labels = resolveNodeLabels(theme);
+    this.nodeMap.forEach((dom, id) => {
+      const nextTitle = labels[id].cardTitle;
+      if (dom.titleEl.textContent !== nextTitle) {
+        dom.titleEl.textContent = nextTitle;
+      }
+      if (
+        dom.statusEl.textContent === 'IDLE' ||
+        dom.statusEl.textContent === 'ARMED' ||
+        dom.statusEl.textContent === 'EMPTY' ||
+        dom.statusEl.textContent === 'VAULT' ||
+        dom.statusEl.textContent === 'Siap' ||
+        dom.statusEl.textContent === 'Kosong' ||
+        dom.statusEl.textContent === 'Arsip' ||
+        dom.statusEl.textContent === 'Normal'
+      ) {
+        this.writeNodeTextDirect(dom.statusEl, labels[id].defaultStatus);
+        this.writeNodeTextDirect(dom.detailEl, labels[id].defaultDetail);
+      }
+    });
+    this.setMemoryTurnCount(this.lastMemoryTurnCount, this.lastMemorySessionCount);
+    if (!this.quickArtifactBtn.hidden) {
+      this.setArtifactQuickVisible(
+        true,
+        theme === 'CLASSROOM' ? '[BUKA HASIL KARYA]' : '[OPEN ARTIFACT]'
+      );
+    }
   }
 
   public syncTetherChoreography(
@@ -528,6 +564,7 @@ export class VisorFxController {
       this.nodeMap.set(def.id, {
         anchor,
         btn,
+        titleEl,
         statusEl,
         detailEl,
         microWrapEl,
@@ -781,6 +818,15 @@ export class VisorFxController {
   public setMemoryTurnCount(turnCount: number, sessionCount: number): void {
     const count = Math.max(0, Math.floor(turnCount));
     const sessions = Math.max(0, Math.floor(sessionCount));
+    this.lastMemoryTurnCount = count;
+    this.lastMemorySessionCount = sessions;
+    if (this.currentTheme === 'CLASSROOM') {
+      this.setNodeStatus('MEMORY', {
+        status: `${count}`,
+        detail: `${count} catatan · ${sessions} sesi`
+      });
+      return;
+    }
     this.setNodeStatus('MEMORY', {
       status: `${count}T`,
       detail: `${count} TURNS · ${sessions} SES`

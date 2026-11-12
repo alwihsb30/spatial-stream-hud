@@ -555,6 +555,9 @@ export class NeuralCoreScene {
   private vocalBreath = 0;
   private currentTheme: ThemeId = 'OBSIDIAN_ARC';
   private currentMood: CoreMood = 'CALM';
+  private targetFocusMode = 0;
+  private currentFocusMode = 0;
+  private readonly doomsdayBronzeColor = new THREE.Color('#C59B4B');
   private targetMoodTurbulence = MOOD_PROFILES.CALM.turbulence;
   private currentMoodTurbulence = MOOD_PROFILES.CALM.turbulence;
   private targetMoodSpinFactor = MOOD_PROFILES.CALM.spinFactor;
@@ -1798,6 +1801,10 @@ export class NeuralCoreScene {
     this.podInteractionPaused = locked;
   }
 
+  public setFocusMode(active: boolean): void {
+    this.targetFocusMode = active ? 1 : 0;
+  }
+
   private shortestAngleDelta(from: number, to: number): number {
     return Math.atan2(Math.sin(to - from), Math.cos(to - from));
   }
@@ -2439,6 +2446,8 @@ export class NeuralCoreScene {
       (this.targetImplosion - this.currentImplosion) * (1 - Math.exp(-16 * clampedDt));
     this.currentUplinkHandshake +=
       (this.targetUplinkHandshake - this.currentUplinkHandshake) * (1 - Math.exp(-5.2 * clampedDt));
+    this.currentFocusMode +=
+      (this.targetFocusMode - this.currentFocusMode) * (1 - Math.exp(-7.5 * clampedDt));
 
     const ocRate =
       this.targetOvercharge > this.currentOvercharge
@@ -2476,8 +2485,12 @@ export class NeuralCoreScene {
     (this.worldDustMat.uniforms.uSonarStrength.value as number) =
       kf && kf.sonarActive ? kf.sonarStrength : 0;
     this.worldDatumMat.color.copy(this.bgColor).lerp(this.primaryColor, 0.65);
+    if (this.currentTheme === 'DOOMSDAY') {
+      this.worldDatumMat.color.lerp(this.doomsdayBronzeColor, 0.42);
+    }
+    const datumRackCalm = Math.max(this.currentRackFocus, this.currentFocusMode * 0.82);
     this.worldDatumMat.opacity =
-      0.052 + (kf ? kf.datumEcho : 0) * 0.22 * (1 - this.currentRackFocus * 0.45);
+      0.052 + (kf ? kf.datumEcho : 0) * 0.22 * (1 - datumRackCalm * 0.45);
 
     this.currentMoodTurbulence += (this.targetMoodTurbulence - this.currentMoodTurbulence) * colorRate;
     this.currentMoodSpinFactor += (this.targetMoodSpinFactor - this.currentMoodSpinFactor) * colorRate;
@@ -2552,6 +2565,8 @@ export class NeuralCoreScene {
     this.coreFieldGroup.rotation.x += (targetFieldRotX - this.coreFieldGroup.rotation.x) * fieldLeanRate;
     this.coreFieldGroup.rotation.y += (targetFieldRotY - this.coreFieldGroup.rotation.y) * fieldLeanRate;
     this.coreFieldGroup.rotation.z += (targetFieldRotZ - this.coreFieldGroup.rotation.z) * fieldLeanRate;
+    this.coreFieldGroup.scale.setScalar(THREE.MathUtils.lerp(1.0, 0.78, this.currentFocusMode));
+    this.coreFieldGroup.position.set(0, 0.08 * this.currentFocusMode, 0);
 
     this.coreGroup.updateMatrixWorld();
 
@@ -2888,10 +2903,11 @@ export class NeuralCoreScene {
 
     const isSatFocus = focusBeacon !== null;
     this.currentRackFocus += ((isSatFocus ? 1 : 0) - this.currentRackFocus) * lerpRate;
+    const visualRackCalm = Math.max(this.currentRackFocus, this.currentFocusMode * 0.82);
 
     const targetRibbonPresence =
       (this.targetCoreReadoutActive > 0 || this.vocalPulse > 0.025 ? 1 : 0) *
-      (1 - this.currentRackFocus * 0.55);
+      (1 - visualRackCalm * 0.55);
     this.currentVoiceRibbonPresence +=
       (targetRibbonPresence - this.currentVoiceRibbonPresence) * lerpRate;
 
@@ -2958,7 +2974,7 @@ export class NeuralCoreScene {
       const beaconColor =
         beacon.def.id === 'COGNITION' && isCog > 0.25 ? this.cognitionColor : activeAccent;
       const nonTargetDim =
-        (1 - this.currentRackFocus * (1 - beacon.activeBoost) * 0.36) *
+        (1 - visualRackCalm * (1 - beacon.activeBoost) * 0.36) *
         (isTarget ? 1.0 : depthDim);
 
       const cu = beacon.chassisMat.uniforms;
@@ -3014,9 +3030,9 @@ export class NeuralCoreScene {
       if (isTarget) {
         targetRailBase = 0.36;
         targetRailComet = 0.84;
-      } else if (this.currentRackFocus > 0.05) {
-        targetRailBase = THREE.MathUtils.lerp(0.15, 0.10, this.currentRackFocus);
-        targetRailComet = THREE.MathUtils.lerp(0.42, 0.26, this.currentRackFocus);
+      } else if (visualRackCalm > 0.05) {
+        targetRailBase = THREE.MathUtils.lerp(0.15, 0.10, visualRackCalm);
+        targetRailComet = THREE.MathUtils.lerp(0.42, 0.26, visualRackCalm);
       } else if (this.currentCoreReadoutActive > 0.05) {
         targetRailBase = THREE.MathUtils.lerp(0.15, 0.11, this.currentCoreReadoutActive);
         targetRailComet = THREE.MathUtils.lerp(0.42, 0.25, this.currentCoreReadoutActive);
@@ -3082,7 +3098,7 @@ export class NeuralCoreScene {
       (this.sonarSweepMat.uniforms.uStrength.value as number) = kf.sonarStrength;
       (this.sonarSweepMat.uniforms.uProgress.value as number) = kf.sonarProgress;
       (this.sonarSweepMat.uniforms.uNearPlane.value as number) = this.camera.near;
-      (this.sonarSweepMat.uniforms.uRackFocus.value as number) = this.currentRackFocus;
+      (this.sonarSweepMat.uniforms.uRackFocus.value as number) = visualRackCalm;
     } else {
       this.sonarSweepMesh.visible = false;
     }
@@ -3137,14 +3153,14 @@ export class NeuralCoreScene {
     (hu.uBreathPhase.value as number) = this.vocalBreath;
     (hu.uOvercharge.value as number) = this.currentOvercharge;
     (hu.uCoreReadoutActive.value as number) = this.currentCoreReadoutActive;
-    (hu.uRackFocus.value as number) = this.currentRackFocus;
+    (hu.uRackFocus.value as number) = visualRackCalm;
     (hu.uKineticSpin.value as number) = kineticSpinNorm;
     (hu.uKineticPulse.value as number) = kineticPulse;
     (hu.uBrakeFlash.value as number) = brakeFlash;
 
     // Machined Iris Shutter Rings: GPU-articulated leaves respond live to breath, speech, cognition, overcharge & kinetic gestures
     const coreHardwareDim =
-      (1 - this.currentRackFocus * 0.24) * (1 - this.currentCoreReadoutActive * 0.34);
+      (1 - visualRackCalm * 0.24) * (1 - this.currentCoreReadoutActive * 0.34);
     const coreEnergyPulse = Math.min(
       1.0,
       isCog * 0.45 +
@@ -3211,7 +3227,7 @@ export class NeuralCoreScene {
       (lu.uColor.value as THREE.Color).copy(activeAccent);
       (lu.uOpacity.value as number) =
         iris.baseLineOpacity *
-        (1 - this.currentRackFocus * 0.30) *
+        (1 - visualRackCalm * 0.30) *
         (1 - this.currentCoreReadoutActive * 0.38);
       (lu.uTime.value as number) = this.elapsedTime;
       (lu.uEnergyPulse.value as number) = Math.min(
@@ -3252,7 +3268,7 @@ export class NeuralCoreScene {
     this.armillaryLineMat.opacity = Math.min(
       0.92,
       (0.42 - this.currentCoreReadoutActive * 0.22) *
-        (1 - this.currentRackFocus * 0.30) *
+        (1 - visualRackCalm * 0.30) *
         (1 + (kf ? kf.flywheelSpeedNorm * 0.30 + kf.brakeFlash * 0.40 : 0))
     );
 
@@ -3306,7 +3322,7 @@ export class NeuralCoreScene {
       ring.lineMat.opacity = Math.min(
         0.95,
         ring.baseLineOpacity *
-          (1 - this.currentRackFocus * 0.30) *
+          (1 - visualRackCalm * 0.30) *
           (1 - this.currentCoreReadoutActive * 0.26) *
           (1 + (kf ? kf.flywheelSpeedNorm * 0.35 + kf.brakeFlash * 0.45 : 0))
       );
@@ -3342,7 +3358,7 @@ export class NeuralCoreScene {
     (pu.uMoodTurbulence.value as number) = this.currentMoodTurbulence;
     (pu.uBreathPhase.value as number) = this.vocalBreath;
     (pu.uCoreReadoutActive.value as number) = this.currentCoreReadoutActive;
-    (pu.uRackFocus.value as number) = this.currentRackFocus;
+    (pu.uRackFocus.value as number) = visualRackCalm;
     (pu.uStateBOverdrive.value as number) = this.currentStateBOverdrive;
     (pu.uImplosion.value as number) = this.currentImplosion;
 
@@ -3350,7 +3366,7 @@ export class NeuralCoreScene {
     (this.haloMat.uniforms.uAudioLevel.value as number) = Math.max(this.audioLevel, this.vocalPulse);
     (this.haloMat.uniforms.uColor.value as THREE.Color).copy(activeAccent);
     (this.haloMat.uniforms.uOpacityMult.value as number) =
-      (1 - this.currentRackFocus * 0.58) * (1 - this.currentCoreReadoutActive * 0.45);
+      (1 - visualRackCalm * 0.58) * (1 - this.currentCoreReadoutActive * 0.45);
 
     if (this.gfxMode === 'OVERDRIVE' && this.post) {
       const rawBloom =

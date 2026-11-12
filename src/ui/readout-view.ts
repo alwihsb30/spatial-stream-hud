@@ -10,6 +10,7 @@ import {
   PodZone,
   SessionRecord,
   SystemState,
+  ThemeId,
   ThinkingLevel,
   TurnMetrics,
   TurnRecord,
@@ -29,6 +30,11 @@ import {
   softClamp
 } from '../utils/protocol-helpers';
 import { escapeHtml, renderArtifactSafe } from '../utils/safe-markdown';
+import {
+  resolveNodeLabels,
+  resolvePodMaxHeightForLayout,
+  resolvePodWidthForLayout
+} from '../utils/theme-workspace';
 import { KineticProfile, kineticText } from './kinetic-text';
 import { SmartAutoFollow } from './smart-scroll';
 
@@ -289,6 +295,8 @@ export class ReadoutView {
   private revealedArtifactIds = new Set<string>();
   private activeStreamingArtifactId: string | null = null;
   private demoSandboxActive = false;
+  private currentTheme: ThemeId = 'OBSIDIAN_ARC';
+  private focusModeActive = false;
   private demoSavedCogRawMode: boolean | null = null;
   private demoSavedArtifactRawMode: boolean | null = null;
   private openNodeId: OrbitalNodeId | null = null;
@@ -473,18 +481,31 @@ export class ReadoutView {
   }
 
   private resolvePodWidthPx(viewportW: number): number {
-    if (viewportW <= 820) {
-      return Math.max(200, viewportW - 28);
-    }
-    return Math.min(488, Math.max(332, Math.round(viewportW * 0.315)));
+    return resolvePodWidthForLayout(viewportW, this.focusModeActive);
   }
 
   private computePodMaxHeightPx(): number {
-    const vh = window.innerHeight;
-    if (window.innerWidth <= 820) {
-      return Math.max(240, Math.min(Math.round(vh * 0.54), vh - 196));
+    return resolvePodMaxHeightForLayout(window.innerWidth, window.innerHeight, this.focusModeActive);
+  }
+
+  public setThemePresentation(theme: ThemeId): void {
+    this.currentTheme = theme;
+    const labels = resolveNodeLabels(theme);
+    document.querySelectorAll<HTMLButtonElement>('[data-pod-switch]').forEach((btn) => {
+      const nodeId = btn.dataset.podSwitch as OrbitalNodeId | undefined;
+      if (nodeId && labels[nodeId]) {
+        btn.textContent = labels[nodeId].switchTab;
+      }
+    });
+    if (this.openNodeId && labels[this.openNodeId]) {
+      this.setTelemetryValueDirect(this.podNodeTagEl, labels[this.openNodeId].podHeader);
     }
-    return Math.max(252, Math.min(Math.round(vh * 0.50), vh - 236));
+  }
+
+  public setFocusMode(active: boolean): void {
+    this.focusModeActive = active;
+    this.cachedPodLayoutW = this.resolvePodWidthPx(window.innerWidth);
+    this.updatePodHeightDeterministically({ allowShrink: true });
   }
 
   private initPodSizingObserver(): void {
@@ -1176,7 +1197,11 @@ export class ReadoutView {
     }
   }
 
-  public enterDemoSandbox(): void {
+  public isDemoSandboxActive(): boolean {
+    return this.demoSandboxActive;
+  }
+
+  public enterDemoSandbox(sandboxLabel = 'SANDBOX // RELAY_SECTOR_04 (TRANSIENT)'): void {
     if (!this.demoSandboxActive) {
       this.demoSavedCogRawMode = this.cogRawViewMode;
       this.demoSavedArtifactRawMode = this.artifactRawMode;
@@ -1196,7 +1221,7 @@ export class ReadoutView {
     this.podSessionSelectEl.replaceChildren();
     const opt = document.createElement('option');
     opt.value = '__demo_sandbox__';
-    opt.textContent = 'SANDBOX // RELAY_SECTOR_04 (TRANSIENT)';
+    opt.textContent = sandboxLabel;
     opt.selected = true;
     this.podSessionSelectEl.appendChild(opt);
     this.podSessionSelectEl.disabled = true;
@@ -1643,7 +1668,10 @@ export class ReadoutView {
     kineticText.setActivePhase(
       shellInTransit ? '__POD_TRANSIT__' : this.turnPresentationActive ? nodeId : null
     );
-    this.setTelemetryValueDirect(this.podNodeTagEl, POD_HEADERS[nodeId]);
+    this.setTelemetryValueDirect(
+      this.podNodeTagEl,
+      resolveNodeLabels(this.currentTheme)[nodeId]?.podHeader ?? POD_HEADERS[nodeId]
+    );
     const badgeStr =
       nodeId === 'COGNITION' && this.turnPresentationActive
         ? `${this.lastThoughtTokenCount} TOK`
@@ -4105,7 +4133,9 @@ export class ReadoutView {
       rawX = 14;
       rawY = anchorY + 24;
     } else {
-      const outerMargin = Math.max(76, Math.min(176, Math.round(w * 0.082)));
+      const outerMargin = this.focusModeActive
+        ? Math.max(44, Math.min(112, Math.round(w * 0.052)))
+        : Math.max(76, Math.min(176, Math.round(w * 0.082)));
       rawX = dockSide === 'left' ? outerMargin : w - outerMargin - podW;
       const bandBias = this.activePodZone.endsWith('upper') ? -12 : 12;
       rawY = anchorY - podH * 0.50 + bandBias;
@@ -4473,7 +4503,7 @@ export class ReadoutView {
     const pauseDamp = isPaused ? 1 - Math.exp(-14 * clampedDt) : 1 - Math.exp(-7 * clampedDt);
     this.interactionPauseBlend += ((isPaused ? 1 : 0) - this.interactionPauseBlend) * pauseDamp;
 
-    const baseTiltDeg = w <= 820 ? 0 : updatedDockSide === 'left' ? 2.6 : -2.6;
+    const baseTiltDeg = w <= 820 || this.focusModeActive ? 0 : updatedDockSide === 'left' ? 2.6 : -2.6;
     const targetTiltDeg = baseTiltDeg * (1 - this.podHoverBlend);
     this.podCurrentTiltDeg +=
       (targetTiltDeg - this.podCurrentTiltDeg) * (1 - Math.exp(-14 * clampedDt));

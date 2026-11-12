@@ -11,6 +11,7 @@ import {
   TurnRecord,
   WiretapPacket
 } from '../types/protocol';
+import { getThemeShortCode } from '../utils/theme-workspace';
 import { createEncoderSlider, EncoderHandle } from './tactile-hud';
 
 export interface KernelValues {
@@ -326,8 +327,7 @@ export class WingsController {
         : `${this.kernel.thinkingBudget}`;
     const p = PERSONA_PRESETS.find((x) => x.id === this.kernel.personaId);
     this.radPersonaVal.textContent = p ? p.id.toUpperCase().slice(0, 5) : 'ARCH';
-    this.radThemeVal.textContent =
-      theme === 'OBSIDIAN_ARC' ? 'ARC' : theme === 'STARK_TITANIUM' ? 'TITAN' : 'OPS';
+    this.radThemeVal.textContent = getThemeShortCode(theme);
   }
 
   private renderPersonaGrid(): void {
