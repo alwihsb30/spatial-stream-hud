@@ -1,6 +1,7 @@
 import type {
   CoreMood,
   GfxMode,
+  HologramDiagnosticsSnapshot,
   OrbitalNodeId,
   PodZone,
   ProviderMode,
@@ -145,6 +146,7 @@ export interface AegisRuntimeSnapshotInput {
     kineticActiveStreams: number;
   };
   coreKinetics?: CoreKineticsSnapshot;
+  hologram?: HologramDiagnosticsSnapshot;
   recentEvents: readonly RuntimeEventEntry[];
 }
 
@@ -198,6 +200,7 @@ export interface AegisRuntimeSnapshot {
   };
   telemetry: AegisRuntimeSnapshotInput['telemetry'];
   coreKinetics?: CoreKineticsSnapshot;
+  hologram?: HologramDiagnosticsSnapshot;
   recentEvents: RuntimeEventEntry[];
 }
 
@@ -468,6 +471,20 @@ export function buildSanitizedRuntimeSnapshot(
               ),
               RESONANCE_TAP: Math.max(0, Math.round(input.coreKinetics.gestureCounts.RESONANCE_TAP))
             }
+          }
+        }
+      : {}),
+    ...(input.hologram
+      ? {
+          hologram: {
+            active: Boolean(input.hologram.active),
+            mode: input.hologram.mode,
+            label: String(input.hologram.label || 'SOVEREIGN CORE').slice(0, 64),
+            particleCount: Math.max(0, Math.round(input.hologram.particleCount)),
+            morphProgress: roundTo(
+              Math.max(0, Math.min(1, input.hologram.morphProgress)),
+              3
+            )
           }
         }
       : {}),

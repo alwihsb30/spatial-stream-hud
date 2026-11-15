@@ -14,6 +14,7 @@ import {
   classifyLocalAIError,
   DEFAULT_LOCAL_BASE_URL,
   DEFAULT_LOCAL_MODEL,
+  HologramDirectiveStreamExtractor,
   parseOpenAISSEDataLine,
   shouldRetryWithoutStreamOptions,
   ThinkTagStreamParser
@@ -148,16 +149,109 @@ const AGENT_FUNCTION_DECLARATIONS = [
       },
       required: ['mode']
     }
+  },
+  {
+    name: 'morph_hologram',
+    description:
+      'Morph the central AEGIS GPU particle orb into a 3D holographic model using 3D primitive blueprints, safe 2.5D SVG paths, parametric math equations x(u,v)/y(u,v)/z(u,v), built-in presets, or reset back to the Sovereign Core.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        mode: {
+          type: 'STRING',
+          enum: ['primitives', 'svg', 'parametric', 'preset', 'reset'],
+          description: 'Hologram generation mode or reset.'
+        },
+        label: {
+          type: 'STRING',
+          description: 'Short uppercase HUD label describing the projected 3D shape.'
+        },
+        preset: {
+          type: 'STRING',
+          enum: ['dna', 'mobius', 'latveria_crest', 'shield', 'atom', 'torus_knot'],
+          description: 'Built-in curated preset when mode is "preset".'
+        },
+        primitives: {
+          type: 'ARRAY',
+          description: 'Composite 3D primitive blueprint array when mode is "primitives".',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              kind: {
+                type: 'STRING',
+                enum: [
+                  'sphere',
+                  'box',
+                  'torus',
+                  'cylinder',
+                  'cone',
+                  'octahedron',
+                  'icosahedron',
+                  'ring'
+                ]
+              },
+              position: { type: 'ARRAY', items: { type: 'NUMBER' } },
+              rotation: { type: 'ARRAY', items: { type: 'NUMBER' } },
+              scale: { type: 'ARRAY', items: { type: 'NUMBER' } },
+              radius: { type: 'NUMBER' },
+              tube: { type: 'NUMBER' },
+              height: { type: 'NUMBER' },
+              weight: { type: 'NUMBER' }
+            },
+            required: ['kind']
+          }
+        },
+        svg: {
+          type: 'STRING',
+          description: 'Safe SVG markup or bare path data (no scripts/URLs) when mode is "svg".'
+        },
+        depth: {
+          type: 'NUMBER',
+          description: '2.5D Z-extrusion depth (0.04 to 0.72) for mode "svg".'
+        },
+        layers: {
+          type: 'INTEGER',
+          description: 'Number of discrete Z-extrusion layers (1 to 12) for mode "svg".'
+        },
+        x: {
+          type: 'STRING',
+          description: 'Safe math expression for x(u,v,t) when mode is "parametric".'
+        },
+        y: {
+          type: 'STRING',
+          description: 'Safe math expression for y(u,v,t) when mode is "parametric".'
+        },
+        z: {
+          type: 'STRING',
+          description: 'Safe math expression for z(u,v,t) when mode is "parametric".'
+        },
+        uRange: {
+          type: 'ARRAY',
+          items: { type: 'NUMBER' },
+          description: '[uMin, uMax] parameter range (default [0, 6.283185]).'
+        },
+        vRange: {
+          type: 'ARRAY',
+          items: { type: 'NUMBER' },
+          description: '[vMin, vMax] parameter range (default [0, 6.283185]).'
+        },
+        scale: {
+          type: 'NUMBER',
+          description: 'Optional stage scale multiplier (0.25 to 1.0).'
+        }
+      },
+      required: ['mode']
+    }
   }
 ];
 
 const AGENT_DIRECTIVE = [
-  'AEGIS V4.5 AUTONOMOUS ORBITAL AGENT PROTOCOL:',
+  'AEGIS V4.9 AUTONOMOUS ORBITAL AGENT PROTOCOL:',
   '- Internal Reasoning Discipline: Make your internal thinking process (`thought`) thorough, technical, and super-verbose before answering. Organize internal reasoning into explicit bold stage headings such as **INTENT_DECOMPOSITION**, **CONTEXT_&_CONSTRAINTS**, **SYSTEM_VERIFICATION**, and **SYNTHESIS_PLAN**, detailing trade-offs, memory signals, and verification checks.',
   '- Final Output Header: Always start your final spoken/user-facing text turn with this exact compact header: [MOOD:<CALM|ANALYTICAL|EMPATHETIC|TACTICAL_ALERT|CREATIVE|RESOLUTE>|FOCUS:<1-3_WORD_TOPIC>] followed by a single space and your natural spoken answer.',
   '- Never speak about, reference, or explain the [MOOD:...|FOCUS:...] tag in your text.',
   '- Keep spoken responses concise (1-3 crisp sentences, natural cadence when read aloud). Do NOT dump long code blocks or Markdown tables (>4 lines) in your spoken reply; instead invoke `deploy_orbital_artifact` first and summarize concisely in voice.',
-  '- Proactively invoke `query_neural_vault`, `execute_visor_command`, `inspect_system_telemetry`, and `activate_optical_link` whenever the directive benefits from real system state or actions.'
+  '- Proactively invoke `morph_hologram` to morph the center 3D particle orb when visualizing 3D geometry, molecules, math surfaces, or emblems (and `mode: "reset"` to restore the Core), alongside `query_neural_vault`, `execute_visor_command`, `inspect_system_telemetry`, and `activate_optical_link` whenever helpful.'
 ].join('\n');
 
 let activeController: AbortController | null = null;
@@ -610,6 +704,22 @@ async function runLocalOpenAIStream(cfg: StreamRequestConfig): Promise<void> {
     const decoder = new TextDecoder('utf-8');
     const thinkParser = new ThinkTagStreamParser();
     const headStripper = createStreamHeadStripper(cfg.requestId);
+    const hologramExtractor = new HologramDirectiveStreamExtractor();
+    const localToolBuffers = new Map<number, { id: string; name: string; argsBuf: string }>();
+    let localToolSeq = 0;
+
+    const dispatchLocalHologramCall = (args: Record<string, unknown>, rawBytes: number): void => {
+      const callId = `local_holo_${++localToolSeq}_${Date.now().toString(36)}`;
+      ctx.postMessage({
+        type: 'AGENT_TOOL_CALL',
+        requestId: cfg.requestId,
+        callId,
+        step: localToolSeq,
+        name: 'morph_hologram',
+        args,
+        rawBytes
+      });
+    };
 
     let lineBuffer = '';
     let pendingThoughtDelta = '';
@@ -773,6 +883,20 @@ async function runLocalOpenAIStream(cfg: StreamRequestConfig): Promise<void> {
         forceFlushThought = forceFlushThought || res.firstNative;
       }
 
+      if (parsedLine.toolCallDeltas) {
+        for (const tcDelta of parsedLine.toolCallDeltas) {
+          const existing = localToolBuffers.get(tcDelta.index) ?? {
+            id: tcDelta.id || `local_tc_${tcDelta.index}`,
+            name: '',
+            argsBuf: ''
+          };
+          if (tcDelta.id) existing.id = tcDelta.id;
+          if (tcDelta.name) existing.name = tcDelta.name;
+          if (tcDelta.argumentsDelta) existing.argsBuf += tcDelta.argumentsDelta;
+          localToolBuffers.set(tcDelta.index, existing);
+        }
+      }
+
       if (parsedLine.contentDelta) {
         const tagRes = thinkParser.push(parsedLine.contentDelta);
         if (tagRes.thoughtDelta) {
@@ -781,7 +905,16 @@ async function runLocalOpenAIStream(cfg: StreamRequestConfig): Promise<void> {
           forceFlushThought = forceFlushThought || res.firstNative;
         }
         if (tagRes.answerDelta) {
-          appendAnswerChunk(headStripper.consume(tagRes.answerDelta));
+          const strippedHead = headStripper.consume(tagRes.answerDelta);
+          if (strippedHead) {
+            const holoRes = hologramExtractor.push(strippedHead);
+            for (const dirArgs of holoRes.directives) {
+              dispatchLocalHologramCall(dirArgs, JSON.stringify(dirArgs).length);
+            }
+            if (holoRes.cleanDelta) {
+              appendAnswerChunk(holoRes.cleanDelta);
+            }
+          }
         }
       }
 
@@ -831,11 +964,47 @@ async function runLocalOpenAIStream(cfg: StreamRequestConfig): Promise<void> {
       appendThoughtChunk(flushedTags.thoughtDelta);
     }
     if (flushedTags.answerDelta) {
-      appendAnswerChunk(headStripper.consume(flushedTags.answerDelta));
+      const stripped = headStripper.consume(flushedTags.answerDelta);
+      if (stripped) {
+        const holoRes = hologramExtractor.push(stripped);
+        for (const dirArgs of holoRes.directives) {
+          dispatchLocalHologramCall(dirArgs, JSON.stringify(dirArgs).length);
+        }
+        if (holoRes.cleanDelta) {
+          appendAnswerChunk(holoRes.cleanDelta);
+        }
+      }
     }
     const trailingAnswer = headStripper.flushRemainder();
     if (trailingAnswer) {
-      appendAnswerChunk(trailingAnswer);
+      const holoRes = hologramExtractor.push(trailingAnswer);
+      for (const dirArgs of holoRes.directives) {
+        dispatchLocalHologramCall(dirArgs, JSON.stringify(dirArgs).length);
+      }
+      if (holoRes.cleanDelta) {
+        appendAnswerChunk(holoRes.cleanDelta);
+      }
+    }
+    const flushedHolo = hologramExtractor.flush();
+    if (flushedHolo.cleanDelta) {
+      appendAnswerChunk(flushedHolo.cleanDelta);
+    }
+
+    // Dispatch any native OpenAI tool_calls targeting morph_hologram
+    for (const tc of localToolBuffers.values()) {
+      if (tc.name === 'morph_hologram' && tc.argsBuf.trim()) {
+        try {
+          const parsedArgs = JSON.parse(tc.argsBuf);
+          if (parsedArgs && typeof parsedArgs === 'object' && !Array.isArray(parsedArgs)) {
+            dispatchLocalHologramCall(
+              parsedArgs as Record<string, unknown>,
+              tc.argsBuf.length
+            );
+          }
+        } catch {
+          // Ignore malformed local model tool JSON safely
+        }
+      }
     }
 
     flushFrame(true);

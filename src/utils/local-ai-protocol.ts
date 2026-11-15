@@ -1,4 +1,10 @@
-import type { CoreMood, GeminiContent, OrbitalArtifact, ThemeId } from '../types/protocol';
+import type {
+  CoreMood,
+  GeminiContent,
+  MorphHologramRequest,
+  OrbitalArtifact,
+  ThemeId
+} from '../types/protocol';
 import { maskUrlKey } from './protocol-helpers';
 import { sanitizeDiagnosticString } from './runtime-snapshot';
 
@@ -9,7 +15,8 @@ export const LOCAL_SMALL_MODEL_DIRECTIVE = [
   'AEGIS LOCAL AI PROTOCOL:',
   '- Match the user language naturally (Indonesian or English) and answer clearly.',
   '- Default to 1-3 crisp natural sentences for conversational queries, or clean Markdown/code blocks when code, tables, or detailed breakdowns are requested.',
-  '- Optional compact header at very start: [MOOD:<CALM|ANALYTICAL|EMPATHETIC|TACTICAL_ALERT|CREATIVE|RESOLUTE>|FOCUS:<1-3_WORD_TOPIC>] followed by a single space (never explain the tag).'
+  '- Optional compact header at very start: [MOOD:<CALM|ANALYTICAL|EMPATHETIC|TACTICAL_ALERT|CREATIVE|RESOLUTE>|FOCUS:<1-3_WORD_TOPIC>] followed by a single space (never explain the tag).',
+  '- Optional 3D hologram projection directive when visually illustrating shapes/models/emblems: [HOLOGRAM:{"mode":"preset","preset":"dna|mobius|latveria_crest|atom|torus_knot"}] or [HOLOGRAM:{"mode":"reset"}] (never explain the tag).'
 ].join('\n');
 
 export type OpenAIContentPart =
@@ -19,6 +26,13 @@ export type OpenAIContentPart =
 export interface OpenAIChatMessage {
   role: 'system' | 'user' | 'assistant';
   content: string | OpenAIContentPart[];
+}
+
+export interface OpenAIToolCallDelta {
+  index: number;
+  id?: string;
+  name?: string;
+  argumentsDelta?: string;
 }
 
 export type OpenAISSELineResult =
@@ -33,6 +47,7 @@ export type OpenAISSELineResult =
       reasoningDelta: string;
       finishReason?: string;
       hasToolCalls: boolean;
+      toolCallDeltas?: OpenAIToolCallDelta[];
       usage?: {
         promptTokens?: number;
         thoughtsTokens?: number;
@@ -67,6 +82,7 @@ export interface InteractiveSandboxReply {
   thoughtText: string;
   answerText: string;
   artifact?: Omit<OrbitalArtifact, 'renderedHtml' | 'createdAt'>;
+  hologramRequest?: MorphHologramRequest;
 }
 
 export function normalizeLocalOpenAIBaseUrl(raw: string): string {
@@ -262,9 +278,34 @@ export function parseOpenAISSEDataLine(line: string): OpenAISSELineResult {
       ? firstChoice.finish_reason
       : undefined;
 
-  const hasToolCalls =
-    (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) ||
-    (Array.isArray(message?.tool_calls) && message.tool_calls.length > 0);
+  const rawToolCalls = Array.isArray(delta?.tool_calls)
+    ? delta.tool_calls
+    : Array.isArray(message?.tool_calls)
+      ? message.tool_calls
+      : [];
+  const hasToolCalls = rawToolCalls.length > 0;
+  let toolCallDeltas: OpenAIToolCallDelta[] | undefined;
+  if (hasToolCalls) {
+    const parsedDeltas: OpenAIToolCallDelta[] = [];
+    for (let i = 0; i < rawToolCalls.length; i++) {
+      const tc = rawToolCalls[i];
+      if (!tc || typeof tc !== 'object') continue;
+      const tcObj = tc as Record<string, unknown>;
+      const fnObj =
+        tcObj.function && typeof tcObj.function === 'object'
+          ? (tcObj.function as Record<string, unknown>)
+          : undefined;
+      parsedDeltas.push({
+        index: typeof tcObj.index === 'number' && Number.isFinite(tcObj.index) ? tcObj.index : i,
+        id: typeof tcObj.id === 'string' ? tcObj.id : undefined,
+        name: typeof fnObj?.name === 'string' ? fnObj.name : undefined,
+        argumentsDelta: typeof fnObj?.arguments === 'string' ? fnObj.arguments : undefined
+      });
+    }
+    if (parsedDeltas.length > 0) {
+      toolCallDeltas = parsedDeltas;
+    }
+  }
 
   let usage:
     | {
@@ -299,6 +340,7 @@ export function parseOpenAISSEDataLine(line: string): OpenAISSELineResult {
     reasoningDelta,
     finishReason,
     hasToolCalls,
+    ...(toolCallDeltas ? { toolCallDeltas } : {}),
     usage
   };
 }
@@ -406,6 +448,165 @@ export class ThinkTagStreamParser {
     const cleanAnswer = this.justClosedThink ? rem.replace(/^[\r\n]+/, '') : rem;
     this.justClosedThink = false;
     return { thoughtDelta: '', answerDelta: cleanAnswer };
+  }
+}
+
+export interface HologramDirectiveExtractResult {
+  cleanDelta: string;
+  directives: Array<Record<string, unknown>>;
+}
+
+const HOLOGRAM_TAG_PREFIX = '[HOLOGRAM:';
+const MAX_HOLOGRAM_DIRECTIVE_BUFFER = 12288;
+
+/**
+ * Streaming extractor for small-model local AI fallback tags `[HOLOGRAM:{...}]`.
+ * Handles arbitrary chunk splits, balanced JSON braces with string escapes, and
+ * strips valid directives cleanly so TTS/subtitles never speak raw JSON.
+ */
+export class HologramDirectiveStreamExtractor {
+  private pending = '';
+  private capturing = false;
+
+  public push(chunk: string): HologramDirectiveExtractResult {
+    if (!chunk) return { cleanDelta: '', directives: [] };
+    this.pending += chunk;
+
+    let cleanDelta = '';
+    const directives: Array<Record<string, unknown>> = [];
+
+    while (this.pending.length > 0) {
+      if (!this.capturing) {
+        const bracketIdx = this.pending.indexOf('[');
+        if (bracketIdx === -1) {
+          cleanDelta += this.pending;
+          this.pending = '';
+          break;
+        }
+        if (bracketIdx > 0) {
+          cleanDelta += this.pending.slice(0, bracketIdx);
+          this.pending = this.pending.slice(bracketIdx);
+        }
+
+        const upper = this.pending.toUpperCase();
+        if (upper.startsWith(HOLOGRAM_TAG_PREFIX)) {
+          this.capturing = true;
+          continue;
+        }
+        if (HOLOGRAM_TAG_PREFIX.startsWith(upper)) {
+          // Potential split prefix like "[HOLO" — wait for next chunk
+          break;
+        }
+        cleanDelta += this.pending[0];
+        this.pending = this.pending.slice(1);
+        continue;
+      }
+
+      // Capturing `[HOLOGRAM:{...}]`
+      if (this.pending.length > MAX_HOLOGRAM_DIRECTIVE_BUFFER) {
+        // Malformed oversized tag -> release safely as text
+        cleanDelta += this.pending;
+        this.pending = '';
+        this.capturing = false;
+        break;
+      }
+
+      const jsonStart = this.pending.indexOf('{', HOLOGRAM_TAG_PREFIX.length);
+      if (jsonStart === -1) {
+        const prefixBody = this.pending.slice(HOLOGRAM_TAG_PREFIX.length);
+        if (/^\s*$/.test(prefixBody)) {
+          break;
+        }
+        // Not a JSON object immediately after [HOLOGRAM:
+        cleanDelta += this.pending[0];
+        this.pending = this.pending.slice(1);
+        this.capturing = false;
+        continue;
+      }
+
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      let jsonEnd = -1;
+
+      for (let i = jsonStart; i < this.pending.length; i++) {
+        const ch = this.pending[i];
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === '\\') {
+            escaped = true;
+          } else if (ch === '"') {
+            inString = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === '{') {
+          depth++;
+        } else if (ch === '}') {
+          depth--;
+          if (depth === 0) {
+            jsonEnd = i;
+            break;
+          }
+        }
+      }
+
+      if (jsonEnd === -1) {
+        // Incomplete JSON object; wait for more chunks
+        break;
+      }
+
+      // Look for closing `]` after optional whitespace
+      let closeIdx = jsonEnd + 1;
+      while (closeIdx < this.pending.length && /\s/.test(this.pending[closeIdx])) {
+        closeIdx++;
+      }
+      if (closeIdx >= this.pending.length) {
+        break;
+      }
+
+      if (this.pending[closeIdx] !== ']') {
+        // Malformed closing delimiter -> emit opening bracket and resume scanning
+        cleanDelta += this.pending[0];
+        this.pending = this.pending.slice(1);
+        this.capturing = false;
+        continue;
+      }
+
+      const jsonStr = this.pending.slice(jsonStart, jsonEnd + 1);
+      let consumedEnd = closeIdx + 1;
+      // Eat single trailing space/newline right after directive so prose joins cleanly
+      if (this.pending[consumedEnd] === ' ') {
+        consumedEnd++;
+      }
+      this.pending = this.pending.slice(consumedEnd);
+      this.capturing = false;
+
+      try {
+        const parsed = JSON.parse(jsonStr);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          directives.push(parsed as Record<string, unknown>);
+        }
+      } catch {
+        // Invalid JSON inside tag: strip silently rather than polluting spoken output
+      }
+    }
+
+    return { cleanDelta, directives };
+  }
+
+  public flush(): HologramDirectiveExtractResult {
+    if (!this.pending) {
+      this.capturing = false;
+      return { cleanDelta: '', directives: [] };
+    }
+    const rem = this.pending;
+    this.pending = '';
+    this.capturing = false;
+    return { cleanDelta: rem, directives: [] };
   }
 }
 
@@ -534,6 +735,82 @@ export function buildInteractiveSandboxReply(
     /\b(table|tabel|banding|compare|comparison|jadwal|schedule|matrix|matriks|ringkasan|summary)\b/i.test(
       cleanPrompt
     );
+  const asksHologramReset =
+    /\b(reset\s+(?:hologram|orb|morph|core)|restore\s+core|kembalikan\s+(?:inti|core|hologram)|tutup\s+hologram)\b/i.test(
+      cleanPrompt
+    );
+  const asksHologramCue =
+    /\b(hologram|morph|proyeksi|3d|bentuk|shape|transform|ubah\s+bola|tampilkan\s+model)\b/i.test(
+      cleanPrompt
+    );
+  const matchedHologramPreset:
+    | { preset: 'dna' | 'mobius' | 'latveria_crest' | 'atom' | 'torus_knot'; titleEn: string; titleId: string }
+    | null = /\b(dna|helix|heliks)\b/i.test(cleanPrompt)
+    ? { preset: 'dna', titleEn: 'DNA Double Helix', titleId: 'Heliks Ganda DNA' }
+    : /\b(mobius|m[öo]bius)\b/i.test(cleanPrompt)
+      ? { preset: 'mobius', titleEn: 'Möbius Manifold', titleId: 'Pita Möbius' }
+      : /\b(latveria|crest|shield|perisai|lambang|doom)\b/i.test(cleanPrompt) &&
+          (asksHologramCue || /\b(latveria|crest|shield|perisai)\b/i.test(cleanPrompt))
+        ? { preset: 'latveria_crest', titleEn: 'Latveria Sovereign Crest', titleId: 'Lambang Perisai Latveria' }
+        : /\b(atom|molekul|nucleus|orbital)\b/i.test(cleanPrompt) &&
+            (asksHologramCue || /\b(atom|molekul)\b/i.test(cleanPrompt))
+          ? { preset: 'atom', titleEn: 'Quantum Atom Model', titleId: 'Model Atom Kuantum' }
+          : /\b(torus|knot|trefoil)\b/i.test(cleanPrompt)
+            ? { preset: 'torus_knot', titleEn: 'Trefoil Torus Knot', titleId: 'Simpul Torus Trefoil' }
+            : asksHologramCue
+              ? { preset: 'dna', titleEn: 'DNA Double Helix', titleId: 'Heliks Ganda DNA' }
+              : null;
+
+  if (asksHologramReset) {
+    return {
+      mood: 'CALM',
+      focusTopic: 'CORE_RESTORE',
+      thoughtText: looksIndonesian
+        ? [
+            '**Pemulihan Inti Utama**',
+            'Melarutkan proyeksi partikel hologram kembali ke arsitektur Sovereign Core.',
+            '**Isolasi Mode Latihan**',
+            'Berjalan di sandbox tanpa kunci API.'
+          ].join('\n\n')
+        : [
+            '**HOLOGRAM_DISSOLVE**',
+            'Reversing GPU curl-noise morph back to the Sovereign Core Machined Iris & Astrolabe.',
+            '**ZERO_KEY_SANDBOX**',
+            'Transient sandbox action complete without mutating IndexedDB.'
+          ].join('\n\n'),
+      answerText: looksIndonesian
+        ? 'Proyeksi hologram telah dikembalikan mulus ke Sovereign Core utama. Anda dapat memicu bentuk 3D lain kapan saja lewat perintah /morph.'
+        : 'Hologram dissolved cleanly back into the Sovereign Core. Trigger any 3D projection anytime with /morph.',
+      hologramRequest: { mode: 'reset' }
+    };
+  }
+
+  if (matchedHologramPreset) {
+    return {
+      mood: 'CREATIVE',
+      focusTopic: `HOLO_${matchedHologramPreset.preset.toUpperCase()}`.slice(0, 22),
+      thoughtText: looksIndonesian
+        ? [
+            '**Proyeksi Hologram GPU**',
+            `Memetakan titik partikel 3D untuk "${matchedHologramPreset.titleId}" melalui shader Curl Noise.`,
+            '**Isolasi Mode Latihan**',
+            'Dijalankan instan di Sandbox tanpa kunci API.'
+          ].join('\n\n')
+        : [
+            '**HOLOGRAM_PROJECTION**',
+            `Evaluating target point cloud for "${matchedHologramPreset.titleEn}" and firing GPU Curl Noise morph.`,
+            '**ZERO_KEY_SANDBOX**',
+            'Executed locally inside the permanent GPU particle pool with zero IndexedDB writes.'
+          ].join('\n\n'),
+      answerText: looksIndonesian
+        ? `Proyeksi hologram 3D ${matchedHologramPreset.titleId} aktif di tengah panggung. Putar dengan menggeser inti, coba preset lain dengan /morph, atau ketik /morph reset untuk kembali ke Sovereign Core.`
+        : `Projecting the 3D ${matchedHologramPreset.titleEn} hologram at center stage. Drag to spin it, explore other presets with /morph, or run /morph reset to restore the Sovereign Core.`,
+      hologramRequest: {
+        mode: 'preset',
+        preset: matchedHologramPreset.preset
+      }
+    };
+  }
   const shortTopic = cleanPrompt
     .replace(/[^\p{L}\p{N}\s_-]/gu, ' ')
     .trim()

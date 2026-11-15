@@ -24,9 +24,12 @@ import {
   SOVEREIGN_CORE_VERT
 } from './sovereign-shaders';
 import { CoreKineticFrame } from './core-kinetics';
+import { HologramParticleSystem } from './HologramParticleSystem';
 import {
   CoreMood,
   GfxMode,
+  HologramDiagnosticsSnapshot,
+  HologramMode,
   MOOD_PROFILES,
   OrbitalNodeId,
   PodZone,
@@ -505,6 +508,7 @@ export class NeuralCoreScene {
 
   private haloGeom!: THREE.BufferGeometry;
   private haloMat!: THREE.ShaderMaterial;
+  private hologramSystem!: HologramParticleSystem;
   private fftData = new Uint8Array(FFT_BINS);
   private fftTexture!: THREE.DataTexture;
 
@@ -696,6 +700,8 @@ export class NeuralCoreScene {
     this.buildShockwaveRings();
     this.buildSonarSweepMesh();
     this.buildFftHalo();
+    this.hologramSystem = new HologramParticleSystem(this.getDprLimit());
+    this.coreFieldGroup.add(this.hologramSystem.points);
     this.bindContextEvents();
   }
 
@@ -2079,10 +2085,40 @@ export class NeuralCoreScene {
     }
   }
 
+  public getHologramPoolCount(): number {
+    return this.hologramSystem.getActivePoolCount();
+  }
+
+  public morphHologram(params: {
+    positions: Float32Array;
+    layers: Float32Array;
+    mode: Exclude<HologramMode, 'reset'>;
+    label: string;
+    durationSec?: number;
+  }): void {
+    this.hologramSystem.morphToPointCloud(params);
+    this.bloomSurge = Math.min(0.14, Math.max(this.bloomSurge, 0.11));
+    this.triggerEnergyShockwaveRing(0.42, true, 0.52);
+  }
+
+  public resetHologram(): boolean {
+    const wasActive = this.hologramSystem.resetToSovereignCore();
+    if (wasActive) {
+      this.bloomSurge = Math.min(0.12, Math.max(this.bloomSurge, 0.08));
+      this.triggerEnergyShockwaveRing(0.32, false, 0.44);
+    }
+    return wasActive;
+  }
+
+  public getHologramDiagnostics(): HologramDiagnosticsSnapshot {
+    return this.hologramSystem.getDiagnostics();
+  }
+
   public setGfxMode(mode: GfxMode): void {
     this.gfxMode = mode;
     this.particleGeom.setDrawRange(0, mode === 'ECO' ? ECO_PARTICLES : MAX_PARTICLES);
     this.worldDustGeom.setDrawRange(0, mode === 'ECO' ? WORLD_DUST_ECO : WORLD_DUST_MAX);
+    this.hologramSystem.setGfxMode(mode, this.getDprLimit());
     if (this.renderer) {
       const dpr = this.getDprLimit();
       this.renderer.setPixelRatio(dpr);
@@ -2412,6 +2448,7 @@ export class NeuralCoreScene {
     this.post?.setSize(w, h, dpr);
     (this.particleMat.uniforms.uPixelRatio.value as number) = dpr;
     (this.worldDustMat.uniforms.uPixelRatio.value as number) = dpr;
+    this.hologramSystem.setPixelRatio(dpr);
     for (const s of this.signalPool) {
       (s.headMat.uniforms.uPixelRatio.value as number) = dpr;
     }
@@ -3117,6 +3154,34 @@ export class NeuralCoreScene {
     const uplinkBreath =
       this.currentUplinkHandshake * (0.018 + 0.026 * Math.sin(this.elapsedTime * 5.0));
 
+    // Permanent GPU Shape-Shifting Particle Hologram update & non-destructive Sovereign Core handoff
+    this.hologramSystem.update({
+      dt: clampedDt,
+      elapsedTime: this.elapsedTime,
+      bootScale,
+      audioLevel: this.audioLevel,
+      vocalPulse: this.vocalPulse,
+      stateBOverdrive: this.currentStateBOverdrive,
+      rackFocus: visualRackCalm,
+      coreReadoutActive: this.currentCoreReadoutActive,
+      pointer3D: this.pointer3D,
+      primaryColor: this.primaryColor,
+      cognitionColor: this.cognitionColor,
+      accentColor: this.okColor,
+      theme: this.currentTheme,
+      kineticSpinVel: kf ? kf.spinVel : 0,
+      kineticTiltVelX: kf ? kf.tiltVelX : 0,
+      kineticTiltVelY: kf ? kf.tiltVelY : 0
+    });
+    const holoPresence = this.hologramSystem.getCoreHandoffPresence();
+    const coreHandoffScale = THREE.MathUtils.lerp(
+      1.0,
+      0.02,
+      THREE.MathUtils.smoothstep(holoPresence, 0.05, 0.92)
+    );
+    const coreHardwareVisible = coreHandoffScale > 0.035;
+    const coreHandoffAlpha = 1 - THREE.MathUtils.smoothstep(holoPresence, 0.0, 0.85);
+
     // Solid Opaque Sovereign Reactor Heart update
     const heartPulse =
       (1 +
@@ -3131,7 +3196,8 @@ export class NeuralCoreScene {
         this.currentOvercharge * 0.48 +
         (kf ? kf.resonancePulse * 0.045 - kf.brakeFlash * 0.032 : 0)) *
       bootScale;
-    this.reactorHeart.scale.setScalar(heartPulse);
+    this.reactorHeart.visible = coreHardwareVisible;
+    this.reactorHeart.scale.setScalar(heartPulse * coreHandoffScale);
 
     const kineticSpinNorm = kf ? kf.flywheelSpeedNorm : 0;
     const kineticPulse = kf
@@ -3160,7 +3226,9 @@ export class NeuralCoreScene {
 
     // Machined Iris Shutter Rings: GPU-articulated leaves respond live to breath, speech, cognition, overcharge & kinetic gestures
     const coreHardwareDim =
-      (1 - visualRackCalm * 0.24) * (1 - this.currentCoreReadoutActive * 0.34);
+      (1 - visualRackCalm * 0.24) *
+      (1 - this.currentCoreReadoutActive * 0.34) *
+      THREE.MathUtils.lerp(1.0, 0.22, holoPresence);
     const coreEnergyPulse = Math.min(
       1.0,
       isCog * 0.45 +
@@ -3203,7 +3271,8 @@ export class NeuralCoreScene {
         heartPulse * (1.0 + idx * 0.008),
         bootScale * implosionScale
       );
-      iris.group.scale.setScalar(irisScale);
+      iris.group.visible = coreHardwareVisible;
+      iris.group.scale.setScalar(irisScale * coreHandoffScale);
 
       const apertureNow = THREE.MathUtils.clamp(
         baseIrisAperture +
@@ -3228,7 +3297,8 @@ export class NeuralCoreScene {
       (lu.uOpacity.value as number) =
         iris.baseLineOpacity *
         (1 - visualRackCalm * 0.30) *
-        (1 - this.currentCoreReadoutActive * 0.38);
+        (1 - this.currentCoreReadoutActive * 0.38) *
+        coreHandoffAlpha;
       (lu.uTime.value as number) = this.elapsedTime;
       (lu.uEnergyPulse.value as number) = Math.min(
         1.0,
@@ -3253,8 +3323,12 @@ export class NeuralCoreScene {
     if (kf) {
       this.armillaryGroup.rotation.z += clampedDt * kf.brakeRecoilImpulse * 0.85;
     }
+    this.armillaryGroup.visible = coreHardwareVisible;
     this.armillaryGroup.scale.setScalar(
-      bootScale * implosionScale * (1 + this.vocalPulse * 0.022 + this.vocalBreath * 0.012)
+      bootScale *
+        implosionScale *
+        (1 + this.vocalPulse * 0.022 + this.vocalBreath * 0.012) *
+        coreHandoffScale
     );
     const au = this.armillarySolidMat.uniforms;
     (au.uBgColor.value as THREE.Color).copy(this.bgColor);
@@ -3265,12 +3339,13 @@ export class NeuralCoreScene {
       ? Math.min(1.0, kf.flywheelSpeedNorm * 0.55 + kf.brakeFlash * 0.65)
       : 0;
     this.armillaryLineMat.color.copy(activeAccent);
-    this.armillaryLineMat.opacity = Math.min(
-      0.92,
-      (0.42 - this.currentCoreReadoutActive * 0.22) *
-        (1 - visualRackCalm * 0.30) *
-        (1 + (kf ? kf.flywheelSpeedNorm * 0.30 + kf.brakeFlash * 0.40 : 0))
-    );
+    this.armillaryLineMat.opacity =
+      Math.min(
+        0.92,
+        (0.42 - this.currentCoreReadoutActive * 0.22) *
+          (1 - visualRackCalm * 0.30) *
+          (1 + (kf ? kf.flywheelSpeedNorm * 0.30 + kf.brakeFlash * 0.40 : 0))
+      ) * coreHandoffAlpha;
 
     // Three Calibrated Counter-Rotating Astrolabe Rings
     const ringKineticSheen = kf
@@ -3309,7 +3384,8 @@ export class NeuralCoreScene {
             : 0)) *
         implosionScale *
         bootScale;
-      ring.group.scale.setScalar(scalePulse);
+      ring.group.visible = coreHardwareVisible;
+      ring.group.scale.setScalar(scalePulse * coreHandoffScale);
 
       const rsu = ring.solidMat.uniforms;
       (rsu.uBgColor.value as THREE.Color).copy(this.bgColor);
@@ -3319,13 +3395,14 @@ export class NeuralCoreScene {
       (rsu.uKineticSheen.value as number) = ringKineticSheen;
 
       ring.lineMat.color.copy(activeAccent);
-      ring.lineMat.opacity = Math.min(
-        0.95,
-        ring.baseLineOpacity *
-          (1 - visualRackCalm * 0.30) *
-          (1 - this.currentCoreReadoutActive * 0.26) *
-          (1 + (kf ? kf.flywheelSpeedNorm * 0.35 + kf.brakeFlash * 0.45 : 0))
-      );
+      ring.lineMat.opacity =
+        Math.min(
+          0.95,
+          ring.baseLineOpacity *
+            (1 - visualRackCalm * 0.30) *
+            (1 - this.currentCoreReadoutActive * 0.26) *
+            (1 + (kf ? kf.flywheelSpeedNorm * 0.35 + kf.brakeFlash * 0.45 : 0))
+        ) * coreHandoffAlpha;
     });
 
     // Billboarded Organic Voice Ribbons in front of solid Reactor Core
@@ -3357,8 +3434,11 @@ export class NeuralCoreScene {
     (pu.uVocalFormant.value as number) = this.vocalFormant;
     (pu.uMoodTurbulence.value as number) = this.currentMoodTurbulence;
     (pu.uBreathPhase.value as number) = this.vocalBreath;
-    (pu.uCoreReadoutActive.value as number) = this.currentCoreReadoutActive;
-    (pu.uRackFocus.value as number) = visualRackCalm;
+    (pu.uCoreReadoutActive.value as number) = Math.max(
+      this.currentCoreReadoutActive,
+      holoPresence * 0.92
+    );
+    (pu.uRackFocus.value as number) = Math.max(visualRackCalm, holoPresence * 0.95);
     (pu.uStateBOverdrive.value as number) = this.currentStateBOverdrive;
     (pu.uImplosion.value as number) = this.currentImplosion;
 
@@ -3366,7 +3446,9 @@ export class NeuralCoreScene {
     (this.haloMat.uniforms.uAudioLevel.value as number) = Math.max(this.audioLevel, this.vocalPulse);
     (this.haloMat.uniforms.uColor.value as THREE.Color).copy(activeAccent);
     (this.haloMat.uniforms.uOpacityMult.value as number) =
-      (1 - visualRackCalm * 0.58) * (1 - this.currentCoreReadoutActive * 0.45);
+      (1 - visualRackCalm * 0.58) *
+      (1 - this.currentCoreReadoutActive * 0.45) *
+      THREE.MathUtils.lerp(1.0, 0.36, holoPresence);
 
     if (this.gfxMode === 'OVERDRIVE' && this.post) {
       const rawBloom =

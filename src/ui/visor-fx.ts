@@ -109,7 +109,7 @@ const ORBITAL_NODE_DEFS: Array<{
     code: '02',
     title: '02 // AGENT_OPS',
     defaultStatus: 'ARMED',
-    defaultDetail: '5 TOOLS READY'
+    defaultDetail: '6 TOOLS READY'
   },
   {
     id: 'ARTIFACT_BAY',
