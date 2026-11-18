@@ -22,6 +22,8 @@ uniform float uStateBOverdrive;
 uniform float uRackFocus;
 uniform vec3 uPointer3D;
 uniform float uDissolveMode;
+uniform float uExplode;
+uniform float uHandScale;
 
 varying float vLayer;
 varying float vMorphBell;
@@ -155,6 +157,19 @@ void main() {
   float ptrDist = length(toPtr);
   float ptrInfluence = exp(-ptrDist * 1.65) * settleMask * (1.0 - uRackFocus * 0.75);
   pos += normalize(toPtr + vec3(0.0001)) * ptrInfluence * 0.085;
+
+  if (uExplode > 0.001) {
+    vec3 radialDir = normalize(pos + vec3(0.0001));
+    vec3 explodeCurl = curlNoise(pos * 1.35 + vec3(0.0, uTime * 0.25, aSeed.x * 6.2831853));
+    float explodeAmp = uExplode * (0.32 + aSeed.w * 0.44);
+    pos += radialDir * explodeAmp + explodeCurl * (uExplode * 0.14);
+  }
+
+  pos *= clamp(uHandScale, 0.65, 1.38);
+  float maxStageR = length(pos);
+  if (maxStageR > 2.25) {
+    pos *= 2.25 / maxStageR;
+  }
 
   pos *= uBootScale;
 

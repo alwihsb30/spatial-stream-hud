@@ -190,6 +190,29 @@ export interface HologramDiagnosticsSnapshot {
   morphProgress: number;
 }
 
+export type HandControlStatus = 'OFF' | 'INIT' | 'TRACKING' | 'LOCKED' | 'FALLBACK';
+
+export type HandGestureKind =
+  | 'NONE'
+  | 'PINCH'
+  | 'SPREAD'
+  | 'SWIPE_LEFT'
+  | 'SWIPE_RIGHT'
+  | 'FIST';
+
+export type HandPointingZone = 'NONE' | 'LEFT' | 'CENTER' | 'RIGHT' | 'UPPER' | 'LOWER';
+
+export interface HandControlDiagnosticsSnapshot {
+  enabled: boolean;
+  status: HandControlStatus;
+  fpsCap: number;
+  resolution: string;
+  activeGesture: HandGestureKind;
+  viewLocked: boolean;
+  dwellProgress: number;
+  fallbackReason: string | null;
+}
+
 export interface OrbitalArtifact {
   id: string;
   title: string;

@@ -29,6 +29,7 @@ import {
   StreamChunkStep
 } from './services/demo-script';
 import { OpticalLinkController, serializeStagedMedia } from './services/optical-link';
+import { HandControlController } from './services/hand-control';
 import {
   buildGeminiContents,
   clearSessionTurns,
@@ -44,6 +45,8 @@ import {
   AgentToolName,
   CoreMood,
   GfxMode,
+  HandControlDiagnosticsSnapshot,
+  HandControlStatus,
   OrbitalArtifact,
   OrbitalNodeId,
   PERSONA_PRESETS,
@@ -69,6 +72,13 @@ import { TactileHudController } from './ui/tactile-hud';
 import { VisorFxController } from './ui/visor-fx';
 import { KernelValues, RadialAction, WingsController } from './ui/wings-controller';
 import {
+  cycleHologramPreset,
+  cycleOrbitalNode,
+  type HandGestureFrame,
+  resolveFistAction,
+  shouldTriggerHandShortcut
+} from './utils/hand-gestures';
+import {
   buildInteractiveSandboxReply,
   DEFAULT_LOCAL_BASE_URL,
   DEFAULT_LOCAL_MODEL,
@@ -83,6 +93,12 @@ import {
   shouldTriggerSnapshotShortcut
 } from './utils/runtime-snapshot';
 import { renderArtifactSafe } from './utils/safe-markdown';
+import {
+  appendSpatialVoiceContextToSystemInstruction,
+  buildSpatialVoiceContext,
+  type SpatialVoiceContextResult,
+  type SpatialVoiceSource
+} from './utils/spatial-voice-context';
 import {
   getThemeShortCode,
   isValidThemeId,
@@ -136,6 +152,11 @@ const SLASH_COMMANDS: SlashCommandDef[] = [
     cmd: '/morph',
     usage: '/morph <dna|mobius|latveria_crest|atom|torus_knot|reset>',
     desc: 'Morph 3D GPU particle orb into holographic projection or reset Core'
+  },
+  {
+    cmd: '/hands',
+    usage: '/hands [on|off|lock|unlock|reset]',
+    desc: 'Toggle keyboardless MediaPipe webcam hand gesture tracking (Alt+Shift+H)'
   },
   { cmd: '/ping', usage: '/ping', desc: 'Emit 360° Radar Sonar Ping' },
   { cmd: '/boot', usage: '/boot', desc: 'Replay Cold-Boot Visor Ignition Sequence' },
@@ -238,7 +259,20 @@ class AegisApp {
   private commandInput = document.getElementById('command-input') as HTMLTextAreaElement;
   private cmdPromptPrefixEl = document.getElementById('command-prompt-prefix')!;
   private btnFocusMode = document.getElementById('btn-focus-mode') as HTMLButtonElement | null;
+  private btnHandControl = document.getElementById('btn-hand-control') as HTMLButtonElement | null;
   private btnThemeCycle = document.getElementById('btn-theme-cycle') as HTMLButtonElement | null;
+  private handHudIndicator = document.getElementById('hand-hud-indicator') as HTMLElement | null;
+  private handHudStatus = document.getElementById('hand-hud-status') as HTMLElement | null;
+  private handHudGesture = document.getElementById('hand-hud-gesture') as HTMLElement | null;
+  private handHudSub = document.getElementById('hand-hud-sub') as HTMLElement | null;
+  private handHudDwellArc = document.getElementById('hand-hud-dwell-arc') as SVGCircleElement | null;
+  private lastHandHudKey = '';
+  private lastHandBtnStatus: HandControlStatus | null = null;
+  private handFallbackDismissed = false;
+  private lastLoggedHandStatus: HandControlStatus = 'OFF';
+  private handFallbackHideTimer: number | null = null;
+  private handControl: HandControlController;
+  private turnInputFromVoice = false;
   private sendAbortBtn = document.getElementById('btn-send-abort') as HTMLButtonElement;
   private slashPopover = document.getElementById('slash-popover')!;
   private stagingStrip = document.getElementById('staging-strip')!;
@@ -631,7 +665,13 @@ class AegisApp {
       autoBloomNode: this.visorFx.getAutoBloomNodeId(),
       corePulseActive: this.corePulse.isActive(),
       coreKinetics: this.coreKinetics.getDiagnosticsSnapshot(performance.now()),
-      hologram: this.core3D.getHologramDiagnostics()
+      hologram: this.core3D.getHologramDiagnostics(),
+      handControl: this.handControl?.getDiagnostics()
+    });
+
+    this.handControl = new HandControlController({
+      onFrame: (frame) => this.handleHandGestureFrame(frame),
+      onStatusChange: (diag) => this.handleHandStatusChange(diag)
     });
 
     const initialKernel = this.loadKernelPrefs();
@@ -1006,6 +1046,7 @@ class AegisApp {
       },
       coreKinetics: this.coreKinetics.getDiagnosticsSnapshot(performance.now()),
       hologram: this.core3D.getHologramDiagnostics(),
+      handControl: this.handControl.getDiagnostics(),
       recentEvents: this.runtimeEvents
     });
   }
@@ -1201,6 +1242,9 @@ class AegisApp {
       const audioLevel = audioEngine.sampleSpectrum(this.fftBins, ts / 1000);
       this.core3D.feedFftBins(this.fftBins, audioLevel);
 
+      this.core3D.setHandMouseBusy(this.coreKinetics.isPointerActive());
+      this.handControl.pumpCaptureFrame(ts);
+
       const kineticFrame = this.coreKinetics.tick(dt, ts);
       if (kineticFrame.emitVernierTick) {
         audioEngine.playCoreVernierRatchet(kineticFrame.vernierSpeedNorm, this.lastCorePanX);
@@ -1346,6 +1390,7 @@ class AegisApp {
 
       this.readout.updateScope(dt, this.state);
       this.readout.flushRawStreams();
+      this.syncHandHudIndicator(this.handControl.getDiagnostics());
       this.tactileHud.updateFrame(
         dt,
         this.visorFx.getNodeVisualRect(this.tactileHud.getActiveTargetId())
@@ -1375,6 +1420,8 @@ class AegisApp {
     document.addEventListener('visibilitychange', () => {
       this.pausedByVisibility = document.hidden;
       if (document.hidden) {
+        this.handControl.handleVisibilityChange(true);
+        this.core3D.resetHandControls();
         this.cancelHoldTimer();
         if (this.coreKinetics.isPointerActive()) {
           this.coreKinetics.onPointerUp({
@@ -1677,6 +1724,12 @@ class AegisApp {
       this.applyFocusMode(!this.focusMode);
     });
 
+    this.btnHandControl?.addEventListener('click', () => {
+      audioEngine.unlock();
+      audioEngine.playClickPulse();
+      void this.handControl.toggle();
+    });
+
     this.btnThemeCycle?.addEventListener('click', (e) => {
       audioEngine.playClickPulse();
       const next = THEME_ORDER[(THEME_ORDER.indexOf(this.theme) + 1) % THEME_ORDER.length];
@@ -1752,6 +1805,14 @@ class AegisApp {
           e.stopPropagation();
           audioEngine.playClickPulse();
           this.applyFocusMode(!this.focusMode);
+          return;
+        }
+        if (shouldTriggerHandShortcut(e, shortcutCtx)) {
+          e.preventDefault();
+          e.stopPropagation();
+          audioEngine.unlock();
+          audioEngine.playClickPulse();
+          void this.handControl.toggle();
         }
       },
       { capture: true }
@@ -1929,6 +1990,9 @@ class AegisApp {
       void audioEngine.startVoiceInput({
         onTranscript: ({ committed, interim }) => {
           const combined = [this.voiceBasePrefix, committed, interim].filter(Boolean).join(' ');
+          if (committed.trim() || interim.trim()) {
+            this.turnInputFromVoice = true;
+          }
           this.commandInput.value = combined;
           this.resizeCommandInput();
           this.updateTxStatus();
@@ -1952,6 +2016,7 @@ class AegisApp {
         onComplete: (finalText, hadError) => {
           if (finalText) {
             const combined = [this.voiceBasePrefix, finalText].filter(Boolean).join(' ');
+            this.turnInputFromVoice = true;
             this.commandInput.value = combined;
             this.resizeCommandInput();
             this.updateTxStatus();
@@ -1989,6 +2054,9 @@ class AegisApp {
 
     this.commandInput.addEventListener('input', (e) => {
       this.clearStickyCommandStatusError();
+      if (!this.commandInput.value.trim()) {
+        this.turnInputFromVoice = false;
+      }
       if (this.suppressLineBreak) {
         this.suppressLineBreak = false;
         if (this.commandInput.value === '\n') {
@@ -2124,6 +2192,231 @@ class AegisApp {
       window.clearTimeout(this.coreHoldTimer);
       this.coreHoldTimer = null;
     }
+  }
+
+  private handleHandGestureFrame(frame: HandGestureFrame): void {
+    this.core3D.applyHandGestureFrame(frame);
+
+    if (frame.swipeEvent && !this.handControl.isViewLocked()) {
+      const holoDiag = this.core3D.getHologramDiagnostics();
+      if (holoDiag.active) {
+        const nextPreset = cycleHologramPreset(holoDiag.label, frame.swipeEvent);
+        audioEngine.unlock();
+        audioEngine.playClickPulse();
+        void this.applyMorphHologramCommand(
+          validateMorphHologramArgs({ mode: 'preset', preset: nextPreset })
+        ).then((res) => {
+          if (!res.superseded) {
+            this.showSnapshotStatusHint(
+              `HANDS // HOLOGRAM -> ${String(res.label ?? nextPreset)}`
+            );
+          }
+        });
+      } else {
+        const nextNode = cycleOrbitalNode(this.readout.getOpenNodeId(), frame.swipeEvent);
+        audioEngine.unlock();
+        audioEngine.playClickPulse();
+        this.readout.openPod(nextNode, { source: 'manual' });
+        this.showSnapshotStatusHint(`HANDS // NODE -> ${nextNode}`);
+      }
+    }
+
+    if (frame.fistTriggered) {
+      const ttsSpeaking = audioEngine.hasPendingOrActiveSpeech() || this.corePulse.isActive();
+      const routing = resolveFistAction({
+        ttsSpeaking,
+        viewLocked: this.handControl.isViewLocked()
+      });
+      if (routing.action === 'INTERRUPT_TTS') {
+        audioEngine.cancelSpeech();
+        this.corePulse.clear();
+        this.speechGateOpen = false;
+        this.gatedTtsBuffer = '';
+        this.gatedSpeechFlush = false;
+        if (!this.activeRequestId) {
+          this.presentationActive = false;
+          this.readout.setTurnPresentationActive(false);
+          if (this.demoActive || this.sandboxInteractiveActive) {
+            this.stopDemo({ returnDirector: true });
+          } else {
+            if (this.state === 'SYNTHESIS_STREAM' || this.state === 'COGNITION_STREAM') {
+              this.setState('STANDBY');
+            }
+            if (!this.director.isManualOverride()) {
+              this.director.returnToIdle();
+            }
+          }
+        }
+        audioEngine.unlock();
+        audioEngine.playCoreResonanceTap(this.lastCorePanX);
+        this.showSnapshotStatusHint('HANDS // TTS SPEECH INTERRUPTED');
+        this.logRuntimeEvent('MODE', 'HAND_FIST_TTS_BARGE_IN');
+      } else {
+        this.handControl.setViewLocked(routing.nextViewLocked);
+        this.core3D.setHandViewLocked(routing.nextViewLocked);
+        audioEngine.unlock();
+        audioEngine.playCoreMagneticBrake(routing.nextViewLocked ? 0.65 : 0.4, this.lastCorePanX);
+        this.showSnapshotStatusHint(
+          routing.nextViewLocked
+            ? 'HANDS // VIEW ORIENTATION LOCKED'
+            : 'HANDS // VIEW ORIENTATION UNLOCKED'
+        );
+        this.logRuntimeEvent(
+          'MODE',
+          routing.nextViewLocked ? 'HAND_VIEW_LOCKED' : 'HAND_VIEW_UNLOCKED'
+        );
+      }
+    }
+  }
+
+  private handleHandStatusChange(diag: HandControlDiagnosticsSnapshot): void {
+    if (this.btnHandControl && diag.status !== this.lastHandBtnStatus) {
+      this.lastHandBtnStatus = diag.status;
+      this.btnHandControl.classList.toggle(
+        'is-active',
+        diag.status === 'TRACKING' || diag.status === 'LOCKED'
+      );
+      this.btnHandControl.classList.toggle('is-cognition-active', diag.status === 'INIT');
+      this.btnHandControl.classList.toggle('is-voice-error', diag.status === 'FALLBACK');
+      this.btnHandControl.textContent =
+        diag.status === 'INIT'
+          ? '[HANDS:INIT]'
+          : diag.status === 'TRACKING'
+            ? '[HANDS:ON]'
+            : diag.status === 'LOCKED'
+              ? '[HANDS:LOCK]'
+              : diag.status === 'FALLBACK'
+                ? '[HANDS:MOUSE]'
+                : '[HANDS]';
+    }
+
+    if (diag.status === 'OFF' || diag.status === 'FALLBACK') {
+      this.core3D.resetHandControls();
+    } else {
+      this.core3D.setHandViewLocked(diag.viewLocked);
+    }
+
+    if (diag.status !== 'FALLBACK' || diag.status !== this.lastLoggedHandStatus) {
+      this.handFallbackDismissed = false;
+    }
+
+    if (this.handFallbackHideTimer !== null) {
+      window.clearTimeout(this.handFallbackHideTimer);
+      this.handFallbackHideTimer = null;
+    }
+    if (diag.status === 'FALLBACK') {
+      this.handFallbackHideTimer = window.setTimeout(() => {
+        this.handFallbackHideTimer = null;
+        if (this.handHudIndicator && this.handControl.getDiagnostics().status === 'FALLBACK') {
+          this.handFallbackDismissed = true;
+          this.handHudIndicator.hidden = true;
+          this.lastHandHudKey = '';
+        }
+      }, 4800);
+    }
+
+    if (diag.status !== this.lastLoggedHandStatus) {
+      this.lastLoggedHandStatus = diag.status;
+      const reasonSuffix = diag.fallbackReason ? ` (${diag.fallbackReason})` : '';
+      this.logRuntimeEvent('MODE', `HAND_CONTROL -> ${diag.status}${reasonSuffix}`);
+      if (diag.status === 'INIT') {
+        this.showSnapshotStatusHint('HANDS // INITIALIZING MEDIAPIPE WORKER (320x240 @ 18 FPS)');
+      } else if (diag.status === 'TRACKING') {
+        this.showSnapshotStatusHint(
+          'HANDS // TRACKING ACTIVE (PINCH • SPREAD • SWIPE • FIST)'
+        );
+      } else if (diag.status === 'FALLBACK') {
+        this.showSnapshotStatusHint(
+          `HANDS // PASSIVE MOUSE FALLBACK (${diag.fallbackReason ?? 'UNAVAILABLE'})`
+        );
+      } else if (diag.status === 'OFF') {
+        this.showSnapshotStatusHint('HANDS // DISABLED (CAMERA RELEASED)');
+      }
+    }
+
+    this.syncHandHudIndicator(diag);
+  }
+
+  private syncHandHudIndicator(diag: HandControlDiagnosticsSnapshot): void {
+    if (!this.handHudIndicator) return;
+    const dwellPct = Math.round(Math.max(0, Math.min(1, diag.dwellProgress)) * 100);
+    const key = `${diag.status}|${diag.activeGesture}|${diag.viewLocked ? '1' : '0'}|${dwellPct}|${diag.fallbackReason ?? ''}|${this.theme}|${this.handFallbackDismissed ? '1' : '0'}`;
+    if (key === this.lastHandHudKey) return;
+    this.lastHandHudKey = key;
+
+    if (diag.status === 'OFF' || (diag.status === 'FALLBACK' && this.handFallbackDismissed)) {
+      this.handHudIndicator.hidden = true;
+      return;
+    }
+
+    this.handHudIndicator.hidden = false;
+    this.handHudIndicator.dataset.handStatus = diag.status;
+    this.handHudIndicator.dataset.handGesture = diag.activeGesture;
+
+    const isClassroom = this.theme === 'CLASSROOM';
+    if (this.handHudStatus) {
+      this.handHudStatus.textContent = isClassroom
+        ? diag.status === 'INIT'
+          ? 'Kamera // Memuat'
+          : diag.status === 'TRACKING'
+            ? 'Gestur // Aktif'
+            : diag.status === 'LOCKED'
+              ? 'Gestur // Terkunci'
+              : 'Gestur // Mode Mouse'
+        : `HANDS // ${diag.status}`;
+    }
+    if (this.handHudGesture) {
+      this.handHudGesture.textContent =
+        diag.status === 'FALLBACK'
+          ? 'MOUSE'
+          : diag.status === 'INIT'
+            ? 'WASM'
+            : diag.activeGesture !== 'NONE'
+              ? diag.activeGesture
+              : diag.viewLocked
+                ? 'LOCKED'
+                : 'READY';
+    }
+    if (this.handHudSub) {
+      this.handHudSub.textContent =
+        diag.status === 'FALLBACK'
+          ? `${diag.fallbackReason ?? 'FALLBACK'} · MOUSE`
+          : `${diag.resolution} · ${diag.fpsCap} FPS`;
+    }
+    if (this.handHudDwellArc) {
+      const circumference = 65.97;
+      const fill = diag.status === 'LOCKED' ? 1 : Math.max(0, Math.min(1, diag.dwellProgress));
+      this.handHudDwellArc.style.strokeDashoffset = (circumference * (1 - fill)).toFixed(2);
+    }
+  }
+
+  private buildCurrentSpatialVoiceContext(
+    source: SpatialVoiceSource
+  ): SpatialVoiceContextResult {
+    const readoutDiag = this.readout.getRuntimeDiagnostics();
+    const handDiag = this.handControl.getDiagnostics();
+    const holoDiag = this.core3D.getHologramDiagnostics();
+    const projection = this.core3D.projectCallouts(this.viewportW, this.viewportH);
+
+    return buildSpatialVoiceContext({
+      source,
+      theme: this.theme,
+      focusedNodeId: projection.focusedNodeId ?? readoutDiag.pod.activeNodeId,
+      openPodNodeId: readoutDiag.pod.open ? readoutDiag.pod.activeNodeId : null,
+      displayedPaneId: readoutDiag.pod.open ? readoutDiag.pod.displayedPaneId : null,
+      hologram: {
+        active: holoDiag.active,
+        mode: holoDiag.mode,
+        label: holoDiag.label
+      },
+      handControl: {
+        enabled: handDiag.enabled,
+        status: handDiag.status,
+        activeGesture: handDiag.activeGesture,
+        viewLocked: handDiag.viewLocked,
+        pointingZone: this.handControl.getPointingZone()
+      }
+    });
   }
 
   private dismissFocusedPodByCameraDeparture(zoomOutImpulse = 0): void {
@@ -3036,6 +3329,7 @@ class AegisApp {
     }
 
     if (rawText.startsWith('/')) {
+      this.turnInputFromVoice = false;
       this.commandInput.value = '';
       this.resizeCommandInput();
       this.updateTxStatus();
@@ -3043,14 +3337,25 @@ class AegisApp {
       return;
     }
 
-    if (!rawText && this.stagedMedia.length === 0) return;
+    if (!rawText && this.stagedMedia.length === 0) {
+      this.turnInputFromVoice = false;
+      return;
+    }
+
+    const voiceSource: SpatialVoiceSource = this.turnInputFromVoice
+      ? 'voice'
+      : this.handControl.isEnabled()
+        ? 'hands_free'
+        : 'keyboard';
+    this.turnInputFromVoice = false;
+    const spatialCtx = this.buildCurrentSpatialVoiceContext(voiceSource);
 
     if (this.providerMode === 'SANDBOX') {
       const promptText = rawText || `Analyze ${this.stagedMedia.length} staged optical frame(s).`;
       this.commandInput.value = '';
       this.resizeCommandInput();
       this.clearStagedMedia(true);
-      this.runInteractiveSandboxTurn(promptText);
+      this.runInteractiveSandboxTurn(promptText, spatialCtx);
       return;
     }
 
@@ -3194,13 +3499,18 @@ class AegisApp {
       const contents = await buildGeminiContents(this.activeTurns, rawText, serializedMedia);
       if (turnGen !== this.turnGenId || this.activeRequestId !== requestId) return;
 
+      const enrichedSystemInstruction = appendSpatialVoiceContextToSystemInstruction(
+        persona?.systemPrompt ?? '',
+        spatialCtx.promptMetadataBlock
+      );
+
       const msg: WorkerInMessage = {
         type: 'START_STREAM',
         payload: {
           requestId,
           apiKey: activeKey,
           contents,
-          systemInstruction: persona?.systemPrompt ?? '',
+          systemInstruction: enrichedSystemInstruction,
           temperature: kernel.temperature,
           thinkingMode: kernel.thinkingMode,
           thinkingLevel: kernel.thinkingLevel,
@@ -3809,6 +4119,23 @@ class AegisApp {
             this.triggerTacticalSonar(true);
           } else if (action === 'new_session') {
             await this.spawnNewSession(args.value ? String(args.value) : undefined);
+          } else if (action === 'open_pod') {
+            const normalizedPod = val.toUpperCase();
+            if (
+              normalizedPod === 'COGNITION' ||
+              normalizedPod === 'AGENT_OPS' ||
+              normalizedPod === 'ARTIFACT_BAY' ||
+              normalizedPod === 'MEMORY' ||
+              normalizedPod === 'TELEMETRY'
+            ) {
+              this.readout.openPod(normalizedPod as OrbitalNodeId, { source: 'manual' });
+            } else if (
+              normalizedPod === 'CLOSE' ||
+              normalizedPod === 'CORE' ||
+              normalizedPod === 'NONE'
+            ) {
+              this.readout.closePod({ source: 'manual' });
+            }
           }
 
           result = {
@@ -4065,6 +4392,33 @@ class AegisApp {
         }
         break;
       }
+      case '/hands': {
+        const sub = arg.toLowerCase();
+        if (sub === 'on' || sub === 'start' || sub === 'enable') {
+          void this.handControl.enable();
+        } else if (sub === 'off' || sub === 'stop' || sub === 'disable') {
+          this.handControl.disable();
+        } else if (sub === 'lock') {
+          if (this.handControl.isEnabled()) {
+            this.handControl.setViewLocked(true);
+            this.core3D.setHandViewLocked(true);
+            this.showSnapshotStatusHint('HANDS // VIEW ORIENTATION LOCKED');
+          } else {
+            this.showSnapshotStatusHint('HANDS // ENABLE /hands ON FIRST');
+          }
+        } else if (sub === 'unlock') {
+          this.handControl.setViewLocked(false);
+          this.core3D.setHandViewLocked(false);
+          this.showSnapshotStatusHint('HANDS // VIEW ORIENTATION UNLOCKED');
+        } else if (sub === 'reset') {
+          this.handControl.setViewLocked(false);
+          this.core3D.resetHandControls();
+          this.showSnapshotStatusHint('HANDS // ORIENTATION & DISPERSION RESET');
+        } else {
+          void this.handControl.toggle();
+        }
+        break;
+      }
       case '/focus': {
         const key = arg.toLowerCase();
         const nextFocus =
@@ -4187,7 +4541,10 @@ class AegisApp {
     });
   }
 
-  private runInteractiveSandboxTurn(rawText: string): void {
+  private runInteractiveSandboxTurn(
+    rawText: string,
+    spatialContext?: SpatialVoiceContextResult | null
+  ): void {
     this.stopDemo({ returnDirector: false });
     this.readout.closePod();
     this.wings.clearWiretap();
@@ -4238,7 +4595,7 @@ class AegisApp {
     });
     this.cmdStatusLeft.textContent = `SANDBOX // ${rawText.slice(0, 72)}`;
 
-    const reply = buildInteractiveSandboxReply(rawText, this.theme);
+    const reply = buildInteractiveSandboxReply(rawText, this.theme, spatialContext);
     this.setMoodState(reply.mood, reply.focusTopic);
     this.setState('COGNITION_STREAM');
     this.visorFx.setNodeStatus('MEMORY', {
@@ -4407,6 +4764,13 @@ class AegisApp {
       this.director.enqueueCoreSpeak(() => {
         if (!isAlive()) return;
         this.openSpeechAndCoreGate();
+        if (reply.podAction) {
+          if (reply.podAction === 'CLOSE') {
+            this.readout.closePod({ source: 'manual' });
+          } else {
+            this.readout.openPod(reply.podAction, { source: 'manual' });
+          }
+        }
       });
     })();
   }

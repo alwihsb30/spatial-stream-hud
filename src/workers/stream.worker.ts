@@ -78,14 +78,15 @@ const AGENT_FUNCTION_DECLARATIONS = [
             'set_vocal',
             'set_sfx_mute',
             'trigger_sonar_ping',
-            'new_session'
+            'new_session',
+            'open_pod'
           ],
           description: 'System visor action to execute.'
         },
         value: {
           type: 'STRING',
           description:
-            'Optional argument: theme id (OBSIDIAN_ARC|STARK_TITANIUM|PHOSPHOR_BLACKOPS|DOOMSDAY|CLASSROOM), gfx (OVERDRIVE|ECO), on/off for focus/vocal/sfx, or session title.'
+            'Optional argument: theme id (OBSIDIAN_ARC|STARK_TITANIUM|PHOSPHOR_BLACKOPS|DOOMSDAY|CLASSROOM), gfx (OVERDRIVE|ECO), on/off for focus/vocal/sfx, pod id (COGNITION|AGENT_OPS|ARTIFACT_BAY|MEMORY|TELEMETRY|CLOSE), or session title.'
         }
       },
       required: ['action']
@@ -251,7 +252,8 @@ const AGENT_DIRECTIVE = [
   '- Final Output Header: Always start your final spoken/user-facing text turn with this exact compact header: [MOOD:<CALM|ANALYTICAL|EMPATHETIC|TACTICAL_ALERT|CREATIVE|RESOLUTE>|FOCUS:<1-3_WORD_TOPIC>] followed by a single space and your natural spoken answer.',
   '- Never speak about, reference, or explain the [MOOD:...|FOCUS:...] tag in your text.',
   '- Keep spoken responses concise (1-3 crisp sentences, natural cadence when read aloud). Do NOT dump long code blocks or Markdown tables (>4 lines) in your spoken reply; instead invoke `deploy_orbital_artifact` first and summarize concisely in voice.',
-  '- Proactively invoke `morph_hologram` to morph the center 3D particle orb when visualizing 3D geometry, molecules, math surfaces, or emblems (and `mode: "reset"` to restore the Core), alongside `query_neural_vault`, `execute_visor_command`, `inspect_system_telemetry`, and `activate_optical_link` whenever helpful.'
+  '- Proactively invoke `morph_hologram` to morph the center 3D particle orb when visualizing 3D geometry, molecules, math surfaces, or emblems (and `mode: "reset"` to restore the Core), alongside `query_neural_vault`, `execute_visor_command`, `inspect_system_telemetry`, and `activate_optical_link` whenever helpful.',
+  '- When an `[AEGIS_SPATIAL_CONTEXT]` block is provided in system instructions, resolve deictic references like "this", "ini", "yang ini", or "buka catatan" against the active focused node, pod pane, or active hologram without reading raw metadata aloud.'
 ].join('\n');
 
 let activeController: AbortController | null = null;

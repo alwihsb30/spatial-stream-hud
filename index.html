@@ -150,6 +150,15 @@
           <button
             type="button"
             class="hud-chip"
+            id="btn-hand-control"
+            data-tactile
+            title="Hand Gesture Control (Alt+Shift+H)"
+          >
+            [HANDS]
+          </button>
+          <button
+            type="button"
+            class="hud-chip"
             id="btn-focus-mode"
             data-tactile
             title="Focus / Workspace Mode (Alt+Shift+F)"
@@ -186,6 +195,36 @@
           </button>
         </div>
       </header>
+
+      <!-- Opt-In Hand Gesture Tracking HUD Indicator (Zero backdrop-filter, pointer-events: none) -->
+      <div
+        class="hand-hud-indicator"
+        id="hand-hud-indicator"
+        data-hand-status="OFF"
+        data-hand-gesture="NONE"
+        aria-live="polite"
+        hidden
+      >
+        <svg class="hand-hud-ring" viewBox="0 0 28 28" aria-hidden="true">
+          <circle class="hand-hud-ring__track" cx="14" cy="14" r="10.5" />
+          <circle
+            class="hand-hud-ring__fill"
+            id="hand-hud-dwell-arc"
+            cx="14"
+            cy="14"
+            r="10.5"
+            stroke-dasharray="65.97"
+            stroke-dashoffset="65.97"
+          />
+        </svg>
+        <div class="hand-hud-indicator__meta">
+          <div class="hand-hud-indicator__row">
+            <span class="hand-hud-indicator__status" id="hand-hud-status">HANDS // OFF</span>
+            <span class="hand-hud-indicator__badge" id="hand-hud-gesture">READY</span>
+          </div>
+          <div class="hand-hud-indicator__sub" id="hand-hud-sub">320x240 · 18 FPS</div>
+        </div>
+      </div>
 
       <!-- Single Spatial Inspector Pod (Wide-Stage 1/4 Header : 3/4 Content across Safe Corridor) -->
       <section
