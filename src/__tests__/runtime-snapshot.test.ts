@@ -249,6 +249,44 @@ describe('sanitized runtime snapshot schema and secret redaction', () => {
     expect(localFocusSnap.environment.providerMode).toBe('LOCAL_OPENAI');
     expect(localFocusSnap.system.theme).toBe('DOOMSDAY');
     expect(localFocusSnap.system.focusMode).toBe(true);
+
+    const noHandSnap = buildSanitizedRuntimeSnapshot(
+      makeBaseSnapshotInput({
+        handControl: {
+          enabled: true,
+          status: 'NO_HAND',
+          fpsCap: 18,
+          resolution: '320x240',
+          activeGesture: 'NONE',
+          viewLocked: false,
+          dwellProgress: 0,
+          fallbackReason: null,
+          ...({
+            primaryCursor: { x: 0.42, y: 0.61 },
+            secondaryCursor: { x: 0.77, y: 0.32 },
+            skeletons: [[{ x: 0.5, y: 0.5 }]],
+            wireframeHands: [[{ x: 0.1, y: 0.2 }]],
+            pinchRatio: 0.28
+          } as Record<string, unknown>)
+        }
+      })
+    );
+    expect(noHandSnap.handControl).toEqual({
+      enabled: true,
+      status: 'NO_HAND',
+      fpsCap: 18,
+      resolution: '320x240',
+      activeGesture: 'NONE',
+      viewLocked: false,
+      dwellProgress: 0,
+      fallbackReason: null
+    });
+    const noHandJson = JSON.stringify(noHandSnap);
+    expect(noHandJson).not.toContain('primaryCursor');
+    expect(noHandJson).not.toContain('secondaryCursor');
+    expect(noHandJson).not.toContain('skeletons');
+    expect(noHandJson).not.toContain('wireframeHands');
+    expect(noHandJson).not.toContain('pinchRatio');
   });
 
   it('redacts API keys, auth headers, bearer tokens, and secret query strings at any depth', () => {

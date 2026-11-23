@@ -196,7 +196,7 @@
         </div>
       </header>
 
-      <!-- Opt-In Hand Gesture Tracking HUD Indicator (Zero backdrop-filter, pointer-events: none) -->
+      <!-- Opt-In Hand Gesture Tracking HUD Indicator + 21-Point Wireframe Radar (Zero backdrop-filter, pointer-events: none) -->
       <div
         class="hand-hud-indicator"
         id="hand-hud-indicator"
@@ -205,24 +205,39 @@
         aria-live="polite"
         hidden
       >
-        <svg class="hand-hud-ring" viewBox="0 0 28 28" aria-hidden="true">
-          <circle class="hand-hud-ring__track" cx="14" cy="14" r="10.5" />
-          <circle
-            class="hand-hud-ring__fill"
-            id="hand-hud-dwell-arc"
-            cx="14"
-            cy="14"
-            r="10.5"
-            stroke-dasharray="65.97"
-            stroke-dashoffset="65.97"
-          />
-        </svg>
-        <div class="hand-hud-indicator__meta">
-          <div class="hand-hud-indicator__row">
-            <span class="hand-hud-indicator__status" id="hand-hud-status">HANDS // OFF</span>
-            <span class="hand-hud-indicator__badge" id="hand-hud-gesture">READY</span>
+        <div class="hand-hud-indicator__header">
+          <svg class="hand-hud-ring" viewBox="0 0 28 28" aria-hidden="true">
+            <circle class="hand-hud-ring__track" cx="14" cy="14" r="10.5" />
+            <circle
+              class="hand-hud-ring__fill"
+              id="hand-hud-dwell-arc"
+              cx="14"
+              cy="14"
+              r="10.5"
+              stroke-dasharray="65.97"
+              stroke-dashoffset="65.97"
+            />
+          </svg>
+          <div class="hand-hud-indicator__meta">
+            <div class="hand-hud-indicator__row">
+              <span class="hand-hud-indicator__status" id="hand-hud-status">HANDS // OFF</span>
+              <span class="hand-hud-indicator__badge" id="hand-hud-gesture">INIT</span>
+            </div>
+            <div class="hand-hud-indicator__sub" id="hand-hud-sub">320x240 · 18 FPS</div>
           </div>
-          <div class="hand-hud-indicator__sub" id="hand-hud-sub">320x240 · 18 FPS</div>
+        </div>
+        <div class="hand-hud-radar" id="hand-hud-radar" hidden>
+          <canvas
+            id="hand-radar-canvas"
+            class="hand-hud-radar__canvas"
+            width="148"
+            height="110"
+            aria-hidden="true"
+          ></canvas>
+          <div class="hand-hud-radar__footer">
+            <span id="hand-radar-label">NO HAND IN FRAME</span>
+            <span id="hand-radar-frame">320x240</span>
+          </div>
         </div>
       </div>
 
@@ -964,6 +979,83 @@
       <span class="reticle-corner reticle-corner--tr"></span>
       <span class="reticle-corner reticle-corner--bl"></span>
       <span class="reticle-corner reticle-corner--br"></span>
+    </div>
+
+    <!-- Full-Viewport Virtual Air Cursor Layer (60fps transform-only, pointer-events: none, zero backdrop-filter) -->
+    <div id="hand-air-cursor-layer" class="hand-air-cursor-layer" aria-hidden="true">
+      <svg id="hand-air-span-svg" class="hand-air-span-svg" aria-hidden="true" hidden>
+        <line id="hand-air-span-line" class="hand-air-span-line" x1="0" y1="0" x2="0" y2="0" />
+        <line
+          id="hand-air-span-line-core"
+          class="hand-air-span-line-core"
+          x1="0"
+          y1="0"
+          x2="0"
+          y2="0"
+        />
+      </svg>
+      <div id="hand-air-span-badge" class="hand-air-span-badge" hidden>SPREAD // SCALE</div>
+
+      <div
+        id="hand-air-cursor-secondary"
+        class="hand-air-cursor-secondary"
+        aria-hidden="true"
+        hidden
+      >
+        <svg viewBox="0 0 44 44" aria-hidden="true">
+          <circle class="hand-air-secondary__ring" cx="22" cy="22" r="14" />
+          <line class="hand-air-secondary__tick" x1="22" y1="3" x2="22" y2="9" />
+          <line class="hand-air-secondary__tick" x1="22" y1="35" x2="22" y2="41" />
+          <line class="hand-air-secondary__tick" x1="3" y1="22" x2="9" y2="22" />
+          <line class="hand-air-secondary__tick" x1="35" y1="22" x2="41" y2="22" />
+          <circle class="hand-air-secondary__dot" cx="22" cy="22" r="2.5" />
+        </svg>
+      </div>
+
+      <div
+        id="hand-air-cursor"
+        class="hand-air-cursor"
+        data-gesture="NONE"
+        data-pinch-phase="IDLE"
+        data-target-lock="0"
+        data-hand-locked="0"
+      >
+        <svg class="hand-air-cursor__svg" viewBox="0 0 68 68" aria-hidden="true">
+          <circle class="hand-air-cursor__outer" cx="34" cy="34" r="24" />
+          <line class="hand-air-cursor__tick" x1="34" y1="4" x2="34" y2="11" />
+          <line class="hand-air-cursor__tick" x1="34" y1="57" x2="34" y2="64" />
+          <line class="hand-air-cursor__tick" x1="4" y1="34" x2="11" y2="34" />
+          <line class="hand-air-cursor__tick" x1="57" y1="34" x2="64" y2="34" />
+
+          <g class="hand-air-cursor__brackets">
+            <polyline points="11,19 11,11 19,11" />
+            <polyline points="49,11 57,11 57,19" />
+            <polyline points="11,49 11,57 19,57" />
+            <polyline points="49,57 57,57 57,49" />
+          </g>
+
+          <circle
+            id="hand-air-cursor-dwell-arc"
+            class="hand-air-cursor__dwell-arc"
+            cx="34"
+            cy="34"
+            r="28"
+            stroke-dasharray="175.93"
+            stroke-dashoffset="175.93"
+          />
+
+          <circle
+            id="hand-air-cursor-pinch-ring"
+            class="hand-air-cursor__pinch-ring"
+            cx="34"
+            cy="34"
+            r="19"
+          />
+
+          <circle class="hand-air-cursor__pip" cx="34" cy="34" r="2.6" />
+        </svg>
+        <span class="hand-air-cursor__tag" id="hand-air-cursor-tag">AIR</span>
+      </div>
     </div>
 
     <script type="module" src="/src/main.ts"></script>

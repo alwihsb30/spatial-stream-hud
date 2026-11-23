@@ -10,14 +10,16 @@ import {
   HAND_CAPTURE_RESOLUTION,
   HAND_CAPTURE_WIDTH,
   HAND_DEFAULT_FPS_CAP,
-  type HandGestureFrame
+  type HandGestureFrame,
+  type HandTrackingTelemetry,
+  resolveHandTrackingStatus
 } from '../utils/hand-gestures';
 import type { HandWorkerInMessage, HandWorkerOutMessage } from '../workers/hand.worker';
 
 const INIT_TIMEOUT_MS = 15000;
 
 export interface HandControlCallbacks {
-  onFrame: (frame: HandGestureFrame) => void;
+  onFrame: (frame: HandGestureFrame, telemetry: HandTrackingTelemetry) => void;
   onStatusChange: (diagnostics: HandControlDiagnosticsSnapshot) => void;
 }
 
@@ -32,6 +34,8 @@ export class HandControlController {
   private readonly cadenceGate = new FrameCadenceGate(HAND_DEFAULT_FPS_CAP);
 
   private enabled = false;
+  private workerReady = false;
+  private handsDetected: 0 | 1 | 2 = 0;
   private status: HandControlStatus = 'OFF';
   private activeGesture: HandGestureKind = 'NONE';
   private viewLocked = false;
@@ -66,6 +70,20 @@ export class HandControlController {
     return this.pointingZone;
   }
 
+  public getHandsDetected(): 0 | 1 | 2 {
+    return this.handsDetected;
+  }
+
+  private recomputeStatus(): HandControlStatus {
+    return resolveHandTrackingStatus({
+      enabled: this.enabled,
+      workerReady: this.workerReady,
+      handsDetected: this.handsDetected,
+      viewLocked: this.viewLocked,
+      fallbackReason: this.fallbackReason
+    });
+  }
+
   public getDiagnostics(): HandControlDiagnosticsSnapshot {
     return {
       enabled: this.enabled,
@@ -83,9 +101,7 @@ export class HandControlController {
     const next = Boolean(locked);
     if (this.viewLocked === next) return;
     this.viewLocked = next;
-    if (this.enabled && (this.status === 'TRACKING' || this.status === 'LOCKED')) {
-      this.status = next ? 'LOCKED' : 'TRACKING';
-    }
+    this.status = this.recomputeStatus();
     this.emitStatus();
   }
 
@@ -98,7 +114,13 @@ export class HandControlController {
   }
 
   public async enable(): Promise<void> {
-    if (this.enabled && (this.status === 'INIT' || this.status === 'TRACKING' || this.status === 'LOCKED')) {
+    if (
+      this.enabled &&
+      (this.status === 'INIT' ||
+        this.status === 'NO_HAND' ||
+        this.status === 'TRACKING' ||
+        this.status === 'LOCKED')
+    ) {
       return;
     }
 
@@ -123,6 +145,8 @@ export class HandControlController {
     this.cleanupRuntime();
 
     this.enabled = true;
+    this.workerReady = false;
+    this.handsDetected = 0;
     this.status = 'INIT';
     this.activeGesture = 'NONE';
     this.viewLocked = false;
@@ -201,7 +225,9 @@ export class HandControlController {
       if (msg.type === 'READY') {
         this.clearInitTimeout();
         if (this.enabled) {
-          this.status = this.viewLocked ? 'LOCKED' : 'TRACKING';
+          this.workerReady = true;
+          this.handsDetected = 0;
+          this.status = this.recomputeStatus();
           this.emitStatus();
         }
         return;
@@ -211,21 +237,26 @@ export class HandControlController {
         this.cadenceGate.markCompleted();
         const prevStatus = this.status;
         const prevGesture = this.activeGesture;
+        const prevHandsDetected = this.handsDetected;
         const prevDwellPct = Math.round(this.dwellProgress * 100);
         const frame = msg.frame;
+        const telemetry = msg.telemetry;
         this.activeGesture = frame.activeGesture;
         this.dwellProgress = frame.fistDwellProgress;
         this.pointingZone = frame.pointingZone;
-        this.callbacks.onFrame(frame);
+        this.handsDetected = telemetry.handsDetected;
         if (this.enabled) {
-          this.status = this.viewLocked ? 'LOCKED' : 'TRACKING';
-          if (
-            this.status !== prevStatus ||
+          this.status = this.recomputeStatus();
+        }
+        this.callbacks.onFrame(frame, telemetry);
+        if (
+          this.enabled &&
+          (this.status !== prevStatus ||
             this.activeGesture !== prevGesture ||
-            Math.round(this.dwellProgress * 100) !== prevDwellPct
-          ) {
-            this.emitStatus();
-          }
+            this.handsDetected !== prevHandsDetected ||
+            Math.round(this.dwellProgress * 100) !== prevDwellPct)
+        ) {
+          this.emitStatus();
         }
         return;
       }
@@ -248,6 +279,8 @@ export class HandControlController {
     this.opGen++;
     this.cleanupRuntime();
     this.enabled = false;
+    this.workerReady = false;
+    this.handsDetected = 0;
     this.status = 'OFF';
     this.activeGesture = 'NONE';
     this.viewLocked = false;
@@ -266,7 +299,7 @@ export class HandControlController {
   public pumpCaptureFrame(nowMs: number): void {
     if (
       !this.enabled ||
-      (this.status !== 'TRACKING' && this.status !== 'LOCKED') ||
+      (this.status !== 'NO_HAND' && this.status !== 'TRACKING' && this.status !== 'LOCKED') ||
       !this.worker ||
       !this.videoEl ||
       this.videoEl.readyState < 2 ||
@@ -345,6 +378,8 @@ export class HandControlController {
     this.opGen++;
     this.cleanupRuntime();
     this.enabled = false;
+    this.workerReady = false;
+    this.handsDetected = 0;
     this.status = 'FALLBACK';
     this.activeGesture = 'NONE';
     this.viewLocked = false;

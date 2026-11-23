@@ -1,17 +1,26 @@
 import { describe, expect, it } from 'vitest';
 import {
+  canTriggerHandToggleClick,
   clampHandFpsCap,
   computeFrameCadenceMs,
   computeHandMetrics,
+  computePinchProximity,
   cycleHologramPreset,
   cycleOrbitalNode,
   FrameCadenceGate,
   HAND_CAPTURE_RESOLUTION,
+  HAND_FINGERTIP_INDICES,
   HAND_GESTURE_THRESHOLDS,
+  HAND_PINCH_INTERACTION_THRESHOLDS,
+  HAND_SKELETON_CONNECTIONS,
   HandGestureEngine,
   type HandLandmarkPoint,
   HandMotionSmoother,
+  mapHandCursorPoint,
+  normalizeHandSkeleton,
+  PinchInteractionClassifier,
   resolveFistAction,
+  resolveHandTrackingStatus,
   shouldTriggerHandShortcut
 } from '../utils/hand-gestures';
 
@@ -359,5 +368,334 @@ describe('frame cadence throttling, 60fps smoothing, and keyboard/cycle guards',
     expect(cycleOrbitalNode('TELEMETRY', 'RIGHT')).toBe('COGNITION');
     expect(cycleHologramPreset('DNA DOUBLE HELIX', 'RIGHT')).toBe('atom');
     expect(cycleHologramPreset('DNA DOUBLE HELIX', 'LEFT')).toBe('torus_knot');
+  });
+});
+
+describe('visible air cursor, 21-point wireframe telemetry, and pinch-tap vs pinch-drag routing', () => {
+  it('resolves INIT -> NO_HAND -> TRACKING -> LOCKED -> FALLBACK states and telemetry hand counts cleanly', () => {
+    expect(
+      resolveHandTrackingStatus({
+        enabled: false,
+        workerReady: false,
+        handsDetected: 0,
+        viewLocked: false,
+        fallbackReason: null
+      })
+    ).toBe('OFF');
+    expect(
+      resolveHandTrackingStatus({
+        enabled: true,
+        workerReady: false,
+        handsDetected: 0,
+        viewLocked: false,
+        fallbackReason: null
+      })
+    ).toBe('INIT');
+    expect(
+      resolveHandTrackingStatus({
+        enabled: true,
+        workerReady: true,
+        handsDetected: 0,
+        viewLocked: false,
+        fallbackReason: null
+      })
+    ).toBe('NO_HAND');
+    expect(
+      resolveHandTrackingStatus({
+        enabled: true,
+        workerReady: true,
+        handsDetected: 1,
+        viewLocked: false,
+        fallbackReason: null
+      })
+    ).toBe('TRACKING');
+    expect(
+      resolveHandTrackingStatus({
+        enabled: true,
+        workerReady: true,
+        handsDetected: 1,
+        viewLocked: true,
+        fallbackReason: null
+      })
+    ).toBe('LOCKED');
+    expect(
+      resolveHandTrackingStatus({
+        enabled: true,
+        workerReady: true,
+        handsDetected: 2,
+        viewLocked: false,
+        fallbackReason: 'CAMERA_BUSY'
+      })
+    ).toBe('FALLBACK');
+
+    const engine = new HandGestureEngine();
+    const empty = engine.processFrame([], 0);
+    expect(empty.telemetry.handsDetected).toBe(0);
+    expect(empty.telemetry.primaryCursor).toBeNull();
+    expect(empty.telemetry.secondaryCursor).toBeNull();
+    expect(empty.telemetry.skeletons).toEqual([]);
+
+    const oneHand = engine.processFrame([makeOpenHand(0.5, 0.5)], 56);
+    expect(oneHand.telemetry.handsDetected).toBe(1);
+    expect(oneHand.telemetry.primaryCursor).not.toBeNull();
+    expect(oneHand.telemetry.secondaryCursor).toBeNull();
+    expect(oneHand.telemetry.skeletons.length).toBe(1);
+
+    const twoHands = engine.processFrame([makeOpenHand(0.3, 0.5), makeOpenHand(0.7, 0.5)], 112);
+    expect(twoHands.telemetry.handsDetected).toBe(2);
+    expect(twoHands.telemetry.primaryCursor).not.toBeNull();
+    expect(twoHands.telemetry.secondaryCursor).not.toBeNull();
+    expect(twoHands.telemetry.skeletons.length).toBe(2);
+  });
+
+  it('maps mirrored cursor coordinates with strict [0, 1] clamping and pinch proximity', () => {
+    const mirrorRight = mapHandCursorPoint(0.25, 0.5, { mirrorX: true });
+    const mirrorLeft = mapHandCursorPoint(0.75, 0.5, { mirrorX: true });
+    expect(mirrorRight.x).toBeGreaterThan(0.5);
+    expect(mirrorLeft.x).toBeLessThan(0.5);
+
+    const preMirroredRight = mapHandCursorPoint(0.75, 0.5, { mirrorX: false });
+    expect(preMirroredRight.x).toBeCloseTo(mirrorRight.x, 5);
+
+    expect(mapHandCursorPoint(-0.4, 1.5)).toEqual({ x: 0, y: 1 });
+    expect(mapHandCursorPoint(1.4, -0.2)).toEqual({ x: 1, y: 0 });
+    expect(mapHandCursorPoint(Number.NaN, Number.POSITIVE_INFINITY)).toEqual({ x: 0.5, y: 0.5 });
+
+    expect(computePinchProximity(1.1)).toBe(0);
+    expect(computePinchProximity(0.2)).toBe(1);
+    expect(computePinchProximity(0.64)).toBeGreaterThan(0.3);
+    expect(computePinchProximity(0.64)).toBeLessThan(0.7);
+    expect(computePinchProximity(Number.NaN)).toBe(0);
+
+    const engine = new HandGestureEngine();
+    const f1 = engine.processFrame([makePinchHand(0.6, 0.5, 0.22)], 0);
+    expect(f1.telemetry.primaryCursor!.x).toBeGreaterThan(0.5);
+    expect(f1.telemetry.pinchRatio).toBe(1);
+    const f2 = engine.processFrame([makeOpenHand(0.3, 0.5)], 56);
+    expect(f2.telemetry.primaryCursor!.x).toBeLessThan(f1.telemetry.primaryCursor!.x);
+    expect(f2.telemetry.pinchRatio).toBeLessThan(0.5);
+  });
+
+  it('normalizes 21-point wireframe skeletons, strips z depth, and validates bone connections', () => {
+    const raw = makeOpenHand(0.5, 0.5);
+    raw[0] = { x: -0.2, y: 1.3, z: 0.99 };
+    raw[8] = { x: 0.8, y: 0.2, z: -0.45 };
+
+    const norm = normalizeHandSkeleton(raw, { mirrorX: false });
+    expect(norm).not.toBeNull();
+    expect(norm!.length).toBe(21);
+    expect(norm![0]).toEqual({ x: 0, y: 1 });
+    expect(norm![8]).toEqual({ x: 0.8, y: 0.2 });
+    expect('z' in norm![0]).toBe(false);
+
+    const mirrored = normalizeHandSkeleton(raw, { mirrorX: true });
+    expect(mirrored![8].x).toBeCloseTo(0.2, 4);
+
+    for (const [a, b] of HAND_SKELETON_CONNECTIONS) {
+      expect(a).toBeGreaterThanOrEqual(0);
+      expect(a).toBeLessThan(21);
+      expect(b).toBeGreaterThanOrEqual(0);
+      expect(b).toBeLessThan(21);
+    }
+    expect(HAND_FINGERTIP_INDICES).toEqual([4, 8, 12, 16, 20]);
+
+    expect(normalizeHandSkeleton(raw.slice(0, 20))).toBeNull();
+    const bad = makeOpenHand(0.5, 0.5);
+    bad[10] = { x: Number.NaN, y: 0.5, z: 0 };
+    expect(normalizeHandSkeleton(bad)).toBeNull();
+  });
+
+  it('distinguishes pinch-tap clicks from pinch-drags, enforces swipe guard, and guards [HANDS] toggle', () => {
+    const classifier = new PinchInteractionClassifier();
+
+    // 1. Quick pinch tap (< 24px, < 450ms) over a node triggers click without feeding camera orbit
+    const tapDown = classifier.update({
+      nowMs: 1000,
+      activeGesture: 'PINCH',
+      handsDetected: 1,
+      cursorX: 400,
+      cursorY: 300,
+      hoveredTargetKey: 'node:MEMORY',
+      canStartDrag: false,
+      mouseActive: false,
+      viewLocked: false
+    });
+    expect(tapDown.phase).toBe('PINCH_PENDING');
+    expect(tapDown.allowOrbitFeed).toBe(false);
+    expect(tapDown.suppressSwipe).toBe(true);
+
+    const tapHold = classifier.update({
+      nowMs: 1120,
+      activeGesture: 'PINCH',
+      handsDetected: 1,
+      cursorX: 408,
+      cursorY: 306,
+      hoveredTargetKey: 'node:MEMORY',
+      canStartDrag: false,
+      mouseActive: false,
+      viewLocked: false
+    });
+    expect(tapHold.phase).toBe('PINCH_PENDING');
+    expect(tapHold.allowOrbitFeed).toBe(false);
+
+    const tapUp = classifier.update({
+      nowMs: 1200,
+      activeGesture: 'NONE',
+      handsDetected: 1,
+      cursorX: 410,
+      cursorY: 305,
+      hoveredTargetKey: 'node:MEMORY',
+      canStartDrag: false,
+      mouseActive: false,
+      viewLocked: false
+    });
+    expect(tapUp.phase).toBe('IDLE');
+    expect(tapUp.clickTriggered).toBe(true);
+    expect(tapUp.clickTargetKey).toBe('node:MEMORY');
+    expect(tapUp.suppressSwipe).toBe(true);
+
+    // Swipe remains suppressed inside post-pinch window (< 260ms), then clears
+    const withinGuard = classifier.update({
+      nowMs: 1350,
+      activeGesture: 'NONE',
+      handsDetected: 1,
+      cursorX: 420,
+      cursorY: 305,
+      hoveredTargetKey: null,
+      canStartDrag: true,
+      mouseActive: false,
+      viewLocked: false
+    });
+    expect(withinGuard.suppressSwipe).toBe(true);
+
+    const afterGuard = classifier.update({
+      nowMs: 1500,
+      activeGesture: 'NONE',
+      handsDetected: 1,
+      cursorX: 420,
+      cursorY: 305,
+      hoveredTargetKey: null,
+      canStartDrag: true,
+      mouseActive: false,
+      viewLocked: false
+    });
+    expect(afterGuard.suppressSwipe).toBe(false);
+
+    // 2. Long stationary pinch (>= 450ms) does NOT trigger a tap click
+    classifier.update({
+      nowMs: 2000,
+      activeGesture: 'PINCH',
+      handsDetected: 1,
+      cursorX: 300,
+      cursorY: 300,
+      hoveredTargetKey: 'btn:btn-focus-mode',
+      canStartDrag: false,
+      mouseActive: false,
+      viewLocked: false
+    });
+    const longRelease = classifier.update({
+      nowMs: 2520,
+      activeGesture: 'NONE',
+      handsDetected: 1,
+      cursorX: 304,
+      cursorY: 302,
+      hoveredTargetKey: 'btn:btn-focus-mode',
+      canStartDrag: false,
+      mouseActive: false,
+      viewLocked: false
+    });
+    expect(longRelease.clickTriggered).toBe(false);
+
+    // 3. Drag >= 24px on open Core/Hologram feeds orbit and suppresses click on release
+    classifier.update({
+      nowMs: 3000,
+      activeGesture: 'PINCH',
+      handsDetected: 1,
+      cursorX: 500,
+      cursorY: 400,
+      hoveredTargetKey: null,
+      canStartDrag: true,
+      mouseActive: false,
+      viewLocked: false
+    });
+    const dragStep = classifier.update({
+      nowMs: 3056,
+      activeGesture: 'PINCH',
+      handsDetected: 1,
+      cursorX: 536,
+      cursorY: 412,
+      hoveredTargetKey: null,
+      canStartDrag: true,
+      mouseActive: false,
+      viewLocked: false
+    });
+    expect(dragStep.phase).toBe('PINCH_DRAG');
+    expect(dragStep.isDragging).toBe(true);
+    expect(dragStep.allowOrbitFeed).toBe(true);
+    expect(dragStep.dragDeltaX).toBe(36);
+    expect(dragStep.dragDeltaY).toBe(12);
+
+    const dragRelease = classifier.update({
+      nowMs: 3120,
+      activeGesture: 'NONE',
+      handsDetected: 1,
+      cursorX: 540,
+      cursorY: 414,
+      hoveredTargetKey: null,
+      canStartDrag: true,
+      mouseActive: false,
+      viewLocked: false
+    });
+    expect(dragRelease.clickTriggered).toBe(false);
+    expect(dragRelease.phase).toBe('IDLE');
+
+    // 4. Mouse takeover cancels active pinch cleanly with zero click
+    classifier.update({
+      nowMs: 4000,
+      activeGesture: 'PINCH',
+      handsDetected: 1,
+      cursorX: 200,
+      cursorY: 200,
+      hoveredTargetKey: 'node:COGNITION',
+      canStartDrag: false,
+      mouseActive: false,
+      viewLocked: false
+    });
+    const mouseCancel = classifier.update({
+      nowMs: 4050,
+      activeGesture: 'PINCH',
+      handsDetected: 1,
+      cursorX: 200,
+      cursorY: 200,
+      hoveredTargetKey: 'node:COGNITION',
+      canStartDrag: false,
+      mouseActive: true,
+      viewLocked: false
+    });
+    expect(mouseCancel.phase).toBe('IDLE');
+    expect(mouseCancel.clickTriggered).toBe(false);
+
+    // 5. [HANDS] toggle button requires startup cooldown + intentional hover dwell
+    expect(
+      canTriggerHandToggleClick({
+        nowMs: 2500,
+        handEnabledAtMs: 1000,
+        hoverEnteredMs: 2000
+      })
+    ).toBe(false);
+    expect(
+      canTriggerHandToggleClick({
+        nowMs: 3200,
+        handEnabledAtMs: 1000,
+        hoverEnteredMs: 3000
+      })
+    ).toBe(false);
+    expect(
+      canTriggerHandToggleClick({
+        nowMs: 3000 + HAND_PINCH_INTERACTION_THRESHOLDS.handToggleHoverDwellMs,
+        handEnabledAtMs: 1000,
+        hoverEnteredMs: 3000
+      })
+    ).toBe(true);
   });
 });
