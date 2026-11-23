@@ -266,6 +266,9 @@ describe('sanitized runtime snapshot schema and secret redaction', () => {
             secondaryCursor: { x: 0.77, y: 0.32 },
             skeletons: [[{ x: 0.5, y: 0.5 }]],
             wireframeHands: [[{ x: 0.1, y: 0.2 }]],
+            tetherCoords: { x1: 0.2, y1: 0.3, x2: 0.5, y2: 0.5 },
+            palmCenter: { x: 0.4, y: 0.5 },
+            handedness: 'Right',
             pinchRatio: 0.28
           } as Record<string, unknown>)
         }
@@ -286,6 +289,9 @@ describe('sanitized runtime snapshot schema and secret redaction', () => {
     expect(noHandJson).not.toContain('secondaryCursor');
     expect(noHandJson).not.toContain('skeletons');
     expect(noHandJson).not.toContain('wireframeHands');
+    expect(noHandJson).not.toContain('tetherCoords');
+    expect(noHandJson).not.toContain('palmCenter');
+    expect(noHandJson).not.toContain('handedness');
     expect(noHandJson).not.toContain('pinchRatio');
   });
 

@@ -112,6 +112,8 @@ export interface ProjectedCallout {
   worldZ: number;
   viewZ: number;
   depthNorm: number;
+  frontHemisphere: boolean;
+  frontBiasWeight: number;
   behind: boolean;
   behindCore: boolean;
   occlusion: number;
@@ -550,6 +552,8 @@ export class NeuralCoreScene {
   private handSmoother = new HandMotionSmoother();
   private handViewLocked = false;
   private handMouseBusy = false;
+  private targetHandOrbitTimeScale = 1.0;
+  private currentHandOrbitTimeScale = 1.0;
   private standbyAzimuth = 0;
   private standbyElev = 0.09;
   private orbitVelYaw = 0;
@@ -2132,8 +2136,27 @@ export class NeuralCoreScene {
     this.handMouseBusy = Boolean(busy);
   }
 
+  public setHandOrbitTimeScale(scale: number): void {
+    const safe = Number.isFinite(scale) ? scale : 1.0;
+    this.targetHandOrbitTimeScale = THREE.MathUtils.clamp(safe, 0.15, 1.0);
+  }
+
+  public recenterHandStage(): void {
+    this.handViewLocked = false;
+    this.targetHandOrbitTimeScale = 1.0;
+    this.handSmoother.resetAll();
+    this.orbitVelYaw = 0;
+    this.orbitVelPitch = 0;
+    if (!this.resolveActiveFocus()) {
+      this.standbyAzimuth = 0;
+      this.standbyElev = 0.09;
+      this.targetCameraZ = 5.15;
+    }
+  }
+
   public resetHandControls(): void {
     this.handViewLocked = false;
+    this.targetHandOrbitTimeScale = 1.0;
     this.handSmoother.resetAll();
   }
 
@@ -2393,6 +2416,8 @@ export class NeuralCoreScene {
         -1,
         1
       );
+      const frontHemisphere = viewZ <= coreViewZ + 0.08;
+      const frontBiasWeight = THREE.MathUtils.clamp((depthNorm + 1) * 0.5, 0, 1);
       const depthScale = THREE.MathUtils.clamp(4.6 / viewZ, 0.66, 1.08);
 
       this.tempProjVec.project(this.camera);
@@ -2425,6 +2450,8 @@ export class NeuralCoreScene {
         worldZ,
         viewZ,
         depthNorm,
+        frontHemisphere,
+        frontBiasWeight,
         behind,
         behindCore,
         occlusion,
@@ -2579,12 +2606,21 @@ export class NeuralCoreScene {
     const uplinkOrbitBoost = 1 + this.currentUplinkHandshake * 0.35;
     const hoverOrbitMult = 1 - 0.55 * this.currentPodHoverBlend;
     const pauseOrbitMult = 1 - 0.72 * this.currentPodPauseBlend;
+    const dilationTarget =
+      this.isOrbitDragging || this.handMouseBusy ? 1.0 : this.targetHandOrbitTimeScale;
+    const dilationRate =
+      dilationTarget < this.currentHandOrbitTimeScale
+        ? 1 - Math.exp(-12 * clampedDt)
+        : 1 - Math.exp(-6.5 * clampedDt);
+    this.currentHandOrbitTimeScale +=
+      (dilationTarget - this.currentHandOrbitTimeScale) * dilationRate;
     const orbitSpeed =
       0.145 *
       this.currentMoodSpinFactor *
       this.currentOrbitalBrake *
       hoverOrbitMult *
       pauseOrbitMult *
+      this.currentHandOrbitTimeScale *
       overdriveOrbitBoost *
       uplinkOrbitBoost;
     this.orbitalBasePhase += clampedDt * orbitSpeed;
@@ -2853,6 +2889,13 @@ export class NeuralCoreScene {
           );
     } else {
       this.desiredLookAt.copy(this.coreGroup.position);
+      if (!this.isOrbitDragging && !this.handMouseBusy) {
+        const panX = THREE.MathUtils.clamp(handMotion.stagePanX, -0.85, 0.85);
+        const panY = THREE.MathUtils.clamp(handMotion.stagePanY, -0.55, 0.55);
+        this.desiredLookAt.x -= Math.cos(this.currentCamAzimuth) * panX;
+        this.desiredLookAt.z += Math.sin(this.currentCamAzimuth) * panX;
+        this.desiredLookAt.y += panY;
+      }
       this.targetFov = 52.0;
       smoothPosTime = 0.28;
     }
@@ -2978,7 +3021,15 @@ export class NeuralCoreScene {
       viewDir.normalize();
       const camRight = this.tempVecB.copy(viewDir).cross(this.tempVecC.set(0, 1, 0)).normalize();
       const camTrueUp = this.tempVecD.copy(camRight).cross(viewDir).normalize();
-      const targetRoll = THREE.MathUtils.clamp(-this.camAzimuthVel.value * 0.016, -0.062, 0.062);
+      const handRoll =
+        !focusBeacon && !this.isOrbitDragging && !this.handMouseBusy
+          ? THREE.MathUtils.clamp(handMotion.stageTiltRoll, -0.22, 0.22)
+          : 0;
+      const targetRoll = THREE.MathUtils.clamp(
+        -this.camAzimuthVel.value * 0.016 + handRoll,
+        -0.26,
+        0.26
+      );
       this.currentRoll += (targetRoll - this.currentRoll) * (1 - Math.exp(-12 * clampedDt));
       const totalRoll = this.currentRoll + shakeRoll;
       this.camera.up
@@ -3314,11 +3365,16 @@ export class NeuralCoreScene {
       ? Math.min(1.0, kf.flywheelSpeedNorm * 0.65 + kf.brakeFlash * 0.75 + kf.resonancePulse * 0.50)
       : 0;
     const irisBladeFlutter = kf ? kf.irisFlutterAmplitude : 0;
+    const handCoreSpin =
+      !this.isOrbitDragging && !this.handMouseBusy && !this.handViewLocked
+        ? handMotion.coreInertiaSpinVel
+        : 0;
 
     this.irisAssemblies.forEach((iris, idx) => {
       iris.group.rotation.z +=
         clampedDt *
         (spinSpeed * iris.spinMult * spinDir * iris.polarity +
+          handCoreSpin * (0.48 + idx * 0.16) * iris.polarity +
           (kf
             ? kf.spinVel * (0.48 + idx * 0.16) + kf.brakeRecoilImpulse * 1.45 * iris.polarity
             : 0));
@@ -3378,6 +3434,7 @@ export class NeuralCoreScene {
         this.currentMoodSpinFactor *
         this.currentOrbitalBrake *
         spinDir +
+        handCoreSpin * 0.55 +
         (kf ? kf.spinVel * 0.55 + kf.tiltVelY * 0.65 : 0));
     this.armillaryGroup.rotation.x -=
       clampedDt *
@@ -3420,6 +3477,7 @@ export class NeuralCoreScene {
       ring.group.rotation.z +=
         clampedDt *
         (spinSpeed * (0.62 + i * 0.26) * sign +
+          handCoreSpin * (0.72 + i * 0.24) * ringKineticSign +
           (kf
             ? kf.spinVel * (0.72 + i * 0.24) * ringKineticSign +
               kf.brakeRecoilImpulse * 1.2 * ringKineticSign +
