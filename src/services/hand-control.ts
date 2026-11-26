@@ -5,12 +5,15 @@ import type {
   HandPointingZone
 } from '../types/protocol';
 import {
+  computeCompactCaptureDimensions,
   FrameCadenceGate,
   HAND_CAPTURE_HEIGHT,
-  HAND_CAPTURE_RESOLUTION,
+  HAND_CAPTURE_MAX_EDGE,
   HAND_CAPTURE_WIDTH,
   HAND_DEFAULT_FPS_CAP,
+  HAND_MAX_FPS_CAP,
   type HandGestureFrame,
+  type HandLandmarkerDelegate,
   type HandTrackingTelemetry,
   resolveHandTrackingStatus
 } from '../utils/hand-gestures';
@@ -25,8 +28,9 @@ export interface HandControlCallbacks {
 
 /**
  * Opt-in webcam capture + lazy Web Worker bridge for off-thread MediaPipe hand tracking.
- * Strictly captures mirrored `320x240` frames throttled to `18 FPS` (`15-20 FPS`), transfers
- * `ImageBitmap` objects cleanly with zero leaks, and tears down camera tracks on disable or tab hide.
+ * Dispatches compact `<= 256px` off-thread `ImageBitmap` frames at `24 FPS` (`18-30 FPS`)
+ * with zero synchronous main-thread 2D canvas pixel readbacks, strict single in-flight
+ * backpressure, strict `ImageBitmap.close()`, and full teardown on disable or tab hide.
  */
 export class HandControlController {
   private readonly callbacks: HandControlCallbacks;
@@ -35,6 +39,10 @@ export class HandControlController {
 
   private enabled = false;
   private workerReady = false;
+  private activeDelegate: HandLandmarkerDelegate | null = null;
+  private captureWidth = HAND_CAPTURE_WIDTH;
+  private captureHeight = HAND_CAPTURE_HEIGHT;
+  private supportsBitmapResize = true;
   private handsDetected: 0 | 1 | 2 = 0;
   private status: HandControlStatus = 'OFF';
   private activeGesture: HandGestureKind = 'NONE';
@@ -46,10 +54,6 @@ export class HandControlController {
   private worker: Worker | null = null;
   private stream: MediaStream | null = null;
   private videoEl: HTMLVideoElement | null = null;
-  private offscreenCanvas: OffscreenCanvas | null = null;
-  private offscreenCtx: OffscreenCanvasRenderingContext2D | null = null;
-  private fallbackCanvas: HTMLCanvasElement | null = null;
-  private fallbackCtx: CanvasRenderingContext2D | null = null;
 
   private opGen = 0;
   private initTimeoutId: number | null = null;
@@ -74,6 +78,10 @@ export class HandControlController {
     return this.handsDetected;
   }
 
+  public getActiveDelegate(): HandLandmarkerDelegate | null {
+    return this.activeDelegate;
+  }
+
   private recomputeStatus(): HandControlStatus {
     return resolveHandTrackingStatus({
       enabled: this.enabled,
@@ -89,7 +97,7 @@ export class HandControlController {
       enabled: this.enabled,
       status: this.status,
       fpsCap: this.fpsCap,
-      resolution: HAND_CAPTURE_RESOLUTION,
+      resolution: `${this.captureWidth}x${this.captureHeight}`,
       activeGesture: this.activeGesture,
       viewLocked: this.viewLocked,
       dwellProgress: this.dwellProgress,
@@ -160,6 +168,9 @@ export class HandControlController {
 
     this.enabled = true;
     this.workerReady = false;
+    this.activeDelegate = null;
+    this.captureWidth = HAND_CAPTURE_WIDTH;
+    this.captureHeight = HAND_CAPTURE_HEIGHT;
     this.handsDetected = 0;
     this.status = 'INIT';
     this.activeGesture = 'NONE';
@@ -219,6 +230,14 @@ export class HandControlController {
       return;
     }
 
+    const compact = computeCompactCaptureDimensions(
+      videoEl.videoWidth,
+      videoEl.videoHeight,
+      HAND_CAPTURE_MAX_EDGE
+    );
+    this.captureWidth = compact.width;
+    this.captureHeight = compact.height;
+
     const worker = new Worker(new URL('../workers/hand.worker.ts', import.meta.url), {
       type: 'module'
     });
@@ -240,6 +259,7 @@ export class HandControlController {
         this.clearInitTimeout();
         if (this.enabled) {
           this.workerReady = true;
+          this.activeDelegate = msg.delegate;
           this.handsDetected = 0;
           this.status = this.recomputeStatus();
           this.emitStatus();
@@ -294,6 +314,7 @@ export class HandControlController {
     this.cleanupRuntime();
     this.enabled = false;
     this.workerReady = false;
+    this.activeDelegate = null;
     this.handsDetected = 0;
     this.status = 'OFF';
     this.activeGesture = 'NONE';
@@ -305,7 +326,10 @@ export class HandControlController {
   }
 
   public handleVisibilityChange(hidden: boolean): void {
-    if (hidden && (this.enabled || this.status === 'INIT' || this.stream !== null || this.worker !== null)) {
+    if (
+      hidden &&
+      (this.enabled || this.status === 'INIT' || this.stream !== null || this.worker !== null)
+    ) {
       this.enterFallback('TAB_HIDDEN');
     }
   }
@@ -326,19 +350,37 @@ export class HandControlController {
 
     if (!this.cadenceGate.shouldDispatch(nowMs)) return;
 
-    const ctx = this.ensureCaptureContext();
-    if (!ctx) return;
+    const compact = computeCompactCaptureDimensions(
+      this.videoEl.videoWidth,
+      this.videoEl.videoHeight,
+      HAND_CAPTURE_MAX_EDGE
+    );
+    this.captureWidth = compact.width;
+    this.captureHeight = compact.height;
 
-    // Mirror horizontally for natural spatial mapping (right hand moves cursor right)
-    ctx.save();
-    ctx.setTransform(-1, 0, 0, 1, HAND_CAPTURE_WIDTH, 0);
-    ctx.drawImage(this.videoEl, 0, 0, HAND_CAPTURE_WIDTH, HAND_CAPTURE_HEIGHT);
-    ctx.restore();
+    const dispatchGen = this.opGen;
+    const videoEl = this.videoEl;
+    this.cadenceGate.markDispatched(nowMs);
 
-    if (this.offscreenCanvas) {
-      try {
-        const bitmap = this.offscreenCanvas.transferToImageBitmap();
-        this.cadenceGate.markDispatched(nowMs);
+    // Zero synchronous main-thread 2D canvas draw/readback: off-thread resize via createImageBitmap
+    const capturePromise = this.supportsBitmapResize
+      ? createImageBitmap(videoEl, {
+          resizeWidth: compact.width,
+          resizeHeight: compact.height,
+          resizeQuality: 'low'
+        }).catch(() => {
+          this.supportsBitmapResize = false;
+          return createImageBitmap(videoEl);
+        })
+      : createImageBitmap(videoEl);
+
+    void capturePromise
+      .then((bitmap) => {
+        if (dispatchGen !== this.opGen || !this.worker || !this.enabled) {
+          bitmap.close();
+          this.cadenceGate.markCompleted();
+          return;
+        }
         try {
           this.worker.postMessage(
             {
@@ -352,40 +394,10 @@ export class HandControlController {
           bitmap.close();
           this.cadenceGate.markCompleted();
         }
-      } catch {
-        // Skip single frame cleanly on transient surface failure
-      }
-      return;
-    }
-
-    if (this.fallbackCanvas) {
-      const dispatchGen = this.opGen;
-      this.cadenceGate.markDispatched(nowMs);
-      void createImageBitmap(this.fallbackCanvas)
-        .then((bitmap) => {
-          if (dispatchGen !== this.opGen || !this.worker || !this.enabled) {
-            bitmap.close();
-            this.cadenceGate.markCompleted();
-            return;
-          }
-          try {
-            this.worker.postMessage(
-              {
-                type: 'FRAME',
-                bitmap,
-                timestampMs: nowMs
-              } satisfies HandWorkerInMessage,
-              [bitmap]
-            );
-          } catch {
-            bitmap.close();
-            this.cadenceGate.markCompleted();
-          }
-        })
-        .catch(() => {
-          this.cadenceGate.markCompleted();
-        });
-    }
+      })
+      .catch(() => {
+        this.cadenceGate.markCompleted();
+      });
   }
 
   private enterFallback(reason: string): void {
@@ -393,6 +405,7 @@ export class HandControlController {
     this.cleanupRuntime();
     this.enabled = false;
     this.workerReady = false;
+    this.activeDelegate = null;
     this.handsDetected = 0;
     this.status = 'FALLBACK';
     this.activeGesture = 'NONE';
@@ -444,44 +457,15 @@ export class HandControlController {
       this.videoEl.srcObject = null;
       this.videoEl = null;
     }
-
-    this.offscreenCtx = null;
-    this.offscreenCanvas = null;
-    this.fallbackCtx = null;
-    this.fallbackCanvas = null;
-  }
-
-  private ensureCaptureContext():
-    | OffscreenCanvasRenderingContext2D
-    | CanvasRenderingContext2D
-    | null {
-    if (typeof OffscreenCanvas !== 'undefined') {
-      if (!this.offscreenCanvas) {
-        this.offscreenCanvas = new OffscreenCanvas(HAND_CAPTURE_WIDTH, HAND_CAPTURE_HEIGHT);
-        this.offscreenCtx = this.offscreenCanvas.getContext('2d', {
-          alpha: false,
-          desynchronized: true
-        });
-      }
-      if (this.offscreenCtx) return this.offscreenCtx;
-    }
-
-    if (!this.fallbackCanvas) {
-      this.fallbackCanvas = document.createElement('canvas');
-      this.fallbackCanvas.width = HAND_CAPTURE_WIDTH;
-      this.fallbackCanvas.height = HAND_CAPTURE_HEIGHT;
-      this.fallbackCtx = this.fallbackCanvas.getContext('2d', { alpha: false });
-    }
-    return this.fallbackCtx;
   }
 
   private async requestLowResWebcam(): Promise<MediaStream> {
     try {
       return await navigator.mediaDevices.getUserMedia({
         video: {
-          width: { ideal: HAND_CAPTURE_WIDTH, max: HAND_CAPTURE_WIDTH },
-          height: { ideal: HAND_CAPTURE_HEIGHT, max: HAND_CAPTURE_HEIGHT },
-          frameRate: { ideal: HAND_DEFAULT_FPS_CAP, max: 20 },
+          width: { ideal: 320, max: 640 },
+          height: { ideal: 240, max: 480 },
+          frameRate: { ideal: HAND_DEFAULT_FPS_CAP, max: HAND_MAX_FPS_CAP },
           facingMode: 'user'
         },
         audio: false
@@ -491,8 +475,8 @@ export class HandControlController {
       if (name === 'OverconstrainedError' || name === 'ConstraintNotSatisfiedError') {
         return navigator.mediaDevices.getUserMedia({
           video: {
-            width: { ideal: HAND_CAPTURE_WIDTH },
-            height: { ideal: HAND_CAPTURE_HEIGHT },
+            width: { ideal: 320 },
+            height: { ideal: 240 },
             facingMode: 'user'
           },
           audio: false

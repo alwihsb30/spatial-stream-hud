@@ -243,7 +243,7 @@ const SENSITIVE_KEY_PATTERN =
   /(api[-_]?key|x-goog-api-key|(?:local|custom|provider)[-_]?key|auth(?:orization|[-_]?header|[-_]?token)?|bearer|secret|password|credential|cookie|private[-_]?key|(?:^|[-_])token$|(?:access|refresh|id|session|user|api|client)[-_]?tokens?$)/i;
 
 const BIOMETRIC_MEDIA_KEY_PATTERN =
-  /(?:hand[-_]?|world[-_]?)?landmarks?|(?:hand[-_]?)?skeletons?|wireframe[-_]?(?:hands?|points?|coords?)|(?:hand|air|primary|secondary)[-_]?cursor|cursor[-_]?(?:pos|coords?|norm|points?)|(?:hand[-_]?|air[-_]?)?tether[-_]?(?:coords?|points?|anchor|pos|line)?|palm[-_]?(?:center|coords?|pos|scale)|handedness|camera[-_]?frame|raw[-_]?frame|video[-_]?stream|image[-_]?bitmap|biometric/i;
+  /(?:hand[-_]?|world[-_]?)?landmarks?|(?:hand[-_]?)?skeletons?|wireframe[-_]?(?:hands?|points?|coords?)|(?:hand|air|primary|secondary)[-_]?cursor|cursor[-_]?(?:pos|coords?|norm|points?)|(?:hand[-_]?|air[-_]?)?tether[-_]?(?:coords?|points?|anchor|pos|line)?|palm[-_]?(?:anchor|center|coords?|pos|scale)|handedness|camera[-_]?frame|raw[-_]?frame|video[-_]?stream|image[-_]?bitmap|biometric/i;
 
 export function isSensitiveFieldKey(key: string): boolean {
   const normalized = key.trim().toLowerCase();
@@ -502,13 +502,13 @@ export function buildSanitizedRuntimeSnapshot(
             fpsCap: Math.max(
               15,
               Math.min(
-                20,
+                30,
                 Math.round(
-                  Number.isFinite(input.handControl.fpsCap) ? input.handControl.fpsCap : 18
+                  Number.isFinite(input.handControl.fpsCap) ? input.handControl.fpsCap : 24
                 )
               )
             ),
-            resolution: String(input.handControl.resolution || '320x240').slice(0, 24),
+            resolution: String(input.handControl.resolution || '256x192').slice(0, 24),
             activeGesture: input.handControl.activeGesture,
             viewLocked: Boolean(input.handControl.viewLocked),
             dwellProgress: roundTo(
