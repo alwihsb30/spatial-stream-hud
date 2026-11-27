@@ -3178,32 +3178,53 @@ body.is-focus-mode .live-answer-raw {
   color: var(--text-muted);
 }
 
-.hand-hud-recenter-btn {
-  display: block;
-  width: 100%;
+.hand-hud-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   margin-top: 2px;
-  padding: 3px 6px;
+}
+
+.hand-hud-actions[hidden] {
+  display: none !important;
+}
+
+.hand-hud-recenter-btn,
+.hand-hud-twohand-btn {
+  display: block;
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 3px 5px;
   background: rgba(var(--accent-primary-rgb), 0.08);
   border: 1px solid rgba(var(--accent-primary-rgb), 0.38);
   color: var(--accent-primary);
   font-family: var(--font-mono);
-  font-size: 8px;
+  font-size: 7.5px;
   font-weight: 700;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.06em;
   text-align: center;
   cursor: pointer;
   pointer-events: auto;
   transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
 }
 
+.hand-hud-twohand-btn.is-active {
+  border-color: var(--accent-ok);
+  background: rgba(var(--accent-ok-rgb), 0.18);
+  color: var(--accent-ok);
+}
+
 .hand-hud-recenter-btn:hover,
-.hand-hud-recenter-btn.is-hand-hover {
+.hand-hud-recenter-btn.is-hand-hover,
+.hand-hud-twohand-btn:hover,
+.hand-hud-twohand-btn.is-hand-hover {
   border-color: var(--accent-ok);
   background: rgba(var(--accent-ok-rgb), 0.16);
   color: var(--accent-ok);
 }
 
-.hand-hud-recenter-btn[hidden] {
+.hand-hud-recenter-btn[hidden],
+.hand-hud-twohand-btn[hidden] {
   display: none !important;
 }
 

@@ -3,7 +3,10 @@ import {
   computeCompactCaptureDimensions,
   createHandLandmarkerWithFallback,
   HAND_CAPTURE_MAX_EDGE,
+  HAND_DEFAULT_NUM_HANDS,
   HAND_LANDMARKER_CONFIDENCE,
+  HAND_NATIVE_PASSTHROUGH_MAX_HEIGHT,
+  HAND_NATIVE_PASSTHROUGH_MAX_WIDTH,
   type HandednessInfo,
   type HandFrameMetadata,
   HandGestureEngine,
@@ -23,6 +26,12 @@ export type HandWorkerInMessage =
       type: 'INIT';
       wasmBaseUrl?: string;
       modelAssetPath?: string;
+      numHands?: 1 | 2;
+      preferGpu?: boolean;
+    }
+  | {
+      type: 'CONFIGURE';
+      numHands: 1 | 2;
     }
   | {
       type: 'FRAME';
@@ -33,13 +42,15 @@ export type HandWorkerInMessage =
   | { type: 'DISPOSE' };
 
 export type HandWorkerOutMessage =
-  | { type: 'READY'; delegate: HandLandmarkerDelegate }
+  | { type: 'READY'; delegate: HandLandmarkerDelegate; numHands: 1 | 2 }
   | {
       type: 'RESULT';
       frame: HandGestureFrame;
       telemetry: HandTrackingTelemetry;
       inferenceMs: number;
+      rejectedCount: number;
     }
+  | { type: 'DROPPED'; reason: string }
   | { type: 'ERROR'; reason: string; message: string };
 
 const workerCtx = self as unknown as {
@@ -50,9 +61,12 @@ const workerCtx = self as unknown as {
 
 let landmarker: HandLandmarker | null = null;
 let activeDelegate: HandLandmarkerDelegate = 'CPU';
+let activeNumHands: 1 | 2 = HAND_DEFAULT_NUM_HANDS;
+let desiredNumHands: 1 | 2 = HAND_DEFAULT_NUM_HANDS;
 let cachedVision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>> | null = null;
 let cachedModelAssetPath = DEFAULT_HAND_MODEL_URL;
 let initializing = false;
+let reconfiguring = false;
 let recoveringToCpu = false;
 let disposed = false;
 let lastVideoTimestampMs = -1;
@@ -70,6 +84,10 @@ const frameMetaScratch: HandFrameMetadata = {
   worldLandmarks: undefined,
   handedness: handednessScratch
 };
+
+function sanitizeNumHands(val: number | undefined): 1 | 2 {
+  return val === 2 ? 2 : 1;
+}
 
 function disposeLandmarker(clearVision = true): void {
   if (landmarker) {
@@ -92,7 +110,8 @@ function disposeLandmarker(clearVision = true): void {
 async function buildLandmarker(
   vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>,
   modelAssetPath: string,
-  delegate: HandLandmarkerDelegate
+  delegate: HandLandmarkerDelegate,
+  numHands: 1 | 2
 ): Promise<HandLandmarker> {
   return HandLandmarker.createFromOptions(vision, {
     baseOptions: {
@@ -100,7 +119,7 @@ async function buildLandmarker(
       delegate
     },
     runningMode: 'VIDEO',
-    numHands: 2,
+    numHands,
     minHandDetectionConfidence: HAND_LANDMARKER_CONFIDENCE.minHandDetectionConfidence,
     minHandPresenceConfidence: HAND_LANDMARKER_CONFIDENCE.minHandPresenceConfidence,
     minTrackingConfidence: HAND_LANDMARKER_CONFIDENCE.minTrackingConfidence
@@ -108,7 +127,11 @@ async function buildLandmarker(
 }
 
 function prepareCompactInferenceSource(bitmap: ImageBitmap): ImageBitmap | OffscreenCanvas {
-  if (bitmap.width <= HAND_CAPTURE_MAX_EDGE && bitmap.height <= HAND_CAPTURE_MAX_EDGE) {
+  // Pass native <= 320x240 streams straight to MediaPipe without redundant 2D canvas readback
+  if (
+    bitmap.width <= HAND_NATIVE_PASSTHROUGH_MAX_WIDTH &&
+    bitmap.height <= HAND_NATIVE_PASSTHROUGH_MAX_HEIGHT
+  ) {
     return bitmap;
   }
   if (typeof OffscreenCanvas === 'undefined') {
@@ -130,7 +153,69 @@ function prepareCompactInferenceSource(bitmap: ImageBitmap): ImageBitmap | Offsc
   return downscaleCanvas;
 }
 
-async function initHandLandmarker(wasmBaseUrl?: string, modelAssetPath?: string): Promise<void> {
+async function applyDesiredNumHands(): Promise<void> {
+  if (reconfiguring || initializing || recoveringToCpu || disposed || !landmarker || !cachedVision) {
+    return;
+  }
+  if (desiredNumHands === activeNumHands) {
+    workerCtx.postMessage({ type: 'READY', delegate: activeDelegate, numHands: activeNumHands });
+    return;
+  }
+
+  reconfiguring = true;
+  try {
+    while (!disposed && landmarker && cachedVision && desiredNumHands !== activeNumHands) {
+      const targetNumHands = desiredNumHands;
+      try {
+        await landmarker.setOptions({ numHands: targetNumHands });
+        if (disposed) return;
+        activeNumHands = targetNumHands;
+        gestureEngine.reset();
+      } catch {
+        // Fallback: cleanly close and rebuild without leaking handles
+        disposeLandmarker(false);
+        if (disposed || !cachedVision) return;
+        const rebuilt = await buildLandmarker(
+          cachedVision,
+          cachedModelAssetPath,
+          activeDelegate,
+          targetNumHands
+        );
+        if (disposed) {
+          rebuilt.close();
+          return;
+        }
+        landmarker = rebuilt;
+        activeNumHands = targetNumHands;
+        gestureEngine.reset();
+        lastVideoTimestampMs = -1;
+      }
+    }
+    if (!disposed && landmarker) {
+      workerCtx.postMessage({ type: 'READY', delegate: activeDelegate, numHands: activeNumHands });
+    }
+  } catch (err) {
+    if (!disposed) {
+      disposeLandmarker(true);
+      workerCtx.postMessage({
+        type: 'ERROR',
+        reason: 'RECONFIGURE_FAILED',
+        message:
+          err instanceof Error ? err.message : 'Failed to reconfigure MediaPipe HandLandmarker.'
+      });
+    }
+  } finally {
+    reconfiguring = false;
+  }
+}
+
+async function initHandLandmarker(
+  wasmBaseUrl?: string,
+  modelAssetPath?: string,
+  requestedNumHands?: 1 | 2,
+  preferGpu = false
+): Promise<void> {
+  desiredNumHands = sanitizeNumHands(requestedNumHands);
   if (initializing || landmarker) return;
   if (typeof OffscreenCanvas === 'undefined') {
     workerCtx.postMessage({
@@ -156,10 +241,11 @@ async function initHandLandmarker(wasmBaseUrl?: string, modelAssetPath?: string)
     const resolvedModelPath = modelAssetPath || DEFAULT_HAND_MODEL_URL;
     cachedVision = vision;
     cachedModelAssetPath = resolvedModelPath;
+    const initNumHands = desiredNumHands;
 
     const initRes = await createHandLandmarkerWithFallback(
-      (delegate) => buildLandmarker(vision, resolvedModelPath, delegate),
-      { preferGpu: true }
+      (delegate) => buildLandmarker(vision, resolvedModelPath, delegate, initNumHands),
+      { preferGpu }
     );
 
     if (disposed) {
@@ -169,9 +255,10 @@ async function initHandLandmarker(wasmBaseUrl?: string, modelAssetPath?: string)
 
     landmarker = initRes.landmarker;
     activeDelegate = initRes.delegate;
+    activeNumHands = initNumHands;
     gestureEngine.reset();
     lastVideoTimestampMs = -1;
-    workerCtx.postMessage({ type: 'READY', delegate: activeDelegate });
+    workerCtx.postMessage({ type: 'READY', delegate: activeDelegate, numHands: activeNumHands });
   } catch (err) {
     disposeLandmarker(true);
     workerCtx.postMessage({
@@ -182,6 +269,10 @@ async function initHandLandmarker(wasmBaseUrl?: string, modelAssetPath?: string)
   } finally {
     initializing = false;
   }
+
+  if (!disposed && landmarker && desiredNumHands !== activeNumHands) {
+    void applyDesiredNumHands();
+  }
 }
 
 async function fallbackRuntimeGpuToCpu(): Promise<void> {
@@ -189,16 +280,18 @@ async function fallbackRuntimeGpuToCpu(): Promise<void> {
   recoveringToCpu = true;
   try {
     disposeLandmarker(false);
-    const created = await buildLandmarker(cachedVision, cachedModelAssetPath, 'CPU');
+    const targetNumHands = desiredNumHands;
+    const created = await buildLandmarker(cachedVision, cachedModelAssetPath, 'CPU', targetNumHands);
     if (disposed) {
       created.close();
       return;
     }
     landmarker = created;
     activeDelegate = 'CPU';
+    activeNumHands = targetNumHands;
     gestureEngine.reset();
     lastVideoTimestampMs = -1;
-    workerCtx.postMessage({ type: 'READY', delegate: 'CPU' });
+    workerCtx.postMessage({ type: 'READY', delegate: 'CPU', numHands: activeNumHands });
   } catch (err) {
     disposeLandmarker(true);
     workerCtx.postMessage({
@@ -217,13 +310,35 @@ workerCtx.onmessage = (ev: MessageEvent<HandWorkerInMessage>) => {
 
   switch (msg.type) {
     case 'INIT':
-      void initHandLandmarker(msg.wasmBaseUrl, msg.modelAssetPath);
+      void initHandLandmarker(
+        msg.wasmBaseUrl,
+        msg.modelAssetPath,
+        msg.numHands,
+        Boolean(msg.preferGpu)
+      );
+      break;
+
+    case 'CONFIGURE':
+      desiredNumHands = sanitizeNumHands(msg.numHands);
+      if (landmarker && !initializing && !recoveringToCpu) {
+        void applyDesiredNumHands();
+      }
       break;
 
     case 'FRAME': {
       const t0 = performance.now();
       try {
-        if (!landmarker || disposed || recoveringToCpu) return;
+        if (disposed) return;
+        if (!landmarker || recoveringToCpu || reconfiguring) {
+          // Never silently drop a frame without releasing main-thread cadenceGate.inFlight
+          const reason = recoveringToCpu
+            ? 'RECOVERING_CPU'
+            : reconfiguring
+              ? 'RECONFIGURING'
+              : 'NOT_READY';
+          workerCtx.postMessage({ type: 'DROPPED', reason });
+          return;
+        }
         const rawTs = Number.isFinite(msg.timestampMs) ? Math.round(msg.timestampMs) : Math.round(t0);
         const monoTs = Math.max(lastVideoTimestampMs + 1, rawTs);
         lastVideoTimestampMs = monoTs;
@@ -249,8 +364,15 @@ workerCtx.onmessage = (ev: MessageEvent<HandWorkerInMessage>) => {
           monoTs,
           frameMetaScratch
         );
-        const inferenceMs = Math.max(1, Math.round(performance.now() - t0));
-        workerCtx.postMessage({ type: 'RESULT', frame: gestureFrame, telemetry, inferenceMs });
+        const inferenceMs = Math.max(0.1, Number((performance.now() - t0).toFixed(1)));
+        const rejectedCount = gestureEngine.consumeRejectedCount();
+        workerCtx.postMessage({
+          type: 'RESULT',
+          frame: gestureFrame,
+          telemetry,
+          inferenceMs,
+          rejectedCount
+        });
       } catch (err) {
         if (activeDelegate === 'GPU' && cachedVision && !disposed) {
           // Silent runtime recovery from GPU delegate failure to CPU delegate
@@ -260,7 +382,8 @@ workerCtx.onmessage = (ev: MessageEvent<HandWorkerInMessage>) => {
             type: 'RESULT',
             frame: gestureFrame,
             telemetry,
-            inferenceMs: Math.max(1, Math.round(performance.now() - t0))
+            inferenceMs: Math.max(0.1, Number((performance.now() - t0).toFixed(1))),
+            rejectedCount: gestureEngine.consumeRejectedCount()
           });
           void fallbackRuntimeGpuToCpu();
         } else {

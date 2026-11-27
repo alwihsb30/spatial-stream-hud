@@ -525,7 +525,50 @@ export function buildSanitizedRuntimeSnapshot(
             ),
             fallbackReason: input.handControl.fallbackReason
               ? String(input.handControl.fallbackReason).slice(0, 96)
-              : null
+              : null,
+            ...(input.handControl.numHands !== undefined
+              ? { numHands: input.handControl.numHands === 2 ? (2 as const) : (1 as const) }
+              : {}),
+            ...(input.handControl.activeDelegate !== undefined
+              ? {
+                  activeDelegate:
+                    input.handControl.activeDelegate === 'GPU' ||
+                    input.handControl.activeDelegate === 'CPU'
+                      ? input.handControl.activeDelegate
+                      : null
+                }
+              : {}),
+            ...(input.handControl.perf
+              ? {
+                  perf: {
+                    activeDelegate:
+                      input.handControl.perf.activeDelegate === 'GPU' ||
+                      input.handControl.perf.activeDelegate === 'CPU'
+                        ? input.handControl.perf.activeDelegate
+                        : null,
+                    numHands:
+                      input.handControl.perf.numHands === 2 ? (2 as const) : (1 as const),
+                    inferenceMsP50: roundTo(
+                      Math.max(0, input.handControl.perf.inferenceMsP50),
+                      1
+                    ),
+                    inferenceMsP95: roundTo(
+                      Math.max(0, input.handControl.perf.inferenceMsP95),
+                      1
+                    ),
+                    workerHz: roundTo(Math.max(0, input.handControl.perf.workerHz), 1),
+                    rafDtP95: roundTo(Math.max(0, input.handControl.perf.rafDtP95), 1),
+                    rejectCount: Math.max(
+                      0,
+                      Math.round(
+                        Number.isFinite(input.handControl.perf.rejectCount)
+                          ? input.handControl.perf.rejectCount
+                          : 0
+                      )
+                    )
+                  }
+                }
+              : {})
           }
         }
       : {}),

@@ -308,11 +308,26 @@ describe('Alt+Shift+D handControl diagnostics and biometric privacy guard', () =
           enabled: true,
           status: 'TRACKING',
           fpsCap: 24,
-          resolution: '256x192',
+          resolution: '320x240',
           activeGesture: 'FIST',
           viewLocked: false,
           dwellProgress: 0,
           fallbackReason: null,
+          numHands: 2,
+          activeDelegate: 'CPU',
+          perf: {
+            activeDelegate: 'CPU',
+            numHands: 2,
+            inferenceMsP50: 32.12,
+            inferenceMsP95: 44.67,
+            workerHz: 18.42,
+            rafDtP95: 17.24,
+            rejectCount: 1,
+            ...({
+              skeletons: [[{ x: 0.2, y: 0.4 }]],
+              palmAnchor: { x: 0.5, y: 0.5 }
+            } as Record<string, unknown>)
+          },
           ...({
             palmAnchor: { x: 0.48, y: 0.52 },
             skeletons: [[{ x: 0.1, y: 0.2 }]]
@@ -324,13 +339,25 @@ describe('Alt+Shift+D handControl diagnostics and biometric privacy guard', () =
       enabled: true,
       status: 'TRACKING',
       fpsCap: 24,
-      resolution: '256x192',
+      resolution: '320x240',
       activeGesture: 'FIST',
       viewLocked: false,
       dwellProgress: 0,
-      fallbackReason: null
+      fallbackReason: null,
+      numHands: 2,
+      activeDelegate: 'CPU',
+      perf: {
+        activeDelegate: 'CPU',
+        numHands: 2,
+        inferenceMsP50: 32.1,
+        inferenceMsP95: 44.7,
+        workerHz: 18.4,
+        rafDtP95: 17.2,
+        rejectCount: 1
+      }
     });
     expect(JSON.stringify(highFpsSnap)).not.toContain('palmAnchor');
+    expect(JSON.stringify(highFpsSnap)).not.toContain('skeletons');
 
     const scrubbed = sanitizeSnapshotData({
       handControl: snap.handControl,
