@@ -18,6 +18,7 @@ import {
   HOLOGRAM_POOL_OVERDRIVE,
   HologramParticleSystem
 } from '../gl/HologramParticleSystem';
+import { HOLOGRAM_PARTICLE_FRAG, HOLOGRAM_PARTICLE_VERT } from '../gl/hologram-shaders';
 import {
   buildInteractiveSandboxReply,
   HologramDirectiveStreamExtractor,
@@ -426,5 +427,46 @@ describe('morph_hologram tool validation, local AI fallback, GPU pool lifecycle 
     });
 
     sys.dispose();
+  });
+});
+
+describe('hologram GLSL shader NaN & portability guards', () => {
+  it('guards morphBell against float32 sin(pi) < 0 and pow(0, y) NaN in vertex shader', () => {
+    expect(HOLOGRAM_PARTICLE_VERT).toContain('max(0.0, sin(easeT * 3.14159265))');
+    expect(HOLOGRAM_PARTICLE_VERT).toMatch(/morphBell\s*>\s*1e-5\s*\?\s*pow\(morphBell,\s*1\.15\)\s*:\s*0\.0/);
+    expect(HOLOGRAM_PARTICLE_VERT).not.toMatch(/pow\(\s*sin\s*\(/);
+    expect(HOLOGRAM_PARTICLE_VERT).not.toMatch(/float\s+bellSharp\s*=\s*pow\(\s*morphBell\s*,/);
+
+    // Verify float32 sin(pi) behavior that caused settled vertex NaN unguarded
+    const pi32 = Math.fround(3.14159265);
+    expect(Math.sin(pi32)).toBeLessThan(0);
+    expect(Number.isNaN(Math.pow(Math.sin(pi32), 1.15))).toBe(true);
+
+    const evalGuardedBell = (easeT: number): number => {
+      const arg = Math.fround(Math.fround(easeT) * pi32);
+      const morphBell = Math.max(0, Math.fround(Math.sin(arg)));
+      return morphBell > 1e-5 ? Math.pow(morphBell, 1.15) : 0;
+    };
+
+    expect(evalGuardedBell(0)).toBe(0);
+    expect(evalGuardedBell(1)).toBe(0);
+    expect(evalGuardedBell(0.5)).toBeCloseTo(1, 5);
+  });
+
+  it('uses monotonic smoothstep bounds, guarded pow, and legible gl_PointSize clamps in shaders', () => {
+    expect(HOLOGRAM_PARTICLE_FRAG).toContain('smoothstep(0.0, 0.5, dist)');
+    expect(HOLOGRAM_PARTICLE_FRAG).toContain('smoothstep(0.0, 0.22, dist)');
+    expect(HOLOGRAM_PARTICLE_FRAG).not.toMatch(/smoothstep\(\s*0\.5\s*,\s*0\.0\s*,/);
+    expect(HOLOGRAM_PARTICLE_FRAG).not.toMatch(/smoothstep\(\s*0\.22\s*,\s*0\.0\s*,/);
+    expect(HOLOGRAM_PARTICLE_FRAG).toMatch(/edgeMask\s*>\s*1e-5\s*\?\s*pow\(edgeMask,\s*2\.05\)\s*:\s*0\.0/);
+
+    const clampMatch = HOLOGRAM_PARTICLE_VERT.match(
+      /gl_PointSize\s*=\s*clamp\([^;\n]+,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\);/
+    );
+    expect(clampMatch).not.toBeNull();
+    const minPx = Number(clampMatch![1]);
+    const maxPx = Number(clampMatch![2]);
+    expect(minPx).toBeGreaterThanOrEqual(1.5);
+    expect(maxPx).toBeLessThanOrEqual(8.0);
   });
 });
