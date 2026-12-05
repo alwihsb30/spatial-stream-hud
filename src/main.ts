@@ -4,6 +4,20 @@ import './styles/hud-components.css';
 
 import { NeuralCoreScene } from './gl/NeuralCoreScene';
 import { audioEngine } from './services/audio-engine';
+import {
+  buildDemoChunks,
+  DEMO_ARTIFACT_MANIFEST_JSON,
+  DEMO_ARTIFACT_PATCH_TS,
+  DEMO_COGNITION_TEXT,
+  DEMO_DIRECTIVE,
+  DEMO_MEMORY_RECAP_SUMMARY,
+  DEMO_SPEECH,
+  DEMO_THOUGHT_SIGNATURE,
+  DEMO_TOOL_STEPS,
+  DEMO_UPLINK_RX_PAYLOAD,
+  DEMO_UPLINK_TX_PAYLOAD,
+  StreamChunkStep
+} from './services/demo-script';
 import { OpticalLinkController, serializeStagedMedia } from './services/optical-link';
 import {
   buildGeminiContents,
@@ -31,6 +45,7 @@ import {
   ThemeId,
   ThinkingLevel,
   TurnRecord,
+  WiretapPacket,
   WorkerInMessage,
   WorkerOutMessage
 } from './types/protocol';
@@ -54,6 +69,7 @@ const API_KEY_STORAGE = 'aegis_mk85_api_key';
 const THEME_STORAGE = 'aegis_mk85_theme';
 const GFX_STORAGE = 'aegis_mk85_gfx';
 const KERNEL_STORAGE = 'aegis_mk85_cfg_v3';
+const DEFAULT_CMD_STATUS_HINT = 'CLICK ORBITAL NODES • DRAG/HOLD CORE • SPACE PING • RMB RADIAL';
 
 interface SlashCommandDef {
   cmd: string;
@@ -120,6 +136,7 @@ class AegisApp {
   private gatedSpeechFlush = false;
   private presentationActive = false;
   private demoActive = false;
+  private demoRunId = 0;
   private demoTimers: number[] = [];
 
   private directorStatusBar = document.getElementById('director-status-bar')!;
@@ -432,10 +449,13 @@ class AegisApp {
         );
       },
       onReturnToCoreView: () => {
-        this.clearDemoTimers();
-        this.demoActive = false;
-        this.presentationActive = false;
-        this.corePulse.clear();
+        if (this.demoActive) {
+          this.stopDemo({ returnDirector: false });
+        } else {
+          this.clearDemoTimers();
+          this.presentationActive = false;
+          this.corePulse.clear();
+        }
         this.director.reengageAutoDirector();
         this.syncPodTelemetryUI();
       },
@@ -695,6 +715,9 @@ class AegisApp {
         this.presentationActive = false;
         if (this.demoActive) {
           this.demoActive = false;
+          if (this.cmdStatusLeft.textContent?.startsWith('DEMO //')) {
+            this.cmdStatusLeft.textContent = DEFAULT_CMD_STATUS_HINT;
+          }
         }
         if (!this.activeRequestId && (this.state === 'SYNTHESIS_STREAM' || this.state === 'COGNITION_STREAM')) {
           this.setState('STANDBY');
@@ -710,7 +733,12 @@ class AegisApp {
         !audioEngine.hasPendingOrActiveSpeech()
       ) {
         this.presentationActive = false;
-        this.demoActive = false;
+        if (this.demoActive) {
+          this.demoActive = false;
+          if (this.cmdStatusLeft.textContent?.startsWith('DEMO //')) {
+            this.cmdStatusLeft.textContent = DEFAULT_CMD_STATUS_HINT;
+          }
+        }
         if (this.state === 'SYNTHESIS_STREAM' || this.state === 'COGNITION_STREAM') {
           this.setState('STANDBY');
         }
@@ -1037,7 +1065,11 @@ class AegisApp {
       e.stopPropagation();
       audioEngine.unlock();
       audioEngine.playClickPulse();
-      this.director.skipToCoreSpeak();
+      if (this.demoActive) {
+        this.skipDemoToCoreSpeak();
+      } else {
+        this.director.skipToCoreSpeak();
+      }
     });
 
     const audioBtn = document.getElementById('btn-audio-mute')!;
@@ -1079,7 +1111,7 @@ class AegisApp {
       if (e.key !== 'Escape') return;
       if (this.visorFx.isColdBootRunning()) {
         this.visorFx.skipColdBoot();
-      } else if (this.activeRequestId) {
+      } else if (this.activeRequestId || this.demoActive || this.presentationActive) {
         this.abortActiveStream();
       } else if (this.wings.isRadialOpen()) {
         this.wings.closeRadial();
@@ -1429,6 +1461,180 @@ class AegisApp {
       window.clearTimeout(id);
     }
     this.demoTimers = [];
+  }
+
+  private stopDemo(opts: { returnDirector?: boolean; nextState?: SystemState } = {}): void {
+    this.demoRunId += 1;
+    this.clearDemoTimers();
+    this.demoActive = false;
+    this.readout.abortIncrementalStreams();
+    kineticText.abortAllStreams();
+    audioEngine.cancelSpeech();
+    this.speechGateOpen = false;
+    this.gatedTtsBuffer = '';
+    this.gatedSpeechFlush = false;
+    this.corePulse.clear();
+    this.core3D.setTokenVelocity(0);
+    this.visorFx.setNodeStatus('COGNITION', { cognitionActive: false });
+    this.visorFx.setNodeStatus('AGENT_OPS', { toolActive: false });
+    if (this.cmdStatusLeft.textContent?.startsWith('DEMO //')) {
+      this.cmdStatusLeft.textContent = DEFAULT_CMD_STATUS_HINT;
+    }
+    if (!this.activeRequestId) {
+      this.presentationActive = false;
+      if (opts.returnDirector ?? true) {
+        this.director.returnToIdle();
+      }
+      if (opts.nextState) {
+        this.setState(opts.nextState);
+      } else if (this.state !== 'VAULT_LOCKED') {
+        this.setState('STANDBY');
+      }
+    }
+  }
+
+  private sleepDemo(ms: number, runId: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      if (!this.demoActive || runId !== this.demoRunId) {
+        resolve(false);
+        return;
+      }
+      const id = window.setTimeout(() => {
+        this.demoTimers = this.demoTimers.filter((t) => t !== id);
+        resolve(this.demoActive && runId === this.demoRunId);
+      }, Math.max(0, ms));
+      this.demoTimers.push(id);
+    });
+  }
+
+  private syncDemoMetrics(tokPerSec: number, velocityTokPerSec = tokPerSec): void {
+    this.currentTokPerSec = tokPerSec;
+    this.core3D.setTokenVelocity(velocityTokPerSec);
+    this.wings.updateTelemetry({
+      status: this.liveHttpStatus,
+      ttfbMs: this.liveTtfbMs,
+      tokPerSec: this.currentTokPerSec,
+      promptTokens: this.livePromptTokens,
+      thoughtsTokens: this.liveThoughtsTokens,
+      outputTokens: this.liveOutputTokens,
+      protocolUsed: 'LVL:HIGH'
+    });
+    const diag = this.core3D.getDiagnostics();
+    this.readout.updatePodTelemetry({
+      httpStatus: this.liveHttpStatus,
+      ttfbMs: this.liveTtfbMs,
+      tokPerSec: this.currentTokPerSec,
+      promptTokens: this.livePromptTokens,
+      thoughtsTokens: this.liveThoughtsTokens,
+      outputTokens: this.liveOutputTokens,
+      exposure: diag.exposure,
+      bloomThreshold: diag.bloomThreshold
+    });
+  }
+
+  private switchDemoPod(
+    target: OrbitalNodeId,
+    zone: PodZone,
+    fromNode: OrbitalNodeId | 'CORE' = 'CORE',
+    variant: 'cognition' | 'tool' | 'compile' | 'accent' = 'accent'
+  ): void {
+    this.visorFx.spawnOrbitalPulse(fromNode, target, variant);
+    this.core3D.launchSignalPulse(fromNode, target, variant);
+    audioEngine.playSignalTransit(
+      this.visorFx.getNodePanX(fromNode),
+      this.visorFx.getNodePanX(target),
+      this.director.getGearState() === 'STATE_B'
+    );
+    this.director.promoteImmediateSatellite(target, zone);
+  }
+
+  private async streamDemoChunks(
+    runId: number,
+    steps: StreamChunkStep[],
+    onChunk: (chunk: string, index: number, total: number) => void
+  ): Promise<boolean> {
+    for (let i = 0; i < steps.length; i++) {
+      if (!this.demoActive || runId !== this.demoRunId) return false;
+      const step = steps[i];
+      onChunk(step.chunk, i, steps.length);
+      if (!(await this.sleepDemo(step.delayMs, runId))) return false;
+    }
+    return this.demoActive && runId === this.demoRunId;
+  }
+
+  private skipDemoToCoreSpeak(): void {
+    if (!this.demoActive) return;
+    this.demoRunId += 1;
+    this.clearDemoTimers();
+    this.readout.abortIncrementalStreams();
+    kineticText.abortAllStreams();
+
+    this.liveHttpStatus = 200;
+    this.liveTtfbMs = 118;
+    this.liveLastDeltaMs = 11;
+    this.livePromptTokens = 512;
+    this.liveThoughtsTokens = 386;
+    this.liveOutputTokens = 318;
+    this.activeThoughtAccum = DEMO_COGNITION_TEXT;
+    this.setLiveSignature(DEMO_THOUGHT_SIGNATURE);
+    this.readout.updateSignatureMatrix(DEMO_THOUGHT_SIGNATURE, 386);
+    this.readout.finalizeCognition(DEMO_COGNITION_TEXT, false);
+    this.visorFx.setNodeStatus('COGNITION', {
+      status: 'LOCKED',
+      detail: '386 TOK · TRACED',
+      cognitionActive: false
+    });
+    this.visorFx.setNodeStatus('AGENT_OPS', {
+      status: '4 OPS',
+      detail: 'STAGED_READY · 0 DROPS',
+      toolActive: false
+    });
+
+    if (this.readout.getActiveTurnArtifacts().length === 0) {
+      const now = Date.now();
+      this.readout.stageArtifact({
+        id: `art_demo_patch_${now}`,
+        title: 'relay-containment-patch.ts',
+        kind: 'CODE',
+        language: 'typescript',
+        content: DEMO_ARTIFACT_PATCH_TS,
+        renderedHtml: renderArtifactSafe('CODE', 'typescript', DEMO_ARTIFACT_PATCH_TS),
+        lines: DEMO_ARTIFACT_PATCH_TS.split('\n').length,
+        bytes: new TextEncoder().encode(DEMO_ARTIFACT_PATCH_TS).length,
+        createdAt: now
+      });
+      this.readout.stageArtifact(
+        {
+          id: `art_demo_manifest_${now}`,
+          title: 'relay-patch-manifest.json',
+          kind: 'CONFIG',
+          language: 'json',
+          content: DEMO_ARTIFACT_MANIFEST_JSON,
+          renderedHtml: renderArtifactSafe('CONFIG', 'json', DEMO_ARTIFACT_MANIFEST_JSON),
+          lines: DEMO_ARTIFACT_MANIFEST_JSON.split('\n').length,
+          bytes: new TextEncoder().encode(DEMO_ARTIFACT_MANIFEST_JSON).length,
+          createdAt: now
+        },
+        { select: false }
+      );
+    }
+
+    this.setMoodState('RESOLUTE', 'WIRE_LOCKED');
+    this.syncDemoMetrics(68.4, 0);
+
+    this.activeAnswerAccum = DEMO_SPEECH;
+    this.corePulse.feedStreamText(DEMO_SPEECH, true);
+    this.gatedTtsBuffer = DEMO_SPEECH;
+    this.gatedSpeechFlush = true;
+
+    this.director.returnToIdle();
+    this.director.enqueueCoreSpeak(() => {
+      if (!this.demoActive) return;
+      this.syncDemoMetrics(68.4, 0);
+      audioEngine.prepareVocalTurn(DEMO_SPEECH, 'en-US');
+      this.openSpeechAndCoreGate();
+    });
+    this.director.skipToCoreSpeak();
   }
 
   private async jumpToVaultMatch(sessionId: string, seq: number): Promise<void> {
@@ -1818,6 +2024,9 @@ class AegisApp {
   }
 
   private async spawnNewSession(title?: string): Promise<void> {
+    if (this.demoActive) {
+      this.stopDemo({ returnDirector: true });
+    }
     kineticText.abortAllStreams();
     this.resetTurnAndSatelliteFaults();
     this.visorFx.setNodeStatus('ARTIFACT_BAY', {
@@ -1832,6 +2041,9 @@ class AegisApp {
   }
 
   private async purgeActiveSession(): Promise<void> {
+    if (this.demoActive) {
+      this.stopDemo({ returnDirector: true });
+    }
     kineticText.abortAllStreams();
     this.resetTurnAndSatelliteFaults();
     this.visorFx.setNodeStatus('ARTIFACT_BAY', {
@@ -1881,6 +2093,10 @@ class AegisApp {
     document.getElementById('btn-voice-in')?.classList.remove('is-voice-error');
 
     const rawText = this.commandInput.value.trim();
+    const hasPayload = Boolean(rawText || this.stagedMedia.length > 0);
+    if (hasPayload && (this.demoActive || this.presentationActive)) {
+      this.stopDemo({ returnDirector: true });
+    }
 
     if (rawText.startsWith('/')) {
       this.commandInput.value = '';
@@ -2037,22 +2253,16 @@ class AegisApp {
   }
 
   private abortActiveStream(): void {
-    this.clearDemoTimers();
-    this.demoActive = false;
-    this.presentationActive = false;
-    if (!this.activeRequestId) {
-      audioEngine.cancelSpeech();
-      this.corePulse.clear();
-      this.director.returnToIdle();
-      this.setState('STANDBY');
+    const hasLiveRequest = Boolean(this.activeRequestId);
+    this.stopDemo({
+      returnDirector: true,
+      nextState: hasLiveRequest ? undefined : 'STANDBY'
+    });
+    if (!hasLiveRequest || !this.activeRequestId) {
+      this.visorFx.setNodeStatus('COGNITION', { status: 'ABORTED', cognitionActive: false });
       return;
     }
-    audioEngine.cancelSpeech();
-    kineticText.abortAllStreams();
-    this.speechGateOpen = false;
-    this.gatedTtsBuffer = '';
-    this.gatedSpeechFlush = false;
-    this.corePulse.clear();
+    this.presentationActive = false;
     this.director.returnToIdle();
     this.worker.postMessage({
       type: 'ABORT_STREAM',
@@ -2715,10 +2925,7 @@ class AegisApp {
   }
 
   private startDynamicDemo(): void {
-    this.clearDemoTimers();
-    kineticText.abortAllStreams();
-    audioEngine.unlock();
-    audioEngine.cancelSpeech();
+    this.stopDemo({ returnDirector: false });
     this.readout.closePod();
     this.resetTurnAndSatelliteFaults();
     this.readout.resetTurnAgentAndArtifacts();
@@ -2726,6 +2933,7 @@ class AegisApp {
       this.setState('STANDBY');
     }
 
+    const runId = ++this.demoRunId;
     this.demoActive = true;
     this.presentationActive = true;
     this.phaseLockPlayed = false;
@@ -2744,285 +2952,468 @@ class AegisApp {
     this.liveThoughtsTokens = 0;
     this.liveOutputTokens = 0;
     this.currentTokPerSec = 0;
+
     this.corePulse.resetForNewTurn();
     this.director.resetForNewTurn();
-    this.setMoodState('ANALYTICAL', 'EVENT_SIM_INIT');
-    this.setState('UPLINK_WAIT');
+    this.wings.resetTickerForStream();
+    this.readout.setCognitionRawMode(true);
+    this.readout.setArtifactRawMode(true);
 
-    // Gently revolve 3D Core so satellites sweep across front & occluded back hemispheres
+    const nextSeq = (this.activeTurns[this.activeTurns.length - 1]?.seq ?? 0) + 1;
+    this.readout.beginLiveTurn(nextSeq, DEMO_DIRECTIVE);
+    this.cmdStatusLeft.textContent = `DEMO // ${DEMO_DIRECTIVE}`;
+
+    this.visorFx.setNodeStatus('COGNITION', {
+      status: 'ARMED',
+      detail: 'AWAITING STREAM',
+      cognitionActive: false
+    });
+    this.visorFx.setNodeStatus('AGENT_OPS', {
+      status: 'ARMED',
+      detail: '4 TOOLS QUEUED',
+      toolActive: false
+    });
+    this.visorFx.setNodeStatus('ARTIFACT_BAY', {
+      status: 'EMPTY',
+      detail: '0 STAGED',
+      artifactReady: false
+    });
+    this.visorFx.setNodeStatus('TELEMETRY', {
+      status: 'UPLINK',
+      detail: 'SECTOR_04 HANDSHAKE'
+    });
+    this.visorFx.setArtifactQuickVisible(false);
+
+    this.setMoodState('ANALYTICAL', 'SECTOR_04_AUDIT');
+    this.setState('UPLINK_WAIT');
+    this.syncDemoMetrics(0);
+
+    // Gently revolve 3D Core so satellites sweep smoothly across depth planes
     this.core3D.nudgeOrbit(0.68, 0.14);
 
-    const scheduleDemo = (ms: number, fn: () => void) => {
-      const id = window.setTimeout(() => {
-        if (!this.demoActive) return;
-        fn();
-      }, ms);
-      this.demoTimers.push(id);
+    void this.runDemoSequence(runId);
+  }
+
+  private async runDemoSequence(runId: number): Promise<void> {
+    let pktSeq = 0;
+    const makePacket = (
+      dir: WiretapPacket['dir'],
+      kind: WiretapPacket['kind'],
+      summary: string,
+      rawLine: string,
+      payload: unknown,
+      deltaMs: number
+    ): WiretapPacket => {
+      const rawJson = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2);
+      return {
+        id: ++pktSeq,
+        dir,
+        kind,
+        summary,
+        rawLine,
+        rawJson,
+        bytes: new TextEncoder().encode(rawJson).length,
+        deltaMs,
+        ts: Date.now()
+      };
     };
 
-    const demoSig =
-      'CiQBEv8DAg0r9vH7qM2pLmZ4wX8nBc2R7tY5kQpW1vZ3xH8jN6mF4sD2cL9gT1qV7rW0pY3kM5nB8xZ2fC4vQ6jH1lP9sD3tY7wR5eK2nM8bV4xC0zQ7uW5eR9tY1iO3pA6sD8fG0hJ2kL4qW6eR8tY0uI2oP4=';
-
-    const thoughtChunks = [
-      '**INTENT_DECOMPOSITION**\nEvaluating live spatial camera target in Core world-space coordinates across inclined Keplerian ring anchors (radius 2.08..2.34). ',
-      'Verifying Z-depth sorting and Core spherical occlusion mask so back-hemisphere nodes attenuate naturally.\n\n',
-      '**CONTEXT_&_CONSTRAINTS**\nScanning IndexedDB vault turn vectors and preserving append-only kinetic buffer so cursor never resets mid-stream. ',
-      'Audio soundscape locked to Tactical Clean Precision sub-drone + stereo-panned telemetry pips.\n\n',
-      '**SYSTEM_VERIFICATION**\nTool pipeline armed: dispatching 360deg sonar sweep & staging TypeScript Fresnel projection module into ARTIFACT_BAY before voice synthesis.\n\n',
-      '**SYNTHESIS_PLAN**\nOnce final response lands in Synthesis Buffer, transition seamlessly from State A exploratory pace to State B 2.05x verification drain, then fire Phase-Lock.'
-    ];
-
-    const sampleCode = [
-      'export function computeDepthOcclusion(camDist: number, coreDist: number, radiusPx: number): number {',
-      '  if (camDist <= coreDist + 0.12) return 0;',
-      '  const radial = Math.max(0, Math.min(1, 1 - radiusPx / 120));',
-      '  return Math.min(1, Math.max(radial, (camDist - coreDist) / 2.2));',
-      '}',
-      'export function computeFresnelRim(normalDotView: number, vocalPulse: number): number {',
-      '  const fresnel = Math.pow(1 - Math.min(1, Math.max(0, normalDotView)), 2.8);',
-      '  return Math.min(1, fresnel * (0.65 + vocalPulse * 0.55));',
-      '}'
-    ].join('\n');
-
-    const demoSpeech =
-      'Misi selesai! Orbit 3D sejati, gerbang percepatan dua gigi, dan konsol kendali taktis kini aktif sepenuhnya.';
-
-    const demoCallId = `call_demo_${Date.now()}`;
-
-    // Event 1 (t=50ms): STREAM_OPEN -> Full TELEMETRY Pod snap-zoom in Safe Zone 1
-    scheduleDemo(50, () => {
-      this.liveHttpStatus = 200;
-      this.liveTtfbMs = 114;
-      this.wings.updateTelemetry({ status: 200, ttfbMs: 114, protocolUsed: 'LVL:HIGH' });
-      const initPkt: import('./types/protocol').WiretapPacket = {
-        id: 1,
-        dir: 'RX',
-        kind: 'REQ',
-        summary: 'HTTP/2 200 SSE UPLINK ESTABLISHED',
-        rawLine: 'HTTP/2 200 content-type: text/event-stream; x-goog-model: gemini-3.1-flash-lite',
-        rawJson: JSON.stringify(
-          {
-            uplink: 'generativelanguage.googleapis.com/v1beta/models:streamGenerateContent',
-            status: 200,
-            ttfbMs: 114,
-            thinkingLevel: 'HIGH',
-            reactorMode: 'SOLID_OBSIDIAN_PLASMA_V4.7',
-            particles: 11500
-          },
-          null,
-          2
-        ),
-        bytes: 248,
-        deltaMs: 114,
-        ts: Date.now()
-      };
-      this.wings.pushWiretapPacket(initPkt);
-      this.readout.pushPodWiretapPreview(initPkt);
-      this.director.enqueueSatellite(
-        'TELEMETRY',
-        initPkt.rawJson,
-        () => {
-          this.visorFx.spawnOrbitalPulse('CORE', 'TELEMETRY', 'accent');
-        },
-        0.75,
-        'telemetry'
+    const pushPacket = (pkt: WiretapPacket) => {
+      this.wings.pushWiretapPacket(pkt);
+      this.readout.pushPodWiretapPreview(pkt, { skipJsonReplace: true });
+      const sigPart = this.liveSigPreview
+        ? ` │ SIG:${this.liveSigPreview} │ ${this.liveSigBytes}B`
+        : '';
+      this.visorFx.pushWireTickerFrame(
+        `${pkt.dir}#${String(pkt.id).padStart(2, '0')} Δ${pkt.deltaMs}ms ${pkt.bytes}B${sigPart}`
       );
+      this.readout.pushScopeImpulse(pkt.bytes, pkt.kind === 'THOUGHT');
+    };
+
+    // ACT 1 — 05 // TELEMETRY Uplink (~2.7s)
+    this.switchDemoPod('TELEMETRY', 'right-upper', 'CORE', 'accent');
+
+    const txUplinkPkt = makePacket(
+      'TX',
+      'REQ',
+      'POST /streamGenerateContent (relay-sector-04)',
+      'POST /v1beta/models/gemini-3.1-flash-lite:streamGenerateContent?alt=sse',
+      DEMO_UPLINK_TX_PAYLOAD,
+      0
+    );
+    pushPacket(txUplinkPkt);
+
+    this.readout.beginTelemetryJsonStream(
+      `// DIRECTIVE: ${DEMO_DIRECTIVE}\n// TX#01 POST /v1beta/models/gemini-3.1-flash-lite:streamGenerateContent\n`
+    );
+
+    const txSteps = buildDemoChunks(txUplinkPkt.rawJson, { targetTotalMs: 1100 });
+    const txOk = await this.streamDemoChunks(runId, txSteps, (chunk, idx, total) => {
+      this.readout.appendTelemetryJsonChunk(chunk);
+      const frac = (idx + 1) / Math.max(1, total);
+      const tps = Number((22.0 + frac * 29.4).toFixed(1));
+      this.syncDemoMetrics(tps);
+      if (idx % 3 === 0) {
+        audioEngine.playDataStreamTick(this.visorFx.getNodePanX('TELEMETRY'), false, 'telemetry');
+      }
+    });
+    if (!txOk) return;
+
+    this.liveHttpStatus = 200;
+    this.liveTtfbMs = 118;
+    this.liveLastDeltaMs = 14;
+    const rxUplinkPkt = makePacket(
+      'RX',
+      'REQ',
+      'HTTP/2 200 SSE ESTABLISHED (TTFB 118ms)',
+      'HTTP/2 200 content-type: text/event-stream; x-goog-model: gemini-3.1-flash-lite',
+      DEMO_UPLINK_RX_PAYLOAD,
+      118
+    );
+    pushPacket(rxUplinkPkt);
+
+    this.readout.appendTelemetryJsonChunk(
+      '\n\n// RX#02 HTTP/2 200 SSE ESTABLISHED (TTFB 118ms)\n'
+    );
+    const rxSteps = buildDemoChunks(rxUplinkPkt.rawJson, { targetTotalMs: 1300 });
+    const rxOk = await this.streamDemoChunks(runId, rxSteps, (chunk, idx, total) => {
+      this.readout.appendTelemetryJsonChunk(chunk);
+      const frac = (idx + 1) / Math.max(1, total);
+      const tps = Number((51.4 + frac * 8.4 + Math.sin(idx * 0.6) * 1.6).toFixed(1));
+      this.syncDemoMetrics(tps);
+      if (idx % 3 === 0) {
+        audioEngine.playDataStreamTick(this.visorFx.getNodePanX('TELEMETRY'), false, 'telemetry');
+      }
+    });
+    if (!rxOk) return;
+
+    this.readout.finishTelemetryJsonStream();
+    if (!(await this.sleepDemo(320, runId))) return;
+
+    // ACT 2 — 01 // COGNITION (~5.9s)
+    this.switchDemoPod('COGNITION', 'left-upper', 'TELEMETRY', 'cognition');
+    this.setState('COGNITION_STREAM');
+    this.setMoodState('ANALYTICAL', 'PHASE_DRIFT_AUDIT');
+    this.setLiveSignature(DEMO_THOUGHT_SIGNATURE);
+    this.readout.updateSignatureMatrix(DEMO_THOUGHT_SIGNATURE, 386);
+    this.readout.setCognitionRawMode(true);
+    this.readout.setDemoThoughtStreaming(true);
+
+    this.visorFx.setNodeStatus('COGNITION', {
+      status: 'STREAMING',
+      detail: 'PHASE SKEW +14.8ms',
+      cognitionActive: true
     });
 
-    // Event 2 (t=620ms): Real IndexedDB vault scan -> Full MEMORY Pod in opposite Safe Zone 2
-    scheduleDemo(620, () => {
-      void searchVaultMemory('', 3).then((res) => {
-        if (!this.demoActive) return;
-        const latestMatch = res.matches[0];
-        const rawMatchJson = JSON.stringify(
-          latestMatch
-            ? {
-                vaultUri: 'idb://aegis_mk85_vault/turns',
-                sessionsIndexed: res.totalSessions,
-                turnsIndexed: res.totalTurns,
-                topMatch: {
-                  ses: latestMatch.sessionId,
-                  seq: latestMatch.seq,
-                  score: latestMatch.score,
-                  excerpt: latestMatch.modelExcerpt.slice(0, 120)
-                }
-              }
-            : {
-                vaultUri: 'idb://aegis_mk85_vault/turns',
-                activeSession: this.activeSessionId || 'init_vault',
-                sessionsIndexed: res.totalSessions,
-                turnsIndexed: res.totalTurns,
-                status: 'ZERO_DRIFT_CONTEXT_LOCKED'
-              },
-          null,
-          2
-        );
-        this.visorFx.setNodeStatus('MEMORY', {
-          status: `${res.totalTurns}T/${res.totalSessions}S`,
-          detail: `${res.matches.length} CONTEXT HITS`
+    const cogSteps = buildDemoChunks(DEMO_COGNITION_TEXT, { targetTotalMs: 5350 });
+    const cogOk = await this.streamDemoChunks(runId, cogSteps, (chunk, idx, total) => {
+      this.activeThoughtAccum += chunk;
+      this.readout.updateLiveThought(this.activeThoughtAccum, chunk);
+      this.director.touchActiveSatellite('COGNITION');
+      const frac = (idx + 1) / Math.max(1, total);
+      this.liveThoughtsTokens = Math.min(386, Math.max(14, Math.round(frac * 386)));
+      const tps = Number(
+        (63.4 + Math.sin(idx * 0.45) * 8.2 + Math.cos(idx * 0.21) * 2.4).toFixed(1)
+      );
+      this.syncDemoMetrics(tps);
+      if (idx === Math.floor(total * 0.36)) {
+        this.visorFx.setNodeStatus('COGNITION', {
+          status: 'STREAMING',
+          detail: 'REJECT HARD RESET',
+          cognitionActive: true
         });
-        this.director.enqueueSatellite(
-          'MEMORY',
-          `// LIVE INDEXEDDB VAULT SCAN COMPLETE\n${rawMatchJson}`,
-          () => {
-            this.visorFx.spawnOrbitalPulse('CORE', 'MEMORY', 'accent');
-          },
-          0.75,
-          'telemetry'
-        );
-      });
+      } else if (idx === Math.floor(total * 0.7)) {
+        this.visorFx.setNodeStatus('COGNITION', {
+          status: 'STREAMING',
+          detail: 'STAGING 4-TOOL CHAIN',
+          cognitionActive: true
+        });
+      }
+      if (idx % 3 === 0) {
+        this.readout.pushScopeImpulse(48 + chunk.length * 4, true);
+        audioEngine.playDataStreamTick(this.visorFx.getNodePanX('COGNITION'), false, 'prose');
+      }
     });
+    if (!cogOk) return;
 
-    // Event 3 (t=1250ms): Live multi-stage streaming Full COGNITION Pod in opposite Safe Zone 3
-    scheduleDemo(1250, () => {
-      this.setState('COGNITION_STREAM');
-      this.setLiveSignature(demoSig);
-      this.readout.updateSignatureMatrix(demoSig, 412);
-      this.currentTokPerSec = 172.0;
-      this.core3D.setTokenVelocity(172.0);
+    this.readout.setDemoThoughtStreaming(false);
+    this.liveThoughtsTokens = 386;
+    this.syncDemoMetrics(67.8);
+    this.visorFx.setNodeStatus('COGNITION', {
+      status: 'TRACE READY',
+      detail: '386 TOK · PATCH PLAN',
+      cognitionActive: true
     });
+    if (!(await this.sleepDemo(550, runId))) return;
 
-    thoughtChunks.forEach((chunk, idx) => {
-      scheduleDemo(1280 + idx * 240, () => {
-        this.activeThoughtAccum += chunk;
-        this.liveThoughtsTokens = Math.round(this.activeThoughtAccum.length / 4);
-        this.readout.updateLiveThought(this.activeThoughtAccum);
-      });
-    });
+    // ACT 3 — 02 // AGENT_OPS + Wiretap [TAP] (~7.5s)
+    this.switchDemoPod('AGENT_OPS', 'right-upper', 'COGNITION', 'tool');
+    this.setMoodState('TACTICAL_ALERT', 'BUFFER_ISOLATION');
+    this.visorFx.triggerSonarPing();
 
-    // Event 4 (t=2950ms): Autonomous Tool Call -> Full AGENT_OPS Pod in opposite Safe Zone 4
-    scheduleDemo(2950, () => {
-      this.setMoodState('TACTICAL_ALERT', 'SONAR_LOCK');
-      this.visorFx.triggerSonarPing();
-      this.readout.startAgentStep({
-        id: demoCallId,
-        step: 1,
-        toolName: 'execute_visor_command',
-        args: {
-          action: 'trigger_sonar_ping',
-          mood: 'TACTICAL_ALERT',
-          verifyDepthOcclusion: true
-        },
-        status: 'RUNNING',
-        durationMs: 0,
-        bytes: 184
-      });
-      this.readout.finishAgentStep(
-        demoCallId,
-        {
-          executed: true,
-          sonarSweep: '360deg',
-          moodHarmonicsUnified: true,
-          solidCoreDepthWrite: true
-        },
-        14,
-        false
-      );
+    for (const tool of DEMO_TOOL_STEPS) {
+      if (!this.demoActive || runId !== this.demoRunId) return;
+
+      const callId = `call_demo_${runId}_${tool.step}_${tool.idSuffix}`;
       this.visorFx.setNodeStatus('AGENT_OPS', {
-        status: 'STEP 1',
-        detail: 'execute_visor_command()',
+        status: `STEP ${tool.step}/${DEMO_TOOL_STEPS.length}`,
+        detail: `${tool.toolName}()`,
         toolActive: true
       });
-      this.director.enqueueSatellite(
-        'AGENT_OPS',
-        `STEP 1 // execute_visor_command -> 14ms DONE`,
-        () => {
-          this.visorFx.spawnOrbitalPulse('CORE', 'AGENT_OPS', 'tool');
-        },
-        0.8,
-        'telemetry'
+      this.visorFx.spawnOrbitalPulse('CORE', 'AGENT_OPS', 'tool');
+      this.core3D.launchSignalPulse('CORE', 'AGENT_OPS', 'tool');
+
+      const txCallPayload = {
+        functionCall: {
+          id: callId,
+          step: tool.step,
+          name: tool.toolName,
+          args: tool.args
+        }
+      };
+      const txToolPkt = makePacket(
+        'TX',
+        'REQ',
+        tool.txSummary,
+        `TX_CALL > ${tool.toolName} ${JSON.stringify(tool.args)}`,
+        txCallPayload,
+        12
       );
+      pushPacket(txToolPkt);
+
+      this.readout.beginIncrementalAgentStep({
+        id: callId,
+        step: tool.step,
+        toolName: tool.toolName,
+        args: tool.args,
+        status: 'RUNNING',
+        durationMs: 0,
+        bytes: txToolPkt.bytes
+      });
+
+      const txJsonStr = `TX_CALL > ${JSON.stringify(txCallPayload, null, 2)}\n`;
+      const txToolSteps = buildDemoChunks(txJsonStr, { targetTotalMs: 620 });
+      const txStepOk = await this.streamDemoChunks(runId, txToolSteps, (chunk, idx) => {
+        this.readout.appendIncrementalAgentStepText(callId, chunk);
+        const tps = Number((58.0 + ((idx + tool.step * 3) % 15) * 1.1).toFixed(1));
+        this.syncDemoMetrics(tps);
+        if (idx % 3 === 0) {
+          audioEngine.playDataStreamTick(this.visorFx.getNodePanX('AGENT_OPS'), false, 'telemetry');
+        }
+      });
+      if (!txStepOk) return;
+
+      this.readout.markIncrementalAgentStepExecPause(callId, 'EXEC...');
+      if (tool.pulseTarget) {
+        this.visorFx.spawnOrbitalPulse('AGENT_OPS', tool.pulseTarget, 'accent');
+        this.core3D.launchSignalPulse('AGENT_OPS', tool.pulseTarget, 'accent');
+      }
+      if (!(await this.sleepDemo(tool.execPauseMs, runId))) return;
+
+      const rxRespPayload = {
+        functionResponse: {
+          id: callId,
+          name: tool.toolName,
+          status: 'DONE',
+          dtMs: tool.execPauseMs,
+          response: tool.result
+        }
+      };
+      this.liveLastDeltaMs = tool.execPauseMs;
+      const rxToolPkt = makePacket(
+        'RX',
+        'META',
+        tool.rxSummary,
+        `RX_RESP < ${tool.toolName} (${tool.execPauseMs}ms) ${JSON.stringify(tool.result)}`,
+        rxRespPayload,
+        tool.execPauseMs
+      );
+      pushPacket(rxToolPkt);
+
+      const rxJsonStr = `RX_RESP < ${JSON.stringify(rxRespPayload, null, 2)}`;
+      const rxToolSteps = buildDemoChunks(rxJsonStr, { targetTotalMs: 700 });
+      const rxStepOk = await this.streamDemoChunks(runId, rxToolSteps, (chunk, idx) => {
+        this.readout.appendIncrementalAgentStepText(callId, chunk);
+        const tps = Number((63.5 + Math.sin((idx + tool.step) * 0.65) * 9.5).toFixed(1));
+        this.syncDemoMetrics(tps);
+        if (idx % 3 === 0) {
+          audioEngine.playDataStreamTick(this.visorFx.getNodePanX('AGENT_OPS'), false, 'telemetry');
+        }
+      });
+      if (!rxStepOk) return;
+
+      this.readout.completeIncrementalAgentStep(callId, tool.result, tool.execPauseMs, false);
+      if (!(await this.sleepDemo(150, runId))) return;
+    }
+
+    this.visorFx.setNodeStatus('AGENT_OPS', {
+      status: '4 OPS',
+      detail: 'STAGED_READY · 0 DROPS',
+      toolActive: false
+    });
+    if (!(await this.sleepDemo(320, runId))) return;
+
+    // ACT 4 — 03 // ARTIFACT_BAY (~7.05s)
+    this.setMoodState('RESOLUTE', 'CONTAINMENT_PATCH');
+    this.readout.setArtifactRawMode(true);
+    this.switchDemoPod('ARTIFACT_BAY', 'right-lower', 'AGENT_OPS', 'compile');
+
+    this.readout.beginIncrementalArtifact({
+      id: `art_demo_patch_${runId}`,
+      title: 'relay-containment-patch.ts',
+      kind: 'CODE',
+      language: 'typescript'
+    });
+    this.visorFx.setNodeStatus('ARTIFACT_BAY', {
+      status: 'CODING 1',
+      detail: 'relay-containment-patch.ts',
+      artifactReady: true
     });
 
-    // Event 5 (t=3750ms): Stage Artifact -> Full ARTIFACT_BAY Pod in opposite Safe Zone 5
-    scheduleDemo(3750, () => {
-      this.visorFx.setNodeStatus('AGENT_OPS', {
-        status: '1 OPS',
-        detail: 'TACTICAL_ALERT · SONAR_LOCK',
-        toolActive: false
-      });
-      this.readout.stageArtifact({
-        id: `art_demo_${Date.now()}`,
-        title: 'OrbitalDepthProjector.ts',
-        kind: 'CODE',
-        language: 'typescript',
-        content: sampleCode,
-        renderedHtml: renderArtifactSafe('CODE', 'typescript', sampleCode),
-        lines: sampleCode.split('\n').length,
-        bytes: new TextEncoder().encode(sampleCode).length,
+    const artSteps = buildDemoChunks(DEMO_ARTIFACT_PATCH_TS, { targetTotalMs: 6200 });
+    const artOk = await this.streamDemoChunks(runId, artSteps, (chunk, idx, total) => {
+      this.readout.appendArtifactChunk(chunk);
+      const frac = (idx + 1) / Math.max(1, total);
+      this.liveOutputTokens = Math.min(286, Math.max(8, Math.round(frac * 286)));
+      const tps = Number(
+        (74.2 + Math.sin(idx * 0.42) * 9.8 + Math.cos(idx * 0.17) * 2.1).toFixed(1)
+      );
+      this.syncDemoMetrics(tps);
+      if (idx % 3 === 0) {
+        audioEngine.playDataStreamTick(this.visorFx.getNodePanX('ARTIFACT_BAY'), false, 'telemetry');
+      }
+    });
+    if (!artOk) return;
+
+    this.readout.finishIncrementalArtifact();
+    this.readout.stageArtifact(
+      {
+        id: `art_demo_manifest_${runId}`,
+        title: 'relay-patch-manifest.json',
+        kind: 'CONFIG',
+        language: 'json',
+        content: DEMO_ARTIFACT_MANIFEST_JSON,
+        renderedHtml: renderArtifactSafe('CONFIG', 'json', DEMO_ARTIFACT_MANIFEST_JSON),
+        lines: DEMO_ARTIFACT_MANIFEST_JSON.split('\n').length,
+        bytes: new TextEncoder().encode(DEMO_ARTIFACT_MANIFEST_JSON).length,
         createdAt: Date.now()
-      });
-      this.director.enqueueSatellite(
-        'ARTIFACT_BAY',
-        `STAGED // OrbitalDepthProjector.ts`,
-        () => {
-          this.visorFx.spawnOrbitalPulse('CORE', 'ARTIFACT_BAY', 'compile');
-        },
-        0.85,
-        'telemetry'
-      );
+      },
+      { select: false }
+    );
+
+    if (!(await this.sleepDemo(850, runId))) return;
+
+    // ACT 5A — 04 // MEMORY_VAULT (~1.46s)
+    const vaultRes = await searchVaultMemory('', 3).catch(() => ({
+      totalSessions: this.sessions.length,
+      totalTurns: this.activeTurns.length,
+      matches: []
+    }));
+    if (!this.demoActive || runId !== this.demoRunId) return;
+
+    this.switchDemoPod('MEMORY', 'left-lower', 'ARTIFACT_BAY', 'accent');
+
+    this.visorFx.setNodeStatus('MEMORY', {
+      status: 'COMMITTED',
+      detail: 'SECTOR_04 PATCH LOGGED'
+    });
+    this.readout.setDemoMemoryDossierRecap(
+      'LIVE // COMMIT',
+      `HTTP 200 • TTFB 118ms • ${this.currentTokPerSec.toFixed(1)}t/s • 1216T`,
+      DEMO_DIRECTIVE,
+      DEMO_MEMORY_RECAP_SUMMARY
+    );
+
+    const memRecapLines = [
+      `VAULT_INDEX // idb://aegis_mk85_vault/turns (${vaultRes.totalSessions} SES · ${vaultRes.totalTurns} PRIOR)`,
+      'AUDIT_TRACE // PHASE +14.8ms ISOLATED · SLOTS 0x4F2A & 0x4F2B QUARANTINED',
+      'QUORUM_LOCK // uplink-b1, uplink-b2, uplink-b3 READY (0 UPLINK DROPS)',
+      'STAGED_OUT  // relay-containment-patch.ts (39L) + relay-patch-manifest.json'
+    ].join('\n');
+
+    this.readout.beginMemoryLiveStream('// COMMITTING TURN RECAP TO MEMORY VAULT...\n');
+    const memSteps = buildDemoChunks(memRecapLines, { targetTotalMs: 1180 });
+    const memOk = await this.streamDemoChunks(runId, memSteps, (chunk, idx) => {
+      this.readout.appendMemoryLiveChunk(chunk);
+      const tps = Number((66.4 + Math.sin(idx * 0.5) * 4.2).toFixed(1));
+      this.syncDemoMetrics(tps);
+      if (idx % 3 === 0) {
+        audioEngine.playDataStreamTick(this.visorFx.getNodePanX('MEMORY'), false, 'telemetry');
+      }
+    });
+    if (!memOk) return;
+
+    this.readout.finishMemoryLiveStream();
+    if (!(await this.sleepDemo(280, runId))) return;
+
+    // ACT 5B — 05 // TELEMETRY Final Usage Lock (~1.54s)
+    this.switchDemoPod('TELEMETRY', 'right-upper', 'MEMORY', 'accent');
+    this.setMoodState('RESOLUTE', 'WIRE_LOCKED');
+    this.readout.finalizeCognition(this.activeThoughtAccum, false);
+    this.visorFx.setNodeStatus('COGNITION', {
+      status: 'LOCKED',
+      detail: '386 TOK · TRACED',
+      cognitionActive: false
     });
 
-    // Event 6 (t=4250ms): Final SSE Usage Lock + Answer Staged -> STATE_B OVERDRIVE (2.35x) + Pre-Speak Implosion -> CORE_SPEAK!
-    scheduleDemo(4250, () => {
-      this.setMoodState('RESOLUTE', 'WIRE_LOCKED');
-      this.liveHttpStatus = 200;
-      this.liveLastDeltaMs = 9;
-      this.liveOutputTokens = 68;
-      this.currentTokPerSec = 412.8;
-      this.core3D.setTokenVelocity(412.8);
+    const finalTokPerSec = 68.4;
+    this.liveHttpStatus = 200;
+    this.liveTtfbMs = 118;
+    this.liveLastDeltaMs = 11;
+    this.livePromptTokens = 512;
+    this.liveThoughtsTokens = 386;
+    this.liveOutputTokens = 318;
+    this.syncDemoMetrics(finalTokPerSec);
 
-      const ssePayloadObj = {
-        usageMetadata: {
-          promptTokenCount: 512,
-          thoughtsTokenCount: 412,
-          candidatesTokenCount: 68,
-          totalTokenCount: 992
-        },
-        modelVersion: 'gemini-3.1-flash-lite',
-        drainGate: 'STATE_B_OVERDRIVE_2.35X',
-        finishReason: 'STOP'
-      };
-      const sseRaw = `data: ${JSON.stringify(ssePayloadObj)}`;
-      const pkt: import('./types/protocol').WiretapPacket = {
-        id: 15,
-        dir: 'RX',
-        kind: 'META',
-        summary: 'usageMetadata 992T LOCKED',
-        rawLine: sseRaw,
-        rawJson: JSON.stringify(ssePayloadObj, null, 2),
-        bytes: sseRaw.length,
-        deltaMs: 9,
-        ts: Date.now()
-      };
-      this.wings.pushWiretapPacket(pkt);
-      this.readout.pushPodWiretapPreview(pkt);
-      this.visorFx.pushWireTickerFrame(
-        `RX#15 Δ9ms ${sseRaw.length}B │ SIG:${this.liveSigPreview} │ 412.8t/s`
-      );
-      this.readout.finalizeCognition(this.activeThoughtAccum, false);
-      this.visorFx.setNodeStatus('COGNITION', { status: 'LOCKED', cognitionActive: false });
+    const finalUsagePayload = {
+      status: 200,
+      modelVersion: 'gemini-3.1-flash-lite',
+      usageMetadata: {
+        promptTokenCount: 512,
+        thoughtsTokenCount: 386,
+        candidatesTokenCount: 318,
+        totalTokenCount: 1216
+      },
+      measuredThroughputTokSec: finalTokPerSec,
+      drainGate: 'STATE_B_OVERDRIVE_2.35X',
+      finishReason: 'STOP'
+    };
+    const finalPkt = makePacket(
+      'RX',
+      'META',
+      'usageMetadata 1216T LOCKED',
+      `data: ${JSON.stringify(finalUsagePayload)}`,
+      finalUsagePayload,
+      11
+    );
+    pushPacket(finalPkt);
 
-      this.director.enqueueSatellite(
-        'TELEMETRY',
-        pkt.rawJson,
-        () => {
-          this.visorFx.spawnOrbitalPulse('CORE', 'TELEMETRY', 'accent');
-        },
-        0.48,
-        'telemetry'
-      );
+    this.readout.beginTelemetryJsonStream(
+      `// RX#${String(finalPkt.id).padStart(2, '0')} FINAL SSE usageMetadata LOCK\n`
+    );
+    const finalSteps = buildDemoChunks(finalPkt.rawJson, { targetTotalMs: 1260 });
+    const finalOk = await this.streamDemoChunks(runId, finalSteps, (chunk, idx) => {
+      this.readout.appendTelemetryJsonChunk(chunk);
+      this.syncDemoMetrics(finalTokPerSec);
+      if (idx % 3 === 0) {
+        audioEngine.playDataStreamTick(this.visorFx.getNodePanX('TELEMETRY'), true, 'telemetry');
+      }
+    });
+    if (!finalOk) return;
 
-      // Stage final answer -> Director flips into STATE_B Overdrive (2.35x), drains 100% of Full Pods, implodes, then fires CORE_SPEAK!
-      this.activeAnswerAccum = demoSpeech;
-      this.corePulse.feedStreamText(demoSpeech, true);
-      this.gatedTtsBuffer = demoSpeech;
-      this.gatedSpeechFlush = true;
-      this.director.enqueueCoreSpeak(() => {
-        this.core3D.setTokenVelocity(0);
-        audioEngine.prepareVocalTurn(demoSpeech);
-        this.openSpeechAndCoreGate();
-      });
+    this.readout.finishTelemetryJsonStream();
+    if (!(await this.sleepDemo(280, runId))) return;
+
+    // ACT 6 — CORE_SPEAK (English TTS + Core Pulse Word Sync)
+    this.activeAnswerAccum = DEMO_SPEECH;
+    this.corePulse.feedStreamText(DEMO_SPEECH, true);
+    this.gatedTtsBuffer = DEMO_SPEECH;
+    this.gatedSpeechFlush = true;
+    this.director.enqueueCoreSpeak(() => {
+      if (!this.demoActive || runId !== this.demoRunId) return;
+      this.syncDemoMetrics(finalTokPerSec, 0);
+      audioEngine.prepareVocalTurn(DEMO_SPEECH, 'en-US');
+      this.openSpeechAndCoreGate();
     });
   }
 }

@@ -117,7 +117,7 @@ export interface OrbitalArtifact {
 export interface AgentStepTrace {
   id: string;
   step: number;
-  toolName: AgentToolName;
+  toolName: AgentToolName | (string & {});
   args: Record<string, unknown>;
   result?: Record<string, unknown>;
   status: 'RUNNING' | 'DONE' | 'ERR';
