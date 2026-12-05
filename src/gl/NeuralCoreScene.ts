@@ -1,0 +1,2192 @@
+import * as THREE from 'three';
+import particleVert from './shaders/particle.vert.glsl?raw';
+import particleFrag from './shaders/particle.frag.glsl?raw';
+import { PostPipeline } from './PostPipeline';
+import {
+  CoreMood,
+  GfxMode,
+  MOOD_PROFILES,
+  OrbitalNodeId,
+  PodZone,
+  resolveUnifiedPalette,
+  SystemState,
+  ThemeId,
+  UnifiedPalette
+} from '../types/protocol';
+
+const MAX_PARTICLES = 11500;
+const ECO_PARTICLES = 3800;
+const FFT_BINS = 64;
+const HALO_SEGMENTS = 128;
+const RAIL_SEGMENTS = 128;
+const VOICE_RIBBON_SEGMENTS = 160;
+const SIGNAL_POOL_SIZE = 6;
+const SIGNAL_TRAIL_POINTS = 24;
+const SHOCK_RING_POOL_SIZE = 4;
+
+function smoothDampVec3(
+  current: THREE.Vector3,
+  target: THREE.Vector3,
+  velocity: THREE.Vector3,
+  smoothTime: number,
+  dt: number
+): void {
+  const safeTime = Math.max(0.001, smoothTime);
+  const omega = 2 / safeTime;
+  const x = omega * dt;
+  const exp = 1 / (1 + x + 0.48 * x * x + 0.235 * x * x * x);
+
+  const cx = current.x - target.x;
+  const cy = current.y - target.y;
+  const cz = current.z - target.z;
+
+  const tx = (velocity.x + omega * cx) * dt;
+  const ty = (velocity.y + omega * cy) * dt;
+  const tz = (velocity.z + omega * cz) * dt;
+
+  velocity.x = (velocity.x - omega * tx) * exp;
+  velocity.y = (velocity.y - omega * ty) * exp;
+  velocity.z = (velocity.z - omega * tz) * exp;
+
+  current.x = target.x + (cx + tx) * exp;
+  current.y = target.y + (cy + ty) * exp;
+  current.z = target.z + (cz + tz) * exp;
+}
+
+export interface ProjectedCallout {
+  id: OrbitalNodeId;
+  label: string;
+  x: number;
+  y: number;
+  ndcX: number;
+  ndcY: number;
+  worldX: number;
+  worldY: number;
+  worldZ: number;
+  behind: boolean;
+  behindCore: boolean;
+  occlusion: number;
+  camDist: number;
+  depthScale: number;
+}
+
+export interface CoreProjectionSnapshot {
+  coreX: number;
+  coreY: number;
+  coreRadiusPx: number;
+  coreCamDist: number;
+  coreDepthScale: number;
+  coreRotX: number;
+  coreRotY: number;
+  callouts: ProjectedCallout[];
+}
+
+interface OrbitalDef {
+  id: OrbitalNodeId;
+  label: string;
+  radius: number;
+  tiltX: number;
+  tiltZ: number;
+  phase0: number;
+  speed: number;
+}
+
+const ORBITAL_DEFINITIONS: OrbitalDef[] = [
+  { id: 'COGNITION', label: 'COGNITION', radius: 2.08, tiltX: 0.32, tiltZ: -0.2, phase0: 2.55, speed: 0.086 },
+  { id: 'AGENT_OPS', label: 'AGENT_OPS', radius: 2.16, tiltX: -0.32, tiltZ: 0.2, phase0: 1.3, speed: 0.078 },
+  { id: 'ARTIFACT_BAY', label: 'ARTIFACT_BAY', radius: 2.12, tiltX: 0.18, tiltZ: 0.34, phase0: 0.08, speed: 0.082 },
+  { id: 'MEMORY', label: 'MEMORY', radius: 2.24, tiltX: -0.18, tiltZ: -0.34, phase0: -2.4, speed: 0.072 },
+  { id: 'TELEMETRY', label: 'TELEMETRY', radius: 2.2, tiltX: 0.42, tiltZ: 0.0, phase0: -1.15, speed: 0.076 }
+];
+
+interface OrbitalBeacon {
+  def: OrbitalDef;
+  phase: number;
+  orbitQuat: THREE.Quaternion;
+  group: THREE.Group;
+  diamond: THREE.Mesh;
+  diamondMat: THREE.MeshBasicMaterial;
+  reticle: THREE.LineLoop;
+  reticleMat: THREE.LineBasicMaterial;
+  rail: THREE.LineLoop;
+  railMat: THREE.ShaderMaterial;
+  worldPos: THREE.Vector3;
+  activeBoost: number;
+  arrivalFlash: number;
+  currentRailBase: number;
+  currentRailComet: number;
+}
+
+interface SignalPulseSlot {
+  active: boolean;
+  from: OrbitalNodeId | 'CORE';
+  to: OrbitalNodeId | 'CORE';
+  elapsed: number;
+  duration: number;
+  color: THREE.Color;
+  line: THREE.Line;
+  lineGeom: THREE.BufferGeometry;
+  lineMat: THREE.ShaderMaterial;
+  positions: Float32Array;
+  head: THREE.Points;
+  headGeom: THREE.BufferGeometry;
+  headMat: THREE.ShaderMaterial;
+  headPos: Float32Array;
+}
+
+interface ShockwaveRingSlot {
+  active: boolean;
+  elapsed: number;
+  duration: number;
+  maxScale: number;
+  intensity: number;
+  mesh: THREE.Mesh;
+  mat: THREE.ShaderMaterial;
+}
+
+const RAIL_VERT = /* glsl */ `
+attribute float aAngle;
+varying float vAngle;
+void main() {
+  vAngle = aAngle;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+const RAIL_FRAG = /* glsl */ `
+uniform vec3 uColor;
+uniform float uPhase;
+uniform float uBaseOpacity;
+uniform float uCometOpacity;
+varying float vAngle;
+void main() {
+  float dAngle = mod(uPhase - vAngle + 6.2831853, 6.2831853);
+  float tail = exp(-dAngle * 3.0) * step(dAngle, 1.5);
+  float lead = exp(-(6.2831853 - dAngle) * 26.0);
+  vec3 col = mix(uColor, vec3(1.0), tail * 0.42 + lead * 0.55);
+  float alpha = uBaseOpacity + uCometOpacity * max(tail, lead * 0.7);
+  gl_FragColor = vec4(col, alpha);
+}
+`;
+
+const VOICE_RIBBON_VERT = /* glsl */ `
+attribute float aTheta;
+uniform float uTime;
+uniform float uVocalPulse;
+uniform float uVocalFormant;
+uniform float uBreathPhase;
+uniform float uRadius;
+uniform float uPhaseOffset;
+varying float vCrest;
+void main() {
+  float idleWave = 0.009 * sin(aTheta * 3.0 + uTime * 2.1 + uPhaseOffset);
+  float w1 = sin(aTheta * 3.0 - uTime * 5.6 + uPhaseOffset);
+  float w2 = mix(
+    sin(aTheta * 4.0 + uTime * 4.1 - uPhaseOffset),
+    sin(aTheta * 6.0 - uTime * 4.8 + uPhaseOffset),
+    clamp(uVocalFormant, 0.0, 1.0)
+  );
+  float w3 = cos(aTheta * 2.0 + uTime * 2.8);
+  float lobe = 0.58 + 0.42 * abs(cos(aTheta));
+  float amp = (0.020 + uVocalPulse * 0.135) * lobe;
+  float disp = idleWave + amp * (0.52 * w1 + 0.34 * w2 + 0.14 * w3) + uBreathPhase * 0.028;
+  float r = uRadius + disp;
+  vCrest = clamp(0.5 + disp / max(0.024, amp * 1.5) * 0.5, 0.0, 1.0);
+  // Positioned forward in camera-billboard space so solid opaque Reactor Core never clips the ribbon
+  vec3 p = vec3(cos(aTheta) * r, sin(aTheta) * r * 0.92, 0.36);
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+}
+`;
+
+const VOICE_RIBBON_FRAG = /* glsl */ `
+uniform vec3 uColor;
+uniform float uOpacity;
+varying float vCrest;
+void main() {
+  vec3 col = mix(uColor, vec3(1.0), 0.28 + vCrest * 0.58);
+  gl_FragColor = vec4(col, uOpacity * (0.72 + vCrest * 0.28));
+}
+`;
+
+const SIGNAL_LINE_VERT = /* glsl */ `
+attribute float aProgress;
+varying float vProgress;
+void main() {
+  vProgress = aProgress;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+const SIGNAL_LINE_FRAG = /* glsl */ `
+uniform vec3 uColor;
+uniform float uFade;
+varying float vProgress;
+void main() {
+  float tail = pow(vProgress, 1.75);
+  vec3 col = mix(uColor, vec3(1.0), tail * 0.55);
+  gl_FragColor = vec4(col, tail * uFade * 0.92);
+}
+`;
+
+const SIGNAL_HEAD_VERT = /* glsl */ `
+uniform float uPixelRatio;
+void main() {
+  vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+  gl_Position = projectionMatrix * mvPos;
+  gl_PointSize = clamp((8.5 * uPixelRatio) / max(-mvPos.z, 1.2), 3.2, 8.2);
+}
+`;
+
+const SIGNAL_HEAD_FRAG = /* glsl */ `
+uniform vec3 uColor;
+uniform float uFade;
+void main() {
+  float d = length(gl_PointCoord - vec2(0.5));
+  if (d > 0.5) discard;
+  float glow = pow(smoothstep(0.5, 0.0, d), 1.6);
+  vec3 col = mix(uColor, vec3(1.0), glow * 0.72);
+  gl_FragColor = vec4(col, glow * uFade);
+}
+`;
+
+const SHOCK_RING_VERT = /* glsl */ `
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+const SHOCK_RING_FRAG = /* glsl */ `
+uniform vec3 uColor;
+uniform float uProgress;
+uniform float uOpacity;
+varying vec2 vUv;
+void main() {
+  vec2 centered = (vUv - vec2(0.5)) * 2.0;
+  float r = length(centered);
+  if (r > 1.0 || r < 0.22) discard;
+
+  float frontEdge = exp(-pow((r - 0.88) * 15.0, 2.0));
+  float plasmaWake = exp(-max(0.0, 0.88 - r) * 6.5) * step(r, 0.90) * 0.45;
+  float azim = 0.78 + 0.22 * sin(atan(centered.y, centered.x) * 6.0 + uProgress * 12.0);
+  float intensity = (frontEdge + plasmaWake) * azim;
+  vec3 col = mix(uColor, vec3(1.0), frontEdge * 0.72);
+  float alpha = intensity * uOpacity * (1.0 - smoothstep(0.55, 1.0, uProgress));
+  if (alpha < 0.004) discard;
+  gl_FragColor = vec4(col, alpha);
+}
+`;
+
+const REACTOR_CORE_VERT = /* glsl */ `
+varying vec3 vNormalDir;
+varying vec3 vViewDir;
+varying vec3 vLocalPos;
+void main() {
+  vLocalPos = position;
+  vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+  vNormalDir = normalize(normalMatrix * normal);
+  vViewDir = normalize(-mvPos.xyz);
+  gl_Position = projectionMatrix * mvPos;
+}
+`;
+
+const REACTOR_CORE_FRAG = /* glsl */ `
+uniform vec3 uBgColor;
+uniform vec3 uPrimaryColor;
+uniform vec3 uSecondaryColor;
+uniform float uTime;
+uniform float uCognitionFactor;
+uniform float uStateBOverdrive;
+uniform float uMoodTurbulence;
+uniform float uVocalPulse;
+uniform float uOvercharge;
+uniform float uCoreReadoutActive;
+
+varying vec3 vNormalDir;
+varying vec3 vViewDir;
+varying vec3 vLocalPos;
+
+vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+vec4 mod289(vec4 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+vec4 permute(vec4 x) { return mod289(((x * 34.0) + 1.0) * x); }
+vec4 taylorInvSqrt(vec4 r) { return 1.79284291400159 - 0.85373472095314 * r; }
+
+float snoise(vec3 v) {
+  const vec2 C = vec2(1.0 / 6.0, 1.0 / 3.0);
+  const vec4 D = vec4(0.0, 0.5, 1.0, 2.0);
+
+  vec3 i = floor(v + dot(v, C.yyy));
+  vec3 x0 = v - i + dot(i, C.xxx);
+
+  vec3 g = step(x0.yzx, x0.xyz);
+  vec3 l = 1.0 - g;
+  vec3 i1 = min(g.xyz, l.zxy);
+  vec3 i2 = max(g.xyz, l.zxy);
+
+  vec3 x1 = x0 - i1 + C.xxx;
+  vec3 x2 = x0 - i2 + C.yyy;
+  vec3 x3 = x0 - D.yyy;
+
+  i = mod289(i);
+  vec4 p = permute(permute(permute(
+             i.z + vec4(0.0, i1.z, i2.z, 1.0))
+           + i.y + vec4(0.0, i1.y, i2.y, 1.0))
+           + i.x + vec4(0.0, i1.x, i2.x, 1.0));
+
+  float n_ = 0.142857142857;
+  vec3 ns = n_ * D.wyz - D.xzx;
+
+  vec4 j = p - 49.0 * floor(p * ns.z * ns.z);
+  vec4 x_ = floor(j * ns.z);
+  vec4 y_ = floor(j - 7.0 * x_);
+
+  vec4 x = x_ * ns.x + ns.yyyy;
+  vec4 y = y_ * ns.x + ns.yyyy;
+  vec4 h = 1.0 - abs(x) - abs(y);
+
+  vec4 b0 = vec4(x.xy, y.xy);
+  vec4 b1 = vec4(x.zw, y.zw);
+
+  vec4 s0 = floor(b0) * 2.0 + 1.0;
+  vec4 s1 = floor(b1) * 2.0 + 1.0;
+  vec4 sh = -step(h, vec4(0.0));
+
+  vec4 a0 = b0.xzyw + s0.xzyw * sh.xxyy;
+  vec4 a1 = b1.xzyw + s1.xzyw * sh.zzww;
+
+  vec3 p0 = vec3(a0.xy, h.x);
+  vec3 p1 = vec3(a0.zw, h.y);
+  vec3 p2 = vec3(a1.xy, h.z);
+  vec3 p3 = vec3(a1.zw, h.w);
+
+  vec4 norm = taylorInvSqrt(vec4(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3)));
+  p0 *= norm.x;
+  p1 *= norm.y;
+  p2 *= norm.z;
+  p3 *= norm.w;
+
+  vec4 m = max(0.6 - vec4(dot(x0, x0), dot(x1, x1), dot(x2, x2), dot(x3, x3)), 0.0);
+  m = m * m;
+  return 42.0 * dot(m * m, vec4(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3)));
+}
+
+float fbmPlasma(vec3 p) {
+  float sum = 0.0;
+  float amp = 0.52;
+  for (int i = 0; i < 4; i++) {
+    sum += amp * (1.0 - abs(snoise(p)));
+    p = p * 2.06 + vec3(1.7, -2.3, 1.1);
+    amp *= 0.5;
+  }
+  return sum;
+}
+
+void main() {
+  vec3 N = normalize(vNormalDir);
+  vec3 V = normalize(vViewDir);
+  float ndotv = clamp(abs(dot(N, V)), 0.0, 1.0);
+
+  // Solid Obsidian Quantum Substrate (100% opaque dark physical mass)
+  vec3 obsidianBase = mix(vec3(0.009, 0.013, 0.020), uBgColor * 0.55, 0.45);
+
+  // Volumetric 3D Domain-Warped Plasma Veins & Subsurface Currents
+  float boilSpeed = 0.28 + uMoodTurbulence * 0.24 + uCognitionFactor * 0.95 + uStateBOverdrive * 1.85 + uOvercharge * 2.4;
+  vec3 pCoord = normalize(vLocalPos) * 2.65 + vec3(uTime * boilSpeed * 0.36, -uTime * boilSpeed * 0.29, uTime * boilSpeed * 0.22);
+
+  vec3 warp = vec3(
+    snoise(pCoord * 0.95),
+    snoise(pCoord * 0.95 + vec3(4.3, 2.1, -1.7)),
+    snoise(pCoord * 0.95 + vec3(-2.8, 5.4, 3.2))
+  );
+
+  float ridgeMain = fbmPlasma(pCoord + warp * (0.68 + uCognitionFactor * 0.35 + uStateBOverdrive * 0.48));
+  float filament = pow(clamp(ridgeMain, 0.0, 1.08), 3.6);
+  float fineVein = pow(clamp(1.0 - abs(snoise(pCoord * 2.8 - warp * 0.85)), 0.0, 1.0), 5.0);
+  float deepCurrent = smoothstep(0.38, 0.90, ridgeMain) * 0.26;
+
+  // During CORE_SPEAK, calm plasma veins strictly in the center front face (keeping solid dark obsidian contrast)
+  float centerMask = smoothstep(0.32, 0.86, ndotv);
+  float speakCalm = mix(1.0, 0.09, centerMask * uCoreReadoutActive);
+
+  float energyBoost = 0.54 + uCognitionFactor * 0.42 + uStateBOverdrive * 0.52 + uVocalPulse * 0.36 + uOvercharge * 0.72;
+  float veinLuminance = min(1.35, (filament * 0.76 + fineVein * 0.58 + deepCurrent) * energyBoost) * speakCalm;
+
+  vec3 veinColor = mix(uSecondaryColor, uPrimaryColor, clamp(filament * 1.15, 0.0, 1.0));
+  veinColor = mix(veinColor, vec3(1.0), clamp(fineVein * (0.28 + uStateBOverdrive * 0.25 + uOvercharge * 0.32), 0.0, 0.72));
+
+  // Intense Fresnel Containment Rim (keeps interior dark obsidian mass distinct from glowing edge)
+  float fresnel = pow(1.0 - ndotv, 2.65);
+  float hotRim = pow(1.0 - ndotv, 5.8);
+  float rimGain = 0.88 + uCognitionFactor * 0.32 + uStateBOverdrive * 0.42 + uVocalPulse * 0.32 + uOvercharge * 0.75;
+
+  vec3 color = obsidianBase;
+  color += veinColor * veinLuminance * (0.55 + 0.45 * (1.0 - ndotv * 0.42));
+  color = mix(color, uPrimaryColor * 1.12, clamp(fresnel * rimGain, 0.0, 0.90));
+  color += vec3(1.0) * hotRim * (0.30 + uStateBOverdrive * 0.22 + uOvercharge * 0.35);
+
+  // Guaranteed 100% opaque reactor mass so nothing behind the Core sphere bleeds through
+  gl_FragColor = vec4(color, 1.0);
+}
+`;
+
+export class NeuralCoreScene {
+  private canvas: HTMLCanvasElement;
+  private renderer: THREE.WebGLRenderer | null = null;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+  private post: PostPipeline | null = null;
+
+  private coreGroup: THREE.Group;
+  private particleGeom!: THREE.BufferGeometry;
+  private particleMat!: THREE.ShaderMaterial;
+  private ringMaterials: THREE.MeshBasicMaterial[] = [];
+  private baseRingOpacities = [0.38, 0.26, 0.18];
+  private rings: THREE.Mesh[] = [];
+  private innerGeodesicMat!: THREE.MeshBasicMaterial;
+  private innerGeodesic!: THREE.Mesh;
+  private reactorHeartMat!: THREE.ShaderMaterial;
+  private reactorHeart!: THREE.Mesh;
+  private voiceRibbonGroup!: THREE.Group;
+  private voiceRibbonMats: THREE.ShaderMaterial[] = [];
+  private signalPool: SignalPulseSlot[] = [];
+  private shockRingPool: ShockwaveRingSlot[] = [];
+  private shockRingCursor = 0;
+  private lastSignalKey = '';
+  private lastSignalPerf = 0;
+  private targetCoreX = 0;
+  private targetCoreY = 0.14;
+
+  private haloGeom!: THREE.BufferGeometry;
+  private haloMat!: THREE.ShaderMaterial;
+  private fftData = new Uint8Array(FFT_BINS);
+  private fftTexture!: THREE.DataTexture;
+
+  private gfxMode: GfxMode = 'OVERDRIVE';
+  private contextLost = false;
+  private active = true;
+
+  private pointerNDC = new THREE.Vector2(0, 0);
+  private smoothPointerNDC = new THREE.Vector2(0, 0);
+  private pointer3D = new THREE.Vector3(0, 0, 0);
+  private raycaster = new THREE.Raycaster();
+  private hitPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+
+  private shockwaveOrigin = new THREE.Vector3(0, 0, 0);
+  private shockwaveTime = 99;
+  private waveCenterUV = new THREE.Vector2(0.5, 0.5);
+  private waveProgress = 0;
+  private waveStrength = 0;
+  private impactBurst = 0;
+  private bloomSurge = 0;
+
+  // Calibrated Ballistic Camera Micro-Shake (140-220ms)
+  private shakeRemainingSec = 0;
+  private shakeDurationSec = 0.18;
+  private shakeAmplitude = 0;
+  private shakeSeed = 0;
+
+  private keystrokeImpulse = 0;
+  private phaseLockImpulse = 0;
+  private tokenVelocity = 0;
+  private audioLevel = 0;
+  private targetStateValue = 0;
+  private currentStateValue = 0;
+
+  // Interactive Orbit, Zoom, Overcharge & Boot Ignition
+  private isOrbitDragging = false;
+  private orbitYaw = 0;
+  private orbitPitch = 0;
+  private orbitVelYaw = 0;
+  private orbitVelPitch = 0;
+  private targetCameraZ = 5.15;
+  private targetOvercharge = 0;
+  private currentOvercharge = 0;
+  private bootProgress = 1;
+  private vocalPulse = 0;
+  private vocalFormant = 0.45;
+  private vocalBreath = 0;
+  private currentTheme: ThemeId = 'OBSIDIAN_ARC';
+  private currentMood: CoreMood = 'CALM';
+  private targetMoodTurbulence = MOOD_PROFILES.CALM.turbulence;
+  private currentMoodTurbulence = MOOD_PROFILES.CALM.turbulence;
+  private targetMoodSpinFactor = MOOD_PROFILES.CALM.spinFactor;
+  private currentMoodSpinFactor = MOOD_PROFILES.CALM.spinFactor;
+  private targetOrbitalBrake = 1.0;
+  private currentOrbitalBrake = 1.0;
+  private targetCoreReadoutActive = 0;
+  private currentCoreReadoutActive = 0;
+  private currentRackFocus = 0;
+  private currentVoiceRibbonPresence = 0;
+  private targetStateBOverdrive = 0;
+  private currentStateBOverdrive = 0;
+  private targetImplosion = 0;
+  private currentImplosion = 0;
+
+  // Critically Damped 3D Ballistic Camera Director + Full-Pod Sidestep Framing
+  private directorActive = false;
+  private directorTarget: OrbitalNodeId | 'CORE_SPEAK' | 'IDLE' = 'IDLE';
+  private activePodZone: PodZone | null = null;
+  private manualPodFocus: { nodeId: OrbitalNodeId; dockSide: 'left' | 'right'; zone?: PodZone } | null = null;
+  private fastGearActive = false;
+  private currentFov = 52;
+  private targetFov = 52;
+  private snapFovKickDeg = 0;
+  private currentRoll = 0;
+  private currentCamPos = new THREE.Vector3(0, 0, 5.15);
+  private camPosVel = new THREE.Vector3();
+  private currentLookAt = new THREE.Vector3(0, 0.14, 0);
+  private lookAtVel = new THREE.Vector3();
+  private desiredCamPos = new THREE.Vector3(0, 0, 5.15);
+  private desiredLookAt = new THREE.Vector3(0, 0.14, 0);
+
+  private orbitalBeacons: OrbitalBeacon[] = [];
+  private sigSeedOffsets = [0, 0, 0];
+  private tempProjVec = new THREE.Vector3();
+  private tempCenterVec = new THREE.Vector3();
+  private tempEdgeVec = new THREE.Vector3();
+  private tempVecA = new THREE.Vector3();
+  private tempVecB = new THREE.Vector3();
+  private tempVecC = new THREE.Vector3();
+  private tempVecD = new THREE.Vector3();
+  private tempVecE = new THREE.Vector3();
+  private tempVecF = new THREE.Vector3();
+  private tempUpAxis = new THREE.Vector3(0, 1, 0);
+  private tempInvCoreQuat = new THREE.Quaternion();
+
+  private bgColor: THREE.Color;
+  private targetBgColor: THREE.Color;
+  private primaryColor: THREE.Color;
+  private targetPrimaryColor: THREE.Color;
+  private cognitionColor: THREE.Color;
+  private targetCognitionColor: THREE.Color;
+  private okColor: THREE.Color;
+  private targetOkColor: THREE.Color;
+  private faultColor: THREE.Color;
+  private targetFaultColor: THREE.Color;
+
+  private elapsedTime = 0;
+  private onContextChange?: (lost: boolean) => void;
+
+  constructor(canvas: HTMLCanvasElement, onContextChange?: (lost: boolean) => void) {
+    this.canvas = canvas;
+    this.onContextChange = onContextChange;
+
+    const initPal = resolveUnifiedPalette('OBSIDIAN_ARC', 'CALM');
+    this.bgColor = new THREE.Color(initPal.bgHex);
+    this.targetBgColor = new THREE.Color(initPal.bgHex);
+    this.primaryColor = new THREE.Color(initPal.primaryHex);
+    this.targetPrimaryColor = new THREE.Color(initPal.primaryHex);
+    this.cognitionColor = new THREE.Color(initPal.cognitionHex);
+    this.targetCognitionColor = new THREE.Color(initPal.cognitionHex);
+    this.okColor = new THREE.Color(initPal.okHex);
+    this.targetOkColor = new THREE.Color(initPal.okHex);
+    this.faultColor = new THREE.Color(initPal.faultHex);
+    this.targetFaultColor = new THREE.Color(initPal.faultHex);
+
+    this.scene = new THREE.Scene();
+    this.scene.background = this.bgColor;
+
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    this.camera = new THREE.PerspectiveCamera(52, w / h, 0.1, 100);
+    this.camera.position.set(0, 0, 5.15);
+
+    this.coreGroup = new THREE.Group();
+    this.coreGroup.position.y = this.targetCoreY;
+    this.scene.add(this.coreGroup);
+
+    this.initRenderer(w, h);
+    this.buildParticles();
+    this.buildGyroAssembly();
+    this.buildVoiceRibbons();
+    this.buildOrbitalBeacons();
+    this.buildSignalPulses();
+    this.buildShockwaveRings();
+    this.buildFftHalo();
+    this.bindContextEvents();
+  }
+
+  private getDprLimit(): number {
+    const rawDpr = window.devicePixelRatio || 1;
+    return Math.min(rawDpr, this.gfxMode === 'ECO' ? 1.0 : 1.5);
+  }
+
+  private initRenderer(w: number, h: number): void {
+    try {
+      const renderer = new THREE.WebGLRenderer({
+        canvas: this.canvas,
+        antialias: false,
+        powerPreference: 'high-performance',
+        stencil: false,
+        alpha: false
+      });
+      const dpr = this.getDprLimit();
+      renderer.setPixelRatio(dpr);
+      renderer.setSize(w, h, false);
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 0.98;
+      this.renderer = renderer;
+
+      this.post = new PostPipeline(renderer, this.scene, this.camera, w, h);
+    } catch (err) {
+      console.warn('[AEGIS GL] WebGL2 renderer unavailable, continuing in HUD-only fallback:', err);
+      this.renderer = null;
+      this.active = false;
+    }
+  }
+
+  private bindContextEvents(): void {
+    this.canvas.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+      this.contextLost = true;
+      this.onContextChange?.(true);
+    });
+
+    this.canvas.addEventListener('webglcontextrestored', () => {
+      this.contextLost = false;
+      const w = Math.max(1, window.innerWidth);
+      const h = Math.max(1, window.innerHeight);
+      if (this.renderer) {
+        this.post?.dispose();
+        this.post = new PostPipeline(this.renderer, this.scene, this.camera, w, h);
+      }
+      this.onContextChange?.(false);
+    });
+  }
+
+  private buildParticles(): void {
+    const positions = new Float32Array(MAX_PARTICLES * 3);
+    const randoms = new Float32Array(MAX_PARTICLES * 3);
+
+    for (let i = 0; i < MAX_PARTICLES; i++) {
+      // Volumetric 3-shell spherical distribution (inner core shell, mid orbital belt, outer deep parallax halo)
+      const u = Math.random();
+      const v = Math.random();
+      const theta = 2 * Math.PI * u;
+      const phi = Math.acos(2 * v - 1);
+      const bucket = i % 10;
+      const band =
+        bucket < 3
+          ? 0.90 + Math.random() * 0.65
+          : bucket < 7
+            ? 1.62 + Math.random() * 1.18
+            : 2.85 + Math.random() * 1.85;
+
+      positions[i * 3] = band * Math.sin(phi) * Math.cos(theta);
+      positions[i * 3 + 1] = band * Math.sin(phi) * Math.sin(theta);
+      positions[i * 3 + 2] = band * Math.cos(phi);
+
+      randoms[i * 3] = Math.random() * 10;
+      randoms[i * 3 + 1] = Math.random();
+      randoms[i * 3 + 2] = 0.3 + Math.random() * 0.9;
+    }
+
+    this.particleGeom = new THREE.BufferGeometry();
+    this.particleGeom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    this.particleGeom.setAttribute('aRandom', new THREE.BufferAttribute(randoms, 3));
+    this.particleGeom.setDrawRange(0, MAX_PARTICLES);
+
+    this.particleMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uState: { value: 0 },
+        uPointer3D: { value: this.pointer3D },
+        uShockwaveOrigin: { value: this.shockwaveOrigin },
+        uShockwaveTime: { value: 99 },
+        uKeystrokeImpulse: { value: 0 },
+        uTokenVelocity: { value: 0 },
+        uAudioLevel: { value: 0 },
+        uPixelRatio: { value: this.getDprLimit() },
+        uOvercharge: { value: 0 },
+        uBootScale: { value: 1 },
+        uVocalPulse: { value: 0 },
+        uVocalFormant: { value: 0.45 },
+        uMoodTurbulence: { value: MOOD_PROFILES.CALM.turbulence },
+        uBreathPhase: { value: 0 },
+        uCoreReadoutActive: { value: 0 },
+        uRackFocus: { value: 0 },
+        uStateBOverdrive: { value: 0 },
+        uImplosion: { value: 0 },
+        uColorPrimary: { value: this.primaryColor },
+        uColorCognition: { value: this.cognitionColor },
+        uColorFault: { value: this.faultColor }
+      },
+      vertexShader: particleVert,
+      fragmentShader: particleFrag,
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      blending: THREE.AdditiveBlending
+    });
+
+    const points = new THREE.Points(this.particleGeom, this.particleMat);
+    points.frustumCulled = false;
+    this.coreGroup.add(points);
+  }
+
+  private buildGyroAssembly(): void {
+    // Solid Opaque Quantum/Plasma Reactor Core built first so opaque pass writes solid depth
+    const heartGeom = new THREE.SphereGeometry(0.58, 64, 64);
+    this.reactorHeartMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uBgColor: { value: this.bgColor },
+        uPrimaryColor: { value: this.primaryColor },
+        uSecondaryColor: { value: this.cognitionColor },
+        uTime: { value: 0 },
+        uCognitionFactor: { value: 0 },
+        uStateBOverdrive: { value: 0 },
+        uMoodTurbulence: { value: MOOD_PROFILES.CALM.turbulence },
+        uVocalPulse: { value: 0 },
+        uOvercharge: { value: 0 },
+        uCoreReadoutActive: { value: 0 }
+      },
+      vertexShader: REACTOR_CORE_VERT,
+      fragmentShader: REACTOR_CORE_FRAG,
+      transparent: false,
+      depthWrite: true,
+      depthTest: true
+    });
+    this.reactorHeart = new THREE.Mesh(heartGeom, this.reactorHeartMat);
+    this.reactorHeart.renderOrder = 0;
+    this.coreGroup.add(this.reactorHeart);
+
+    const radii = [1.05, 1.21, 1.37];
+    const opacities = this.baseRingOpacities;
+
+    radii.forEach((radius, idx) => {
+      const geom = new THREE.TorusGeometry(radius, 0.006 + idx * 0.001, 8, 96);
+      const mat = new THREE.MeshBasicMaterial({
+        color: this.primaryColor,
+        transparent: true,
+        opacity: opacities[idx],
+        depthWrite: false,
+        depthTest: true,
+        wireframe: false
+      });
+      const mesh = new THREE.Mesh(geom, mat);
+      mesh.rotation.set(idx * 0.55, idx * 0.72, 0);
+      this.ringMaterials.push(mat);
+      this.rings.push(mesh);
+      this.coreGroup.add(mesh);
+    });
+
+    const geoGeom = new THREE.IcosahedronGeometry(0.84, 1);
+    this.innerGeodesicMat = new THREE.MeshBasicMaterial({
+      color: this.primaryColor,
+      wireframe: true,
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      opacity: 0.42
+    });
+    this.innerGeodesic = new THREE.Mesh(geoGeom, this.innerGeodesicMat);
+    this.coreGroup.add(this.innerGeodesic);
+  }
+
+  private buildVoiceRibbons(): void {
+    this.voiceRibbonGroup = new THREE.Group();
+    this.coreGroup.add(this.voiceRibbonGroup);
+
+    const configs = [
+      { radius: 0.64, phaseOffset: 0.0 },
+      { radius: 0.72, phaseOffset: 2.0943951 }
+    ];
+
+    configs.forEach((cfg) => {
+      const pos = new Float32Array(VOICE_RIBBON_SEGMENTS * 3);
+      const thetas = new Float32Array(VOICE_RIBBON_SEGMENTS);
+      for (let i = 0; i < VOICE_RIBBON_SEGMENTS; i++) {
+        const theta = (i / VOICE_RIBBON_SEGMENTS) * Math.PI * 2;
+        thetas[i] = theta;
+        pos[i * 3] = Math.cos(theta) * cfg.radius;
+        pos[i * 3 + 1] = Math.sin(theta) * cfg.radius;
+        pos[i * 3 + 2] = 0.36;
+      }
+
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      geom.setAttribute('aTheta', new THREE.BufferAttribute(thetas, 1));
+
+      const mat = new THREE.ShaderMaterial({
+        uniforms: {
+          uTime: { value: 0 },
+          uVocalPulse: { value: 0 },
+          uVocalFormant: { value: 0.45 },
+          uBreathPhase: { value: 0 },
+          uRadius: { value: cfg.radius },
+          uPhaseOffset: { value: cfg.phaseOffset },
+          uColor: { value: this.primaryColor.clone() },
+          uOpacity: { value: 0 }
+        },
+        vertexShader: VOICE_RIBBON_VERT,
+        fragmentShader: VOICE_RIBBON_FRAG,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        depthTest: true
+      });
+
+      const loop = new THREE.LineLoop(geom, mat);
+      loop.frustumCulled = false;
+      this.voiceRibbonMats.push(mat);
+      this.voiceRibbonGroup.add(loop);
+    });
+  }
+
+  private buildShockwaveRings(): void {
+    const planeGeom = new THREE.PlaneGeometry(2.0, 2.0);
+    for (let i = 0; i < SHOCK_RING_POOL_SIZE; i++) {
+      const mat = new THREE.ShaderMaterial({
+        uniforms: {
+          uColor: { value: this.primaryColor.clone() },
+          uProgress: { value: 0 },
+          uOpacity: { value: 0 }
+        },
+        vertexShader: SHOCK_RING_VERT,
+        fragmentShader: SHOCK_RING_FRAG,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        depthTest: true,
+        side: THREE.DoubleSide
+      });
+      const mesh = new THREE.Mesh(planeGeom, mat);
+      mesh.visible = false;
+      mesh.frustumCulled = false;
+      this.coreGroup.add(mesh);
+      this.shockRingPool.push({
+        active: false,
+        elapsed: 0,
+        duration: 0.62,
+        maxScale: 4.85,
+        intensity: 1.0,
+        mesh,
+        mat
+      });
+    }
+  }
+
+  public triggerEnergyShockwaveRing(intensity = 1.0, dual = false): void {
+    const count = dual ? 2 : 1;
+    for (let k = 0; k < count; k++) {
+      const slot = this.shockRingPool[this.shockRingCursor % SHOCK_RING_POOL_SIZE];
+      this.shockRingCursor++;
+      slot.active = true;
+      slot.elapsed = k * -0.055;
+      slot.duration = this.fastGearActive ? 0.50 : 0.64;
+      slot.maxScale = dual ? (k === 0 ? 5.2 : 4.2) : 4.65;
+      slot.intensity = Math.max(0.5, Math.min(1.6, intensity));
+
+      // Orient in dramatic 3D perspective around Core
+      const tiltX = k === 1 ? -0.62 : 0.52 + (Math.random() - 0.5) * 0.35;
+      const tiltY = (Math.random() - 0.5) * 0.55;
+      const tiltZ = k === 1 ? 0.48 : -0.28 + (Math.random() - 0.5) * 0.35;
+      slot.mesh.rotation.set(tiltX, tiltY, tiltZ);
+      slot.mesh.scale.setScalar(0.55);
+      slot.mesh.visible = true;
+      (slot.mat.uniforms.uColor.value as THREE.Color).copy(
+        dual && k === 1 ? this.cognitionColor : this.primaryColor
+      );
+      (slot.mat.uniforms.uProgress.value as number) = 0;
+      (slot.mat.uniforms.uOpacity.value as number) = slot.intensity;
+    }
+
+    // Couple with particle radial wave from Core origin
+    this.shockwaveOrigin.set(0, 0, 0);
+    this.shockwaveTime = 0.001;
+  }
+
+  private buildOrbitalBeacons(): void {
+    const diamondGeom = new THREE.OctahedronGeometry(0.024, 0);
+
+    const reticleVerts = new Float32Array(48 * 3);
+    for (let i = 0; i < 48; i++) {
+      const a = (i / 48) * Math.PI * 2;
+      reticleVerts[i * 3] = Math.cos(a) * 0.042;
+      reticleVerts[i * 3 + 1] = Math.sin(a) * 0.042;
+      reticleVerts[i * 3 + 2] = 0;
+    }
+    const reticleGeom = new THREE.BufferGeometry();
+    reticleGeom.setAttribute('position', new THREE.BufferAttribute(reticleVerts, 3));
+
+    const upEuler = new THREE.Euler();
+
+    for (const def of ORBITAL_DEFINITIONS) {
+      upEuler.set(def.tiltX, 0, def.tiltZ, 'XYZ');
+      const orbitQuat = new THREE.Quaternion().setFromEuler(upEuler);
+
+      const railPos = new Float32Array(RAIL_SEGMENTS * 3);
+      const railAngles = new Float32Array(RAIL_SEGMENTS);
+      const localPt = new THREE.Vector3();
+      for (let i = 0; i < RAIL_SEGMENTS; i++) {
+        const a = (i / RAIL_SEGMENTS) * Math.PI * 2;
+        railAngles[i] = a;
+        localPt.set(Math.cos(a) * def.radius, 0, Math.sin(a) * def.radius).applyQuaternion(orbitQuat);
+        railPos[i * 3] = localPt.x;
+        railPos[i * 3 + 1] = localPt.y;
+        railPos[i * 3 + 2] = localPt.z;
+      }
+      const railGeom = new THREE.BufferGeometry();
+      railGeom.setAttribute('position', new THREE.BufferAttribute(railPos, 3));
+      railGeom.setAttribute('aAngle', new THREE.BufferAttribute(railAngles, 1));
+
+      const railMat = new THREE.ShaderMaterial({
+        uniforms: {
+          uColor: { value: this.primaryColor.clone() },
+          uPhase: { value: def.phase0 },
+          uBaseOpacity: { value: 0.15 },
+          uCometOpacity: { value: 0.42 }
+        },
+        vertexShader: RAIL_VERT,
+        fragmentShader: RAIL_FRAG,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        depthTest: true
+      });
+      const rail = new THREE.LineLoop(railGeom, railMat);
+      rail.frustumCulled = false;
+      this.coreGroup.add(rail);
+
+      const group = new THREE.Group();
+      const localPos = new THREE.Vector3(
+        Math.cos(def.phase0) * def.radius,
+        0,
+        Math.sin(def.phase0) * def.radius
+      ).applyQuaternion(orbitQuat);
+      group.position.copy(localPos);
+
+      const diamondMat = new THREE.MeshBasicMaterial({
+        color: this.primaryColor,
+        transparent: true,
+        depthWrite: false,
+        depthTest: true,
+        opacity: 0.88
+      });
+      const diamond = new THREE.Mesh(diamondGeom, diamondMat);
+
+      const reticleMat = new THREE.LineBasicMaterial({
+        color: this.primaryColor,
+        transparent: true,
+        opacity: 0.55,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        depthTest: true
+      });
+      const reticle = new THREE.LineLoop(reticleGeom, reticleMat);
+
+      group.add(diamond, reticle);
+      this.coreGroup.add(group);
+
+      this.orbitalBeacons.push({
+        def,
+        phase: def.phase0,
+        orbitQuat,
+        group,
+        diamond,
+        diamondMat,
+        reticle,
+        reticleMat,
+        rail,
+        railMat,
+        worldPos: new THREE.Vector3(),
+        activeBoost: 0,
+        arrivalFlash: 0,
+        currentRailBase: 0.15,
+        currentRailComet: 0.42
+      });
+    }
+  }
+
+  private buildSignalPulses(): void {
+    const progress = new Float32Array(SIGNAL_TRAIL_POINTS);
+    for (let i = 0; i < SIGNAL_TRAIL_POINTS; i++) {
+      progress[i] = i / (SIGNAL_TRAIL_POINTS - 1);
+    }
+    const progressAttr = new THREE.BufferAttribute(progress, 1);
+    const dpr = this.getDprLimit();
+
+    for (let i = 0; i < SIGNAL_POOL_SIZE; i++) {
+      const positions = new Float32Array(SIGNAL_TRAIL_POINTS * 3);
+      const lineGeom = new THREE.BufferGeometry();
+      lineGeom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      lineGeom.setAttribute('aProgress', progressAttr);
+
+      const lineMat = new THREE.ShaderMaterial({
+        uniforms: {
+          uColor: { value: this.primaryColor.clone() },
+          uFade: { value: 1.0 }
+        },
+        vertexShader: SIGNAL_LINE_VERT,
+        fragmentShader: SIGNAL_LINE_FRAG,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        depthTest: true
+      });
+      const line = new THREE.Line(lineGeom, lineMat);
+      line.frustumCulled = false;
+      line.visible = false;
+      this.coreGroup.add(line);
+
+      const headPos = new Float32Array(3);
+      const headGeom = new THREE.BufferGeometry();
+      headGeom.setAttribute('position', new THREE.BufferAttribute(headPos, 3));
+
+      const headMat = new THREE.ShaderMaterial({
+        uniforms: {
+          uColor: { value: this.primaryColor.clone() },
+          uFade: { value: 1.0 },
+          uPixelRatio: { value: dpr }
+        },
+        vertexShader: SIGNAL_HEAD_VERT,
+        fragmentShader: SIGNAL_HEAD_FRAG,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        depthTest: true
+      });
+      const head = new THREE.Points(headGeom, headMat);
+      head.frustumCulled = false;
+      head.visible = false;
+      this.coreGroup.add(head);
+
+      this.signalPool.push({
+        active: false,
+        from: 'CORE',
+        to: 'COGNITION',
+        elapsed: 0,
+        duration: 0.175,
+        color: new THREE.Color(),
+        line,
+        lineGeom,
+        lineMat,
+        positions,
+        head,
+        headGeom,
+        headMat,
+        headPos
+      });
+    }
+  }
+
+  public launchSignalPulse(
+    from: OrbitalNodeId | 'CORE',
+    to: OrbitalNodeId | 'CORE',
+    role: 'cognition' | 'tool' | 'compile' | 'accent' = 'accent'
+  ): void {
+    if (from === to) return;
+    const key = `${from}->${to}`;
+    const nowPerf = performance.now();
+    if (key === this.lastSignalKey && nowPerf - this.lastSignalPerf < 80) {
+      return;
+    }
+    this.lastSignalKey = key;
+    this.lastSignalPerf = nowPerf;
+
+    let slot = this.signalPool.find((s) => !s.active);
+    if (!slot) {
+      slot = this.signalPool.reduce((oldest, cur) =>
+        cur.elapsed > oldest.elapsed ? cur : oldest
+      );
+    }
+
+    slot.active = true;
+    slot.from = from;
+    slot.to = to;
+    slot.elapsed = 0;
+    slot.duration = this.fastGearActive ? 0.11 : 0.17;
+
+    if (role === 'cognition') {
+      slot.color.copy(this.cognitionColor);
+    } else if (role === 'compile' || role === 'tool') {
+      slot.color.copy(this.okColor);
+    } else {
+      slot.color.copy(this.primaryColor);
+    }
+
+    (slot.lineMat.uniforms.uColor.value as THREE.Color).copy(slot.color);
+    (slot.headMat.uniforms.uColor.value as THREE.Color).copy(slot.color);
+    slot.line.visible = true;
+    slot.head.visible = true;
+    this.updateSignalSlotGeometry(slot, 0.01);
+  }
+
+  private sampleSignalArc(
+    from: OrbitalNodeId | 'CORE',
+    to: OrbitalNodeId | 'CORE',
+    u: number,
+    outVec: THREE.Vector3
+  ): void {
+    const fromBeacon = from === 'CORE' ? null : this.orbitalBeacons.find((b) => b.def.id === from);
+    const toBeacon = to === 'CORE' ? null : this.orbitalBeacons.find((b) => b.def.id === to);
+
+    const p0 = this.tempVecB.set(0, 0, 0);
+    if (fromBeacon) p0.copy(fromBeacon.group.position);
+    const p1 = this.tempVecC.set(0, 0, 0);
+    if (toBeacon) p1.copy(toBeacon.group.position);
+
+    if (fromBeacon && toBeacon) {
+      const r0 = fromBeacon.def.radius;
+      const r1 = toBeacon.def.radius;
+      const d0 = this.tempVecD.copy(p0).normalize();
+      const d1 = this.tempVecE.copy(p1).normalize();
+      outVec.copy(d0).multiplyScalar(1 - u).addScaledVector(d1, u);
+      if (outVec.lengthSq() < 0.08) {
+        outVec.y += 0.45 * Math.sin(u * Math.PI);
+      }
+      outVec.normalize();
+      const r = THREE.MathUtils.lerp(r0, r1, u) + 0.18 * Math.sin(u * Math.PI);
+      outVec.multiplyScalar(r);
+      return;
+    }
+
+    const satBeacon = toBeacon ?? fromBeacon;
+    const ctrl = this.tempVecD.copy(p0).add(p1).multiplyScalar(0.5);
+    if (satBeacon) {
+      const satPos = satBeacon.group.position;
+      const normal = this.tempVecE.copy(this.tempUpAxis).applyQuaternion(satBeacon.orbitQuat);
+      const tangent = this.tempVecF.copy(normal).cross(satPos);
+      if (tangent.lengthSq() > 0.0001) {
+        tangent.normalize();
+        ctrl.addScaledVector(tangent, 0.78);
+      }
+    }
+    const inv = 1 - u;
+    outVec
+      .copy(p0)
+      .multiplyScalar(inv * inv)
+      .addScaledVector(ctrl, 2 * inv * u)
+      .addScaledVector(p1, u * u);
+  }
+
+  private updateSignalSlotGeometry(slot: SignalPulseSlot, progress: number): void {
+    const tailLen = 0.36;
+    for (let i = 0; i < SIGNAL_TRAIL_POINTS; i++) {
+      const frac = i / (SIGNAL_TRAIL_POINTS - 1);
+      const u = THREE.MathUtils.clamp(progress - (1 - frac) * tailLen, 0, 1);
+      this.sampleSignalArc(slot.from, slot.to, u, this.tempVecA);
+      slot.positions[i * 3] = this.tempVecA.x;
+      slot.positions[i * 3 + 1] = this.tempVecA.y;
+      slot.positions[i * 3 + 2] = this.tempVecA.z;
+    }
+    (slot.lineGeom.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+
+    this.sampleSignalArc(slot.from, slot.to, THREE.MathUtils.clamp(progress, 0, 1), this.tempVecA);
+    slot.headPos[0] = this.tempVecA.x;
+    slot.headPos[1] = this.tempVecA.y;
+    slot.headPos[2] = this.tempVecA.z;
+    (slot.headGeom.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+
+    const fade = progress > 0.8 ? Math.max(0, (1 - progress) / 0.2) : 1.0;
+    (slot.lineMat.uniforms.uFade.value as number) = fade;
+    (slot.headMat.uniforms.uFade.value as number) = fade;
+  }
+
+  private buildFftHalo(): void {
+    this.fftTexture = new THREE.DataTexture(
+      this.fftData,
+      FFT_BINS,
+      1,
+      THREE.RedFormat,
+      THREE.UnsignedByteType
+    );
+    this.fftTexture.minFilter = THREE.LinearFilter;
+    this.fftTexture.magFilter = THREE.LinearFilter;
+    this.fftTexture.wrapS = THREE.RepeatWrapping;
+    this.fftTexture.needsUpdate = true;
+
+    const angles = new Float32Array(HALO_SEGMENTS);
+    const dummyPos = new Float32Array(HALO_SEGMENTS * 3);
+    for (let i = 0; i < HALO_SEGMENTS; i++) {
+      const a = (i / HALO_SEGMENTS) * Math.PI * 2;
+      angles[i] = i / HALO_SEGMENTS;
+      dummyPos[i * 3] = Math.cos(a) * 2.15;
+      dummyPos[i * 3 + 1] = Math.sin(a) * 2.15;
+      dummyPos[i * 3 + 2] = 0;
+    }
+
+    this.haloGeom = new THREE.BufferGeometry();
+    this.haloGeom.setAttribute('position', new THREE.BufferAttribute(dummyPos, 3));
+    this.haloGeom.setAttribute('aProgress', new THREE.BufferAttribute(angles, 1));
+
+    this.haloMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uFftTex: { value: this.fftTexture },
+        uColor: { value: this.primaryColor },
+        uAudioLevel: { value: 0 },
+        uTime: { value: 0 },
+        uOpacityMult: { value: 1.0 }
+      },
+      vertexShader: /* glsl */ `
+        attribute float aProgress;
+        uniform sampler2D uFftTex;
+        uniform float uAudioLevel;
+        uniform float uTime;
+        varying float vAmp;
+        void main() {
+          float fft = texture2D(uFftTex, vec2(aProgress, 0.5)).r;
+          vAmp = fft;
+          float baseR = 2.18 + 0.032 * sin(aProgress * 12.566 + uTime * 2.4);
+          float r = baseR + fft * (0.20 + uAudioLevel * 0.18);
+          float angle = aProgress * 6.2831853;
+          vec3 p = vec3(cos(angle) * r, sin(angle) * r, (fft - 0.2) * 0.14);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform vec3 uColor;
+        uniform float uOpacityMult;
+        varying float vAmp;
+        void main() {
+          gl_FragColor = vec4(mix(uColor, vec3(1.0), vAmp * 0.48), (0.30 + vAmp * 0.56) * uOpacityMult);
+        }
+      `,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: true
+    });
+
+    const haloLine = new THREE.LineLoop(this.haloGeom, this.haloMat);
+    this.coreGroup.add(haloLine);
+  }
+
+  public setUnifiedPalette(pal: UnifiedPalette): void {
+    this.targetBgColor.set(pal.bgHex);
+    this.targetPrimaryColor.set(pal.primaryHex);
+    this.targetCognitionColor.set(pal.cognitionHex);
+    this.targetOkColor.set(pal.okHex);
+    this.targetFaultColor.set(pal.faultHex);
+  }
+
+  public setTheme(themeId: ThemeId): void {
+    this.currentTheme = themeId;
+    this.setUnifiedPalette(resolveUnifiedPalette(this.currentTheme, this.currentMood));
+  }
+
+  public setProjectionActive(active: boolean): void {
+    if (!this.directorActive && !this.manualPodFocus) {
+      this.targetCoreY = active ? 0.08 : 0.14;
+    }
+  }
+
+  public setTargetCoreOffset(x: number, y = 0.14): void {
+    this.targetCoreX = x;
+    this.targetCoreY = y;
+  }
+
+  public setMood(mood: CoreMood): void {
+    this.currentMood = mood;
+    const profile = MOOD_PROFILES[mood] ?? MOOD_PROFILES.CALM;
+    this.targetMoodTurbulence = profile.turbulence;
+    this.targetMoodSpinFactor = profile.spinFactor;
+    this.setUnifiedPalette(resolveUnifiedPalette(this.currentTheme, this.currentMood));
+  }
+
+  public setOrbitalBrake(factor: number): void {
+    this.targetOrbitalBrake = Math.max(0.12, Math.min(1.0, factor));
+  }
+
+  public setCoreReadoutActive(active: boolean): void {
+    this.targetCoreReadoutActive = active ? 1 : 0;
+  }
+
+  public setPreSpeakImplosion(level: number): void {
+    this.targetImplosion = THREE.MathUtils.clamp(level, 0, 1);
+  }
+
+  public setDirectorTarget(
+    target: OrbitalNodeId | 'CORE_SPEAK' | 'IDLE',
+    podZone?: PodZone | null
+  ): void {
+    this.directorTarget = target;
+    this.directorActive = target !== 'IDLE';
+    this.activePodZone = podZone ?? null;
+    if (this.directorActive) {
+      this.manualPodFocus = null;
+      if (target !== 'CORE_SPEAK' && podZone) {
+        const podOnLeft = podZone.startsWith('left');
+        const podUpper = podZone.endsWith('upper');
+        // Dramatic Core Sidestep opposite to the open Full Inspector Pod
+        this.targetCoreX = podOnLeft ? 0.88 : -0.88;
+        this.targetCoreY = podUpper ? 0.04 : 0.18;
+      } else {
+        this.targetCoreX = 0;
+        this.targetCoreY = 0.12;
+      }
+    } else {
+      this.targetCoreX = 0;
+      this.targetCoreY = 0.14;
+    }
+  }
+
+  public setFastGear(fast: boolean): void {
+    const wasFast = this.fastGearActive;
+    this.fastGearActive = fast;
+    this.targetStateBOverdrive = fast ? 1 : 0;
+    if (fast && !wasFast) {
+      this.bloomSurge = Math.max(this.bloomSurge, 0.36);
+      this.triggerEnergyShockwaveRing(1.25, true);
+    }
+  }
+
+  public triggerCameraSnapFx(
+    ndcX: number,
+    ndcY: number,
+    strength = 0.65,
+    fovKickDeg = 11.0,
+    shakeMs = 185
+  ): void {
+    this.snapFovKickDeg = Math.max(this.snapFovKickDeg, fovKickDeg);
+    this.impactBurst = Math.max(this.impactBurst, strength * 1.15);
+    this.bloomSurge = Math.max(this.bloomSurge, strength * 0.62);
+
+    this.shakeDurationSec = THREE.MathUtils.clamp(shakeMs / 1000, 0.14, 0.22);
+    this.shakeRemainingSec = this.shakeDurationSec;
+    this.shakeAmplitude = 0.036 + strength * 0.038;
+    this.shakeSeed = Math.random() * 100;
+
+    this.waveCenterUV.set(
+      THREE.MathUtils.clamp(ndcX * 0.5 + 0.5, 0.1, 0.9),
+      THREE.MathUtils.clamp(ndcY * 0.5 + 0.5, 0.1, 0.9)
+    );
+    this.waveProgress = 0.02;
+    this.waveStrength = Math.max(this.waveStrength, strength);
+  }
+
+  public nudgeOrbit(dYaw: number, dPitch: number): void {
+    this.orbitVelYaw += dYaw;
+    this.orbitVelPitch += dPitch;
+  }
+
+  public getNodeWorldNdc(nodeId: OrbitalNodeId | 'CORE_SPEAK' | 'IDLE'): { x: number; y: number } {
+    if (nodeId === 'CORE_SPEAK' || nodeId === 'IDLE') {
+      return { x: 0, y: 0 };
+    }
+    const beacon = this.orbitalBeacons.find((b) => b.def.id === nodeId);
+    if (!beacon) return { x: 0, y: 0 };
+    this.coreGroup.updateMatrixWorld();
+    beacon.group.getWorldPosition(this.tempProjVec).project(this.camera);
+    return {
+      x: THREE.MathUtils.clamp(this.tempProjVec.x, -0.95, 0.95),
+      y: THREE.MathUtils.clamp(this.tempProjVec.y, -0.95, 0.95)
+    };
+  }
+
+  public setManualPodFocus(
+    nodeId: OrbitalNodeId,
+    dockSide: 'left' | 'right',
+    zone?: PodZone
+  ): void {
+    this.manualPodFocus = { nodeId, dockSide, zone };
+    this.directorActive = false;
+    this.directorTarget = 'IDLE';
+    this.activePodZone = zone ?? null;
+    this.targetCoreX = dockSide === 'right' ? -0.84 : 0.84;
+    this.targetCoreY = zone ? (zone.endsWith('upper') ? 0.04 : 0.18) : 0.08;
+  }
+
+  public resetCameraToDefault(): void {
+    this.manualPodFocus = null;
+    this.directorActive = false;
+    this.directorTarget = 'IDLE';
+    this.activePodZone = null;
+    this.targetCoreX = 0;
+    this.targetCoreY = 0.14;
+    this.targetCameraZ = 5.15;
+  }
+
+  public releaseDirectorControl(): void {
+    this.directorActive = false;
+    this.directorTarget = 'IDLE';
+    this.activePodZone = null;
+    this.manualPodFocus = null;
+    this.targetCoreX = 0;
+    this.targetCameraZ = THREE.MathUtils.clamp(this.currentCamPos.z, 2.8, 8.0);
+  }
+
+  public getDiagnostics(): {
+    exposure: number;
+    bloomThreshold: number;
+    orbitalBrake: number;
+    coreOffsetX: number;
+    mood: CoreMood;
+    orbitYaw: number;
+    orbitPitch: number;
+    cameraFov: number;
+    rackFocus: number;
+    activeSignals: number;
+    camPos: [number, number, number];
+    camLook: [number, number, number];
+  } {
+    let activeSignals = 0;
+    for (const s of this.signalPool) {
+      if (s.active) activeSignals++;
+    }
+    return {
+      exposure: this.renderer?.toneMappingExposure ?? 0.98,
+      bloomThreshold: this.post?.getBloomThreshold() ?? 0.68,
+      orbitalBrake: Number(this.currentOrbitalBrake.toFixed(2)),
+      coreOffsetX: Number(this.coreGroup.position.x.toFixed(2)),
+      mood: this.currentMood,
+      orbitYaw: Number(this.orbitYaw.toFixed(3)),
+      orbitPitch: Number(this.orbitPitch.toFixed(3)),
+      cameraFov: Number(this.camera.fov.toFixed(2)),
+      rackFocus: Number(this.currentRackFocus.toFixed(2)),
+      activeSignals,
+      camPos: [
+        Number(this.currentCamPos.x.toFixed(2)),
+        Number(this.currentCamPos.y.toFixed(2)),
+        Number(this.currentCamPos.z.toFixed(2))
+      ],
+      camLook: [
+        Number(this.currentLookAt.x.toFixed(2)),
+        Number(this.currentLookAt.y.toFixed(2)),
+        Number(this.currentLookAt.z.toFixed(2))
+      ]
+    };
+  }
+
+  public setState(state: SystemState): void {
+    switch (state) {
+      case 'COGNITION_STREAM':
+        this.targetStateValue = 1;
+        break;
+      case 'SYNTHESIS_STREAM':
+        this.targetStateValue = 2;
+        break;
+      case 'FAULT_RECOVERY':
+        this.targetStateValue = 3;
+        break;
+      default:
+        this.targetStateValue = 0;
+        break;
+    }
+  }
+
+  public setGfxMode(mode: GfxMode): void {
+    this.gfxMode = mode;
+    this.particleGeom.setDrawRange(0, mode === 'ECO' ? ECO_PARTICLES : MAX_PARTICLES);
+    if (this.renderer) {
+      const dpr = this.getDprLimit();
+      this.renderer.setPixelRatio(dpr);
+      (this.particleMat.uniforms.uPixelRatio.value as number) = dpr;
+      for (const s of this.signalPool) {
+        (s.headMat.uniforms.uPixelRatio.value as number) = dpr;
+      }
+      this.resize(window.innerWidth, window.innerHeight);
+    }
+  }
+
+  public setPointerScreen(clientX: number, clientY: number): void {
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    this.pointerNDC.set((clientX / w) * 2 - 1, -(clientY / h) * 2 + 1);
+  }
+
+  public triggerShockwave(clientX: number, clientY: number): void {
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    const ndc = new THREE.Vector2((clientX / w) * 2 - 1, -(clientY / h) * 2 + 1);
+
+    this.raycaster.setFromCamera(ndc, this.camera);
+    const target = new THREE.Vector3();
+    if (this.raycaster.ray.intersectPlane(this.hitPlane, target)) {
+      this.shockwaveOrigin.copy(target);
+    } else {
+      this.shockwaveOrigin.set(0, 0, 0);
+    }
+
+    this.shockwaveTime = 0.001;
+    this.waveCenterUV.set(clientX / w, 1 - clientY / h);
+    this.waveProgress = 0;
+    this.waveStrength = 1;
+  }
+
+  public triggerKeystrokeImpulse(): void {
+    this.keystrokeImpulse = Math.min(1, this.keystrokeImpulse + 0.38);
+  }
+
+  public triggerPhaseLock(): void {
+    this.targetImplosion = 0;
+    this.currentImplosion = 0;
+    this.phaseLockImpulse = 1.25;
+    this.triggerEnergyShockwaveRing(1.45, true);
+    this.triggerCameraSnapFx(0, 0, 0.95, 11.0, 215);
+  }
+
+  public setTokenVelocity(tokPerSec: number): void {
+    this.tokenVelocity = Math.min(2.2, tokPerSec / 60);
+  }
+
+  public beginOrbitDrag(): void {
+    this.isOrbitDragging = true;
+  }
+
+  public addOrbitDelta(dx: number, dy: number): void {
+    const yawStep = dx * 0.0065;
+    const pitchStep = dy * 0.0055;
+    this.orbitYaw += yawStep;
+    this.orbitPitch = Math.max(-1.15, Math.min(1.15, this.orbitPitch + pitchStep));
+    this.orbitVelYaw = yawStep * 28;
+    this.orbitVelPitch = pitchStep * 24;
+  }
+
+  public endOrbitDrag(): void {
+    this.isOrbitDragging = false;
+  }
+
+  public adjustZoom(deltaY: number): void {
+    this.targetCameraZ = Math.max(2.8, Math.min(8.0, this.targetCameraZ + deltaY * 0.0032));
+  }
+
+  public getZoomRatio(): number {
+    return 5.15 / Math.max(1.0, this.currentCamPos.distanceTo(this.currentLookAt));
+  }
+
+  public setOverchargeTarget(val: number): void {
+    this.targetOvercharge = Math.max(0, Math.min(1, val));
+  }
+
+  public getOverchargeLevel(): number {
+    return this.currentOvercharge;
+  }
+
+  public triggerOverchargeBurst(clientX: number, clientY: number): void {
+    this.targetOvercharge = 0;
+    this.phaseLockImpulse = 1.35;
+    this.triggerEnergyShockwaveRing(1.5, true);
+    this.triggerShockwave(clientX, clientY);
+    this.waveStrength = 1.45;
+    this.impactBurst = 1.1;
+    this.bloomSurge = 0.65;
+  }
+
+  public triggerBootIgnition(): void {
+    this.bootProgress = 0;
+    this.triggerEnergyShockwaveRing(1.15, true);
+  }
+
+  public feedVocalDynamics(pulse: number, formant: number, breath = 0): void {
+    this.vocalPulse = pulse;
+    this.vocalFormant = formant;
+    this.vocalBreath = breath;
+  }
+
+  public setSignatureSeed(sig: string | undefined): void {
+    if (!sig) {
+      this.sigSeedOffsets = [0, 0, 0];
+      return;
+    }
+    let h = 2166136261;
+    const len = Math.min(sig.length, 256);
+    for (let i = 0; i < len; i++) {
+      h ^= sig.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    this.sigSeedOffsets = [
+      (((h & 0xff) / 255) - 0.5) * 0.45,
+      ((((h >> 8) & 0xff) / 255) - 0.5) * 0.45,
+      ((((h >> 16) & 0xff) / 255) - 0.5) * 0.45
+    ];
+  }
+
+  public projectCallouts(width: number, height: number): CoreProjectionSnapshot {
+    this.coreGroup.updateMatrixWorld();
+
+    this.tempCenterVec.set(0, 0, 0).applyMatrix4(this.coreGroup.matrixWorld);
+    const coreCamDist = Math.max(0.5, this.camera.position.distanceTo(this.tempCenterVec));
+    const coreDepthScale = THREE.MathUtils.clamp(5.15 / coreCamDist, 0.68, 1.55);
+    this.tempCenterVec.project(this.camera);
+    const coreX = (this.tempCenterVec.x * 0.5 + 0.5) * width;
+    const coreY = (-this.tempCenterVec.y * 0.5 + 0.5) * height;
+
+    this.tempEdgeVec.set(2.35, 0, 0).applyMatrix4(this.coreGroup.matrixWorld).project(this.camera);
+    const edgeX = (this.tempEdgeVec.x * 0.5 + 0.5) * width;
+    const coreRadiusPx = Math.max(64, Math.abs(edgeX - coreX));
+    const silhouetteRadiusPx = Math.max(46, coreRadiusPx * 0.58);
+
+    const callouts: ProjectedCallout[] = this.orbitalBeacons.map((beacon) => {
+      beacon.group.getWorldPosition(this.tempProjVec);
+      beacon.worldPos.copy(this.tempProjVec);
+      const worldX = this.tempProjVec.x;
+      const worldY = this.tempProjVec.y;
+      const worldZ = this.tempProjVec.z;
+      const camDist = Math.max(0.5, this.camera.position.distanceTo(this.tempProjVec));
+      const depthScale = THREE.MathUtils.clamp(5.15 / camDist, 0.68, 1.55);
+
+      this.tempProjVec.project(this.camera);
+      const ndcX = this.tempProjVec.x;
+      const ndcY = this.tempProjVec.y;
+      const px = (ndcX * 0.5 + 0.5) * width;
+      const py = (-ndcY * 0.5 + 0.5) * height;
+      const behind = this.tempProjVec.z > 1;
+
+      const isBehindDepth = camDist > coreCamDist + 0.12;
+      const distToCoreCenterPx = Math.hypot(px - coreX, py - coreY);
+      const radialCoverage = isBehindDepth
+        ? THREE.MathUtils.clamp(1 - distToCoreCenterPx / silhouetteRadiusPx, 0, 1)
+        : 0;
+      const hemisphereFade = isBehindDepth
+        ? THREE.MathUtils.clamp((camDist - coreCamDist) / 2.2, 0, 0.45)
+        : 0;
+      const occlusion = THREE.MathUtils.clamp(Math.max(radialCoverage, hemisphereFade), 0, 1);
+      const behindCore = isBehindDepth && radialCoverage > 0.12;
+
+      return {
+        id: beacon.def.id,
+        label: beacon.def.label,
+        x: px,
+        y: py,
+        ndcX,
+        ndcY,
+        worldX,
+        worldY,
+        worldZ,
+        behind,
+        behindCore,
+        occlusion,
+        camDist,
+        depthScale
+      };
+    });
+
+    return {
+      coreX,
+      coreY,
+      coreRadiusPx,
+      coreCamDist,
+      coreDepthScale,
+      coreRotX: this.coreGroup.rotation.x,
+      coreRotY: this.coreGroup.rotation.y,
+      callouts
+    };
+  }
+
+  public feedFftBins(bins: Uint8Array, audioLevel: number): void {
+    const len = Math.min(bins.length, this.fftData.length);
+    for (let i = 0; i < len; i++) {
+      this.fftData[i] = bins[i];
+    }
+    this.fftTexture.needsUpdate = true;
+    this.audioLevel = audioLevel;
+  }
+
+  public resize(width: number, height: number): void {
+    if (!this.renderer) return;
+    const w = Math.max(1, width);
+    const h = Math.max(1, height);
+    const dpr = this.getDprLimit();
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(dpr);
+    this.renderer.setSize(w, h, false);
+    this.post?.setSize(w, h, dpr);
+    (this.particleMat.uniforms.uPixelRatio.value as number) = dpr;
+    for (const s of this.signalPool) {
+      (s.headMat.uniforms.uPixelRatio.value as number) = dpr;
+    }
+  }
+
+  public updateAndRender(dt: number): void {
+    if (!this.active || !this.renderer || this.contextLost) return;
+
+    const clampedDt = Math.min(dt, 0.05);
+    this.elapsedTime += clampedDt;
+
+    const lerpRate = 1 - Math.exp(-8.5 * clampedDt);
+    const colorRate = 1 - Math.exp(-7 * clampedDt);
+
+    this.smoothPointerNDC.lerp(this.pointerNDC, lerpRate);
+    this.raycaster.setFromCamera(this.smoothPointerNDC, this.camera);
+    this.raycaster.ray.intersectPlane(this.hitPlane, this.pointer3D);
+
+    this.currentStateValue += (this.targetStateValue - this.currentStateValue) * lerpRate;
+    this.keystrokeImpulse *= Math.exp(-10 * clampedDt);
+    this.phaseLockImpulse *= Math.exp(-5.5 * clampedDt);
+    this.snapFovKickDeg *= Math.exp(-14 * clampedDt);
+    this.impactBurst *= Math.exp(-12 * clampedDt);
+    this.bloomSurge *= Math.exp(-7.5 * clampedDt);
+
+    this.currentStateBOverdrive +=
+      (this.targetStateBOverdrive - this.currentStateBOverdrive) * (1 - Math.exp(-7.5 * clampedDt));
+    this.currentImplosion +=
+      (this.targetImplosion - this.currentImplosion) * (1 - Math.exp(-16 * clampedDt));
+
+    const ocRate =
+      this.targetOvercharge > this.currentOvercharge
+        ? 1 - Math.exp(-2.8 * clampedDt)
+        : 1 - Math.exp(-9 * clampedDt);
+    this.currentOvercharge += (this.targetOvercharge - this.currentOvercharge) * ocRate;
+    this.currentCoreReadoutActive +=
+      (this.targetCoreReadoutActive - this.currentCoreReadoutActive) * lerpRate;
+
+    if (this.bootProgress < 1) {
+      this.bootProgress = Math.min(1, this.bootProgress + clampedDt / 1.35);
+    }
+    const bootEase = 1 - Math.pow(1 - this.bootProgress, 3);
+    const bootScale = 0.04 + 0.96 * bootEase;
+
+    if (!this.isOrbitDragging) {
+      this.orbitYaw += this.orbitVelYaw * clampedDt;
+      this.orbitPitch = Math.max(-1.18, Math.min(1.18, this.orbitPitch + this.orbitVelPitch * clampedDt));
+      const velDamp = Math.exp(-3.6 * clampedDt);
+      this.orbitVelYaw *= velDamp;
+      this.orbitVelPitch *= velDamp;
+    }
+
+    if (this.shockwaveTime < 2.0) {
+      this.shockwaveTime += clampedDt;
+    }
+    if (this.waveStrength > 0.001) {
+      this.waveProgress += clampedDt * 1.55;
+      this.waveStrength *= Math.exp(-3.8 * clampedDt);
+    } else {
+      this.waveStrength = 0;
+    }
+
+    // Unified Palette Interpolation
+    this.bgColor.lerp(this.targetBgColor, colorRate);
+    this.primaryColor.lerp(this.targetPrimaryColor, colorRate);
+    this.cognitionColor.lerp(this.targetCognitionColor, colorRate);
+    this.okColor.lerp(this.targetOkColor, colorRate);
+    this.faultColor.lerp(this.targetFaultColor, colorRate);
+
+    this.currentMoodTurbulence += (this.targetMoodTurbulence - this.currentMoodTurbulence) * colorRate;
+    this.currentMoodSpinFactor += (this.targetMoodSpinFactor - this.currentMoodSpinFactor) * colorRate;
+    this.currentOrbitalBrake += (this.targetOrbitalBrake - this.currentOrbitalBrake) * lerpRate;
+
+    // 1. Update Core 3D Orientation, Dramatic Sidestep, Keplerian Beacons & MatrixWorld FIRST
+    const sidestepRate = 1 - Math.exp(-6.8 * clampedDt);
+    const targetRotY = this.smoothPointerNDC.x * 0.24 + this.orbitYaw - this.coreGroup.position.x * 0.16;
+    const targetRotX = -this.smoothPointerNDC.y * 0.18 + this.orbitPitch;
+    this.coreGroup.rotation.y += (targetRotY - this.coreGroup.rotation.y) * lerpRate;
+    this.coreGroup.rotation.x += (targetRotX - this.coreGroup.rotation.x) * lerpRate;
+    this.coreGroup.position.x += (this.targetCoreX - this.coreGroup.position.x) * sidestepRate;
+    this.coreGroup.position.y += (this.targetCoreY - this.coreGroup.position.y) * sidestepRate;
+
+    const focusSlowdown =
+      (this.directorActive && this.directorTarget !== 'IDLE' && this.directorTarget !== 'CORE_SPEAK') ||
+      this.manualPodFocus !== null
+        ? this.fastGearActive
+          ? 0.42
+          : 0.22
+        : 1.0;
+
+    const overdriveOrbitBoost = 1 + this.currentStateBOverdrive * 1.35;
+
+    for (const beacon of this.orbitalBeacons) {
+      beacon.phase +=
+        clampedDt *
+        beacon.def.speed *
+        this.currentMoodSpinFactor *
+        this.currentOrbitalBrake *
+        focusSlowdown *
+        overdriveOrbitBoost;
+      this.tempVecA
+        .set(
+          Math.cos(beacon.phase) * beacon.def.radius,
+          0,
+          Math.sin(beacon.phase) * beacon.def.radius
+        )
+        .applyQuaternion(beacon.orbitQuat);
+      beacon.group.position.copy(this.tempVecA);
+    }
+
+    this.coreGroup.updateMatrixWorld();
+
+    // 2. Ballistic 3D World-Space Camera Director + Full-Pod Opposite-Side Framing + Sharp FOV Kick
+    let smoothPosTime = 0.26;
+    if (this.directorActive && this.directorTarget !== 'IDLE') {
+      if (this.directorTarget === 'CORE_SPEAK') {
+        this.desiredCamPos.set(0, this.targetCoreY, 4.25);
+        this.desiredLookAt.set(0, this.targetCoreY, 0);
+        this.targetFov = 48.0;
+        smoothPosTime = 0.20;
+      } else {
+        const beacon = this.orbitalBeacons.find((b) => b.def.id === this.directorTarget);
+        if (beacon) {
+          beacon.group.getWorldPosition(this.tempVecA);
+          const outDir = this.tempVecB.copy(this.tempVecA).sub(this.coreGroup.position);
+          outDir.y *= 0.55;
+          if (outDir.lengthSq() < 0.001) outDir.set(0, 0, 1);
+          outDir.normalize();
+
+          const rightVec = this.tempVecC.set(0, 1, 0).cross(outDir);
+          if (rightVec.lengthSq() < 0.001) rightVec.set(1, 0, 0);
+          rightVec.normalize();
+
+          // Frame so Full Pod has clean theater room while Core + neuro cloud + active satellite shine opposite
+          const podLeft = this.activePodZone ? this.activePodZone.startsWith('left') : false;
+          const lateralShift = podLeft ? -0.58 : 0.58;
+
+          this.desiredCamPos
+            .copy(this.coreGroup.position)
+            .addScaledVector(outDir, 3.85)
+            .addScaledVector(rightVec, lateralShift * 0.45);
+          this.desiredCamPos.z = Math.max(2.95, this.desiredCamPos.z);
+
+          this.desiredLookAt
+            .copy(this.coreGroup.position)
+            .lerp(this.tempVecA, 0.36)
+            .addScaledVector(rightVec, lateralShift);
+          this.targetFov = 46.5;
+          smoothPosTime = this.fastGearActive ? 0.125 : 0.175;
+        } else {
+          this.desiredCamPos.set(0, 0, this.targetCameraZ);
+          this.desiredLookAt.set(0, this.targetCoreY * 0.35, 0);
+          this.targetFov = 52;
+        }
+      }
+    } else if (this.manualPodFocus) {
+      const beacon = this.orbitalBeacons.find((b) => b.def.id === this.manualPodFocus?.nodeId);
+      if (beacon) {
+        beacon.group.getWorldPosition(this.tempVecA);
+        const outDir = this.tempVecB.copy(this.tempVecA).sub(this.coreGroup.position);
+        outDir.y *= 0.55;
+        if (outDir.lengthSq() < 0.001) outDir.set(0, 0, 1);
+        outDir.normalize();
+
+        const rightVec = this.tempVecC.set(0, 1, 0).cross(outDir);
+        if (rightVec.lengthSq() < 0.001) rightVec.set(1, 0, 0);
+        rightVec.normalize();
+
+        const sideOffset = this.manualPodFocus.dockSide === 'right' ? 0.58 : -0.58;
+        this.desiredCamPos
+          .copy(this.coreGroup.position)
+          .addScaledVector(outDir, 3.95)
+          .addScaledVector(rightVec, sideOffset * 0.45);
+        this.desiredCamPos.z = Math.max(2.95, this.desiredCamPos.z);
+        this.desiredLookAt
+          .copy(this.coreGroup.position)
+          .lerp(this.tempVecA, 0.34)
+          .addScaledVector(rightVec, sideOffset);
+        this.targetFov = 47.0;
+        smoothPosTime = 0.18;
+      } else {
+        this.desiredCamPos.set(0, 0, this.targetCameraZ);
+        this.desiredLookAt.set(0, this.coreGroup.position.y * 0.35, 0);
+        this.targetFov = 52;
+      }
+    } else {
+      this.desiredCamPos.set(0, 0, this.targetCameraZ);
+      this.desiredLookAt.set(0, this.coreGroup.position.y * 0.35, 0);
+      this.targetFov = 52;
+      smoothPosTime = 0.26;
+    }
+
+    const smoothLookTime = smoothPosTime * 0.82;
+    smoothDampVec3(this.currentCamPos, this.desiredCamPos, this.camPosVel, smoothPosTime, clampedDt);
+    smoothDampVec3(this.currentLookAt, this.desiredLookAt, this.lookAtVel, smoothLookTime, clampedDt);
+
+    // Spherical Core-Avoidance Clearance
+    const camOffset = this.tempVecA.copy(this.currentCamPos).sub(this.coreGroup.position);
+    const camCoreDist = camOffset.length();
+    if (camCoreDist < 2.72) {
+      if (camCoreDist < 0.001) {
+        camOffset.set(0, 0.35, 1).normalize();
+      } else {
+        camOffset.divideScalar(camCoreDist);
+      }
+      this.currentCamPos.copy(this.coreGroup.position).addScaledVector(camOffset, 2.72);
+    }
+
+    // Sharp FOV Kick (52° -> 41° capable)
+    const desiredFovWithKick = THREE.MathUtils.clamp(this.targetFov - this.snapFovKickDeg, 40.5, 58.0);
+    this.currentFov += (desiredFovWithKick - this.currentFov) * (1 - Math.exp(-18 * clampedDt));
+    if (Math.abs(this.currentFov - this.camera.fov) > 0.015) {
+      this.camera.fov = this.currentFov;
+      this.camera.updateProjectionMatrix();
+    }
+
+    // Calibrated Micro Camera-Shake (140-220ms)
+    let shakeX = 0;
+    let shakeY = 0;
+    let shakeRoll = 0;
+    if (this.shakeRemainingSec > 0) {
+      this.shakeRemainingSec = Math.max(0, this.shakeRemainingSec - clampedDt);
+      const env = Math.pow(this.shakeRemainingSec / Math.max(0.05, this.shakeDurationSec), 1.65);
+      const tShake = this.elapsedTime * 74 + this.shakeSeed;
+      shakeX = Math.sin(tShake) * this.shakeAmplitude * env;
+      shakeY = Math.cos(tShake * 1.27) * this.shakeAmplitude * 0.85 * env;
+      shakeRoll = Math.sin(tShake * 0.92) * 0.014 * env;
+    }
+
+    const viewDir = this.tempVecA.copy(this.currentLookAt).sub(this.currentCamPos);
+    if (viewDir.lengthSq() > 0.0001) {
+      viewDir.normalize();
+      const camRight = this.tempVecB.copy(viewDir).cross(this.tempVecC.set(0, 1, 0)).normalize();
+      const lateralSpeed = this.camPosVel.dot(camRight);
+      const targetRoll = THREE.MathUtils.clamp(-lateralSpeed * 0.016, -0.052, 0.052);
+      this.currentRoll += (targetRoll - this.currentRoll) * (1 - Math.exp(-12 * clampedDt));
+      const totalRoll = this.currentRoll + shakeRoll;
+      this.camera.up.set(Math.sin(totalRoll), Math.cos(totalRoll), 0);
+    }
+
+    this.camera.position.set(
+      this.currentCamPos.x + shakeX,
+      this.currentCamPos.y + shakeY,
+      this.currentCamPos.z
+    );
+    this.camera.lookAt(this.currentLookAt);
+    this.camera.updateMatrixWorld();
+
+    const isSatFocus =
+      (this.directorActive && this.directorTarget !== 'IDLE' && this.directorTarget !== 'CORE_SPEAK') ||
+      this.manualPodFocus !== null;
+    this.currentRackFocus += ((isSatFocus ? 1 : 0) - this.currentRackFocus) * lerpRate;
+
+    const targetRibbonPresence =
+      (this.targetCoreReadoutActive > 0 || this.vocalPulse > 0.025 ? 1 : 0) *
+      (1 - this.currentRackFocus * 0.55);
+    this.currentVoiceRibbonPresence +=
+      (targetRibbonPresence - this.currentVoiceRibbonPresence) * lerpRate;
+
+    // Update 3D beacon visuals, rails, signals & shockwave rings
+    this.tempInvCoreQuat.copy(this.coreGroup.quaternion).invert();
+    const isCog = Math.max(0, 1 - Math.abs(this.currentStateValue - 1));
+    const isSynth = Math.max(0, 1 - Math.abs(this.currentStateValue - 2));
+    const isFault = Math.max(0, 1 - Math.abs(this.currentStateValue - 3));
+    const activeAccent = this.primaryColor
+      .clone()
+      .lerp(this.cognitionColor, isCog * 0.55)
+      .lerp(this.faultColor, isFault);
+
+    for (const beacon of this.orbitalBeacons) {
+      beacon.arrivalFlash *= Math.exp(-9 * clampedDt);
+      const isTarget =
+        (this.directorActive && this.directorTarget === beacon.def.id) ||
+        this.manualPodFocus?.nodeId === beacon.def.id;
+      const targetBoost = isTarget ? 1 : 0;
+      beacon.activeBoost += (targetBoost - beacon.activeBoost) * lerpRate;
+
+      beacon.group.getWorldPosition(this.tempVecA);
+      const camDist = this.camera.position.distanceTo(this.tempVecA);
+      const distComp = THREE.MathUtils.clamp(camDist / 4.4, 0.38, 1.08);
+      const s =
+        distComp *
+        (1 + beacon.activeBoost * 0.34 + beacon.arrivalFlash * 0.45) *
+        bootScale;
+      beacon.group.scale.setScalar(s);
+      beacon.diamond.rotation.y += clampedDt * (1.3 + beacon.activeBoost * 3.4);
+      beacon.diamond.rotation.x += clampedDt * 0.8;
+      beacon.reticle.quaternion.copy(this.tempInvCoreQuat).multiply(this.camera.quaternion);
+
+      const beaconColor =
+        beacon.def.id === 'COGNITION' && isCog > 0.25 ? this.cognitionColor : activeAccent;
+      // Reduced rack-focus dimming (~28%) so non-target satellites remain visible in 3D space
+      const nonTargetDim = 1 - this.currentRackFocus * (1 - beacon.activeBoost) * 0.28;
+      beacon.diamondMat.color.copy(beaconColor);
+      beacon.diamondMat.opacity = (0.88 + beacon.activeBoost * 0.12) * nonTargetDim;
+      beacon.reticleMat.color.copy(beaconColor);
+      beacon.reticleMat.opacity =
+        (0.50 + beacon.activeBoost * 0.45 + beacon.arrivalFlash * 0.3) * nonTargetDim;
+
+      let targetRailBase = 0.15;
+      let targetRailComet = 0.42;
+      if (isTarget) {
+        targetRailBase = 0.36;
+        targetRailComet = 0.84;
+      } else if (this.currentRackFocus > 0.05) {
+        targetRailBase = THREE.MathUtils.lerp(0.15, 0.10, this.currentRackFocus);
+        targetRailComet = THREE.MathUtils.lerp(0.42, 0.26, this.currentRackFocus);
+      } else if (this.currentCoreReadoutActive > 0.05) {
+        targetRailBase = THREE.MathUtils.lerp(0.15, 0.11, this.currentCoreReadoutActive);
+        targetRailComet = THREE.MathUtils.lerp(0.42, 0.25, this.currentCoreReadoutActive);
+      }
+
+      beacon.currentRailBase += (targetRailBase - beacon.currentRailBase) * lerpRate;
+      beacon.currentRailComet += (targetRailComet - beacon.currentRailComet) * lerpRate;
+      const ru = beacon.railMat.uniforms;
+      (ru.uColor.value as THREE.Color).copy(beaconColor);
+      (ru.uPhase.value as number) = beacon.phase;
+      (ru.uBaseOpacity.value as number) = beacon.currentRailBase;
+      (ru.uCometOpacity.value as number) = beacon.currentRailComet;
+    }
+
+    // Physical 3D orbital signal pulses
+    for (const slot of this.signalPool) {
+      if (!slot.active) continue;
+      slot.elapsed += clampedDt;
+      const u = slot.elapsed / Math.max(0.02, slot.duration);
+      if (u >= 1) {
+        slot.active = false;
+        slot.line.visible = false;
+        slot.head.visible = false;
+        if (slot.to !== 'CORE') {
+          const destBeacon = this.orbitalBeacons.find((b) => b.def.id === slot.to);
+          if (destBeacon) destBeacon.arrivalFlash = 1.0;
+        }
+        continue;
+      }
+      this.updateSignalSlotGeometry(slot, u);
+    }
+
+    // 3D Energy Shockwave Rings
+    for (const ringSlot of this.shockRingPool) {
+      if (!ringSlot.active) continue;
+      ringSlot.elapsed += clampedDt;
+      if (ringSlot.elapsed < 0) {
+        ringSlot.mesh.visible = false;
+        continue;
+      }
+      const u = ringSlot.elapsed / ringSlot.duration;
+      if (u >= 1) {
+        ringSlot.active = false;
+        ringSlot.mesh.visible = false;
+        continue;
+      }
+      ringSlot.mesh.visible = true;
+      const easeOut = 1 - Math.pow(1 - u, 2.6);
+      const scale = THREE.MathUtils.lerp(0.55, ringSlot.maxScale, easeOut) * bootScale;
+      ringSlot.mesh.scale.setScalar(scale);
+      (ringSlot.mat.uniforms.uProgress.value as number) = u;
+      (ringSlot.mat.uniforms.uOpacity.value as number) = ringSlot.intensity;
+    }
+
+    // Gyro containment rings physics + STATE_B Overdrive spin + Pre-Speak Implosion + subtle ~28% rack-focus
+    const spinDir = isCog > 0.4 || this.currentOvercharge > 0.2 ? -1 : 1;
+    const baseSpin =
+      0.28 +
+      isCog * 1.25 +
+      this.currentStateBOverdrive * 2.65 +
+      isSynth * (0.38 + this.tokenVelocity * 0.9) +
+      this.currentOvercharge * 3.9;
+    const spinSpeed = baseSpin * this.currentMoodSpinFactor * this.currentOrbitalBrake;
+    const implosionScale = 1 - this.currentImplosion * 0.22;
+
+    this.rings.forEach((ring, i) => {
+      const sign = i % 2 === 0 ? spinDir : -spinDir;
+      ring.rotation.z += clampedDt * spinSpeed * (0.65 + i * 0.28) * sign;
+      ring.rotation.x +=
+        clampedDt *
+        (0.18 * (i + 1) + this.sigSeedOffsets[i] * 0.45 + this.currentStateBOverdrive * 0.65) *
+        this.currentOrbitalBrake *
+        (1 - this.phaseLockImpulse * 0.85);
+      const scalePulse =
+        (1 +
+          this.phaseLockImpulse * 0.10 +
+          this.audioLevel * 0.035 +
+          this.vocalPulse * 0.018 +
+          this.vocalBreath * 0.01 -
+          this.currentOvercharge * 0.14) *
+        implosionScale *
+        bootScale;
+      ring.scale.setScalar(scalePulse);
+      this.ringMaterials[i].color.copy(activeAccent);
+      this.ringMaterials[i].opacity =
+        this.baseRingOpacities[i] *
+        (1 - this.currentRackFocus * 0.28) *
+        (1 - this.currentCoreReadoutActive * 0.22);
+    });
+
+    this.innerGeodesic.rotation.y +=
+      clampedDt *
+      (0.40 + isCog * 1.45 + this.currentStateBOverdrive * 2.8 + this.currentOvercharge * 3.4) *
+      this.currentMoodSpinFactor *
+      this.currentOrbitalBrake *
+      spinDir;
+    this.innerGeodesic.rotation.x -= clampedDt * (0.30 + this.currentStateBOverdrive * 0.55) * this.currentOrbitalBrake;
+    this.innerGeodesic.scale.setScalar(
+      bootScale * implosionScale * (1 + this.vocalPulse * 0.022 + this.vocalBreath * 0.012)
+    );
+    this.innerGeodesicMat.color.copy(activeAccent);
+    this.innerGeodesicMat.opacity =
+      (0.44 - this.currentCoreReadoutActive * 0.20) * (1 - this.currentRackFocus * 0.28);
+
+    // Solid Opaque Quantum/Plasma Reactor Core update
+    const heartPulse =
+      (1 +
+        0.035 * Math.sin(this.elapsedTime * 2.5) +
+        this.phaseLockImpulse * 0.15 +
+        this.audioLevel * 0.055 +
+        this.vocalPulse * 0.048 +
+        this.vocalBreath * 0.015 +
+        this.currentStateBOverdrive * 0.06 -
+        this.currentImplosion * 0.14 +
+        this.currentOvercharge * 0.48) *
+      bootScale;
+    this.reactorHeart.scale.setScalar(heartPulse);
+
+    const hu = this.reactorHeartMat.uniforms;
+    (hu.uBgColor.value as THREE.Color).copy(this.bgColor);
+    (hu.uPrimaryColor.value as THREE.Color).copy(activeAccent);
+    (hu.uSecondaryColor.value as THREE.Color).copy(
+      isFault > 0.3 ? this.faultColor : this.cognitionColor
+    );
+    (hu.uTime.value as number) = this.elapsedTime;
+    (hu.uCognitionFactor.value as number) = isCog;
+    (hu.uStateBOverdrive.value as number) = this.currentStateBOverdrive;
+    (hu.uMoodTurbulence.value as number) = this.currentMoodTurbulence;
+    (hu.uVocalPulse.value as number) = this.vocalPulse;
+    (hu.uOvercharge.value as number) = this.currentOvercharge;
+    (hu.uCoreReadoutActive.value as number) = this.currentCoreReadoutActive;
+
+    // Billboarded Organic Voice Ribbons in front of solid Reactor Core
+    this.voiceRibbonGroup.quaternion.copy(this.tempInvCoreQuat).multiply(this.camera.quaternion);
+    this.voiceRibbonGroup.scale.setScalar(bootScale);
+    this.voiceRibbonMats.forEach((mat, idx) => {
+      const u = mat.uniforms;
+      (u.uTime.value as number) = this.elapsedTime;
+      (u.uVocalPulse.value as number) = this.vocalPulse;
+      (u.uVocalFormant.value as number) = this.vocalFormant;
+      (u.uBreathPhase.value as number) = this.vocalBreath;
+      (u.uColor.value as THREE.Color).copy(activeAccent);
+      const layerMult = idx === 0 ? 0.96 : 0.58;
+      (u.uOpacity.value as number) =
+        this.currentVoiceRibbonPresence * layerMult * (0.68 + this.vocalPulse * 0.78);
+    });
+
+    // Particle Shader Uniforms
+    const pu = this.particleMat.uniforms;
+    (pu.uTime.value as number) = this.elapsedTime;
+    (pu.uState.value as number) = this.currentStateValue;
+    (pu.uShockwaveTime.value as number) = this.shockwaveTime;
+    (pu.uKeystrokeImpulse.value as number) = this.keystrokeImpulse;
+    (pu.uTokenVelocity.value as number) = this.tokenVelocity;
+    (pu.uAudioLevel.value as number) = this.audioLevel;
+    (pu.uOvercharge.value as number) = this.currentOvercharge;
+    (pu.uBootScale.value as number) = bootScale;
+    (pu.uVocalPulse.value as number) = this.vocalPulse;
+    (pu.uVocalFormant.value as number) = this.vocalFormant;
+    (pu.uMoodTurbulence.value as number) = this.currentMoodTurbulence;
+    (pu.uBreathPhase.value as number) = this.vocalBreath;
+    (pu.uCoreReadoutActive.value as number) = this.currentCoreReadoutActive;
+    (pu.uRackFocus.value as number) = this.currentRackFocus;
+    (pu.uStateBOverdrive.value as number) = this.currentStateBOverdrive;
+    (pu.uImplosion.value as number) = this.currentImplosion;
+
+    (this.haloMat.uniforms.uTime.value as number) = this.elapsedTime;
+    (this.haloMat.uniforms.uAudioLevel.value as number) = Math.max(this.audioLevel, this.vocalPulse);
+    (this.haloMat.uniforms.uColor.value as THREE.Color).copy(activeAccent);
+    (this.haloMat.uniforms.uOpacityMult.value as number) =
+      (1 - this.currentRackFocus * 0.28) * (1 - this.currentCoreReadoutActive * 0.45);
+
+    if (this.gfxMode === 'OVERDRIVE' && this.post) {
+      const rawBloom =
+        0.24 +
+        isCog * 0.10 +
+        this.currentStateBOverdrive * 0.14 +
+        isSynth * (0.06 + this.tokenVelocity * 0.06) +
+        this.phaseLockImpulse * 0.22 +
+        this.bloomSurge * 0.55 +
+        this.vocalPulse * 0.06 +
+        this.currentOvercharge * 0.42;
+      const bloomStrength = Math.min(0.64, rawBloom);
+      this.post.update({
+        time: this.elapsedTime,
+        bloomStrength,
+        waveCenter: this.waveCenterUV,
+        waveProgress: this.waveProgress,
+        waveStrength: this.waveStrength,
+        impactBurst: this.impactBurst,
+        faultIntensity: isFault
+      });
+      this.post.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
+  }
+}

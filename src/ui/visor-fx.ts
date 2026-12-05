@@ -1,0 +1,1226 @@
+import { CoreProjectionSnapshot } from '../gl/NeuralCoreScene';
+import { audioEngine } from '../services/audio-engine';
+import { OrbitalNodeId, SystemState } from '../types/protocol';
+import { formatRollingMicroWindow, KineticProfile, kineticText } from './kinetic-text';
+
+interface SparkParticle {
+  kind: 'KEYSTROKE' | 'PHASE_STREAM' | 'ORBITAL';
+  colorVariant: 'primary' | 'cognition' | 'ok' | 'white';
+  label: string;
+  sx: number;
+  sy: number;
+  cx: number;
+  cy: number;
+  ex: number;
+  ey: number;
+  t: number;
+  duration: number;
+  onArrive?: () => void;
+}
+
+interface SonarPingWave {
+  t: number;
+  duration: number;
+  cx: number;
+  cy: number;
+}
+
+export interface VisorFxCallbacks {
+  onBootTriggerCore: () => void;
+  onKeystrokeSparkImpact: () => void;
+  onInterrogateSelection: (selectedText: string) => void;
+  onOrbitalNodeClick: (nodeId: OrbitalNodeId) => void;
+  onQuickOpenArtifact: () => void;
+}
+
+export interface OrbitalNodeStatusPatch {
+  status?: string;
+  detail?: string;
+  cognitionActive?: boolean;
+  toolActive?: boolean;
+  artifactReady?: boolean;
+}
+
+export interface TelemetrySnapshotForCallouts {
+  state: SystemState;
+  httpStatus: number;
+  modelVersion: string;
+  promptTokens: number;
+  thoughtsTokens: number;
+  outputTokens: number;
+  sigBytes: number;
+  sigPreview: string;
+  ttfbMs: number;
+  lastDeltaMs: number;
+  tokPerSec: number;
+  overchargeLevel: number;
+  zoomRatio: number;
+}
+
+interface OrbitalNodeDom {
+  anchor: HTMLElement;
+  btn: HTMLButtonElement;
+  statusEl: HTMLElement;
+  detailEl: HTMLElement;
+  microWrapEl: HTMLElement;
+  microStreamEl: HTMLElement;
+  leader: SVGPolylineElement;
+  pinDot: SVGCircleElement;
+  cornerDot: SVGCircleElement;
+  x: number;
+  y: number;
+  depthScale: number;
+  camDist: number;
+  occlusion: number;
+  behindCore: boolean;
+  zIndex: number;
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+const ORBITAL_NODE_DEFS: Array<{
+  id: OrbitalNodeId;
+  code: string;
+  title: string;
+  defaultStatus: string;
+  defaultDetail: string;
+}> = [
+  {
+    id: 'COGNITION',
+    code: '01',
+    title: '01 // COGNITION',
+    defaultStatus: 'IDLE',
+    defaultDetail: 'AWAITING STREAM'
+  },
+  {
+    id: 'AGENT_OPS',
+    code: '02',
+    title: '02 // AGENT_OPS',
+    defaultStatus: 'ARMED',
+    defaultDetail: '5 TOOLS READY'
+  },
+  {
+    id: 'ARTIFACT_BAY',
+    code: '03',
+    title: '03 // ARTIFACT_BAY',
+    defaultStatus: 'EMPTY',
+    defaultDetail: '0 STAGED'
+  },
+  {
+    id: 'MEMORY',
+    code: '04',
+    title: '04 // MEMORY',
+    defaultStatus: 'VAULT',
+    defaultDetail: '0 TURNS STORED'
+  },
+  {
+    id: 'TELEMETRY',
+    code: '05',
+    title: '05 // TELEMETRY',
+    defaultStatus: 'IDLE',
+    defaultDetail: 'PIPE // STANDBY'
+  }
+];
+
+export class VisorFxController {
+  private callbacks: VisorFxCallbacks;
+
+  // Head-Tracking Peripherals
+  private azimuthTrack = document.getElementById('azimuth-track')!;
+  private azimuthReadout = document.getElementById('azimuth-readout')!;
+  private pitchTrackLeft = document.getElementById('pitch-track-left')!;
+  private pitchTrackRight = document.getElementById('pitch-track-right')!;
+  private reticleCoordsEl = document.getElementById('reticle-coords')!;
+  private zoomReadoutEl = document.getElementById('zoom-readout')!;
+
+  private ptrX = window.innerWidth * 0.5;
+  private ptrY = window.innerHeight * 0.5;
+  private smoothPtrX = this.ptrX;
+  private smoothPtrY = this.ptrY;
+
+  // Interactive Orbital Satellite Nodes & Inspector Pod Tether
+  private tetherSvg = document.getElementById('tether-svg') as unknown as SVGSVGElement;
+  private orbitalLayer = document.getElementById('orbital-nodes-layer')!;
+  private orbitalPodEl = document.getElementById('orbital-inspector-pod')!;
+  private nodeMap = new Map<OrbitalNodeId, OrbitalNodeDom>();
+  private quickArtifactBtn!: HTMLButtonElement;
+  private tetherPodGlowPath!: SVGPathElement;
+  private tetherPodPath!: SVGPathElement;
+  private tetherPodDot!: SVGCircleElement;
+  private tetherPodEndDot!: SVGCircleElement;
+
+  private activePodNodeId: OrbitalNodeId | null = null;
+  private autoBloomNodeId: OrbitalNodeId | null = null;
+  private lockedBrakeNodeId: OrbitalNodeId | null = null;
+  private currentBrakeFactor = 1.0;
+  private floatPhase = 0;
+
+  // Unified 2D FX Canvas & 1-Line Live Wire Ticker
+  private fxCanvas = document.getElementById('fx-overlay-canvas') as HTMLCanvasElement;
+  private fxCtx: CanvasRenderingContext2D | null;
+  private wireTickerEl = document.getElementById('live-wire-ticker')!;
+  private wireBodyEl = document.getElementById('live-wire-body')!;
+  private wireFadeTimer: number | null = null;
+  private lastWireEmitPerf = 0;
+  private pendingWireText: string | null = null;
+  private pendingWireFlushTimer: number | null = null;
+  private lastTelNodeUpdatePerf = 0;
+  private lastTelStatus = '';
+  private lastTelDetail = '';
+  private sparks: SparkParticle[] = [];
+  private sonars: SonarPingWave[] = [];
+  private pingTimer: number | null = null;
+  private coreX = window.innerWidth * 0.5;
+  private coreY = window.innerHeight * 0.5;
+
+  // Cold-Boot Overlay
+  private bootOverlay = document.getElementById('cold-boot-overlay')!;
+  private bootDiags = document.getElementById('boot-diag-list')!;
+  private bootTimers: number[] = [];
+  private bootRunning = false;
+
+  // Tactile Text Interrogate
+  private deepScanPill = document.getElementById('deep-scan-pill') as HTMLButtonElement;
+  private selectedTextBuffer = '';
+
+  constructor(callbacks: VisorFxCallbacks) {
+    this.callbacks = callbacks;
+    this.fxCtx = this.fxCanvas.getContext('2d');
+
+    this.buildCompassAndLadders();
+    this.buildOrbitalNodes();
+    this.resizeFxCanvas();
+    this.bindEvents();
+  }
+
+  private buildCompassAndLadders(): void {
+    const azFrag = document.createDocumentFragment();
+    for (let deg = -90; deg <= 450; deg += 15) {
+      const norm = ((deg % 360) + 360) % 360;
+      const tick = document.createElement('span');
+      const card =
+        norm === 0 ? 'N' : norm === 90 ? 'E' : norm === 180 ? 'S' : norm === 270 ? 'W' : '';
+      tick.className = `azimuth-tick${card ? ' is-cardinal' : ''}`;
+      tick.textContent = card || String(norm).padStart(3, '0');
+      azFrag.appendChild(tick);
+    }
+    this.azimuthTrack.replaceChildren(azFrag);
+
+    const buildLadder = (host: HTMLElement) => {
+      const frag = document.createDocumentFragment();
+      for (let pitch = 45; pitch >= -45; pitch -= 5) {
+        const rung = document.createElement('div');
+        rung.className = 'pitch-rung';
+        rung.textContent = `${pitch >= 0 ? '+' : ''}${pitch}`;
+        frag.appendChild(rung);
+      }
+      host.replaceChildren(frag);
+    };
+    buildLadder(this.pitchTrackLeft);
+    buildLadder(this.pitchTrackRight);
+  }
+
+  private buildOrbitalNodes(): void {
+    const createSvgEl = <K extends keyof SVGElementTagNameMap>(tag: K): SVGElementTagNameMap[K] =>
+      document.createElementNS(SVG_NS, tag);
+
+    ORBITAL_NODE_DEFS.forEach((def) => {
+      const anchor = document.createElement('div');
+      anchor.className = 'orbital-node-anchor';
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'orbital-node';
+      btn.dataset.nodeId = def.id;
+      btn.setAttribute('data-tactile', 'true');
+
+      const top = document.createElement('div');
+      top.className = 'orbital-node__top';
+
+      const titleEl = document.createElement('span');
+      titleEl.className = 'orbital-node__title';
+      titleEl.textContent = def.title;
+
+      const statusEl = document.createElement('span');
+      statusEl.className = 'orbital-node__status';
+      statusEl.textContent = def.defaultStatus;
+
+      top.append(titleEl, statusEl);
+
+      const detailEl = document.createElement('div');
+      detailEl.className = 'orbital-node__detail';
+      detailEl.textContent = def.defaultDetail;
+
+      const microWrapEl = document.createElement('div');
+      microWrapEl.className = 'orbital-node__micro';
+      const microInnerEl = document.createElement('div');
+      microInnerEl.className = 'orbital-node__micro-inner';
+      const microBarEl = document.createElement('div');
+      microBarEl.className = 'orbital-node__micro-bar';
+      const microStreamEl = document.createElement('div');
+      microStreamEl.className = 'orbital-node__micro-stream';
+      microInnerEl.append(microBarEl, microStreamEl);
+      microWrapEl.appendChild(microInnerEl);
+
+      btn.append(top, detailEl, microWrapEl);
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        audioEngine.unlock();
+        audioEngine.playClickPulse();
+        this.callbacks.onOrbitalNodeClick(def.id);
+      });
+
+      anchor.appendChild(btn);
+
+      if (def.id === 'ARTIFACT_BAY') {
+        this.quickArtifactBtn = document.createElement('button');
+        this.quickArtifactBtn.type = 'button';
+        this.quickArtifactBtn.id = 'btn-open-artifact-quick';
+        this.quickArtifactBtn.className = 'orbital-quick-btn';
+        this.quickArtifactBtn.setAttribute('data-tactile', 'true');
+        this.quickArtifactBtn.textContent = '[OPEN ARTIFACT]';
+        this.quickArtifactBtn.hidden = true;
+        this.quickArtifactBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          audioEngine.unlock();
+          audioEngine.playClickPulse();
+          this.callbacks.onQuickOpenArtifact();
+        });
+        anchor.appendChild(this.quickArtifactBtn);
+      }
+
+      this.orbitalLayer.appendChild(anchor);
+
+      const leader = createSvgEl('polyline');
+      leader.setAttribute('class', 'callout-leader');
+      const pinDot = createSvgEl('circle');
+      pinDot.setAttribute('class', 'callout-pinpoint');
+      pinDot.setAttribute('r', '2.2');
+      const cornerDot = createSvgEl('circle');
+      cornerDot.setAttribute('class', 'callout-corner-dot');
+      cornerDot.setAttribute('r', '1.5');
+      this.tetherSvg.append(leader, pinDot, cornerDot);
+
+      this.nodeMap.set(def.id, {
+        anchor,
+        btn,
+        statusEl,
+        detailEl,
+        microWrapEl,
+        microStreamEl,
+        leader,
+        pinDot,
+        cornerDot,
+        x: window.innerWidth * 0.5,
+        y: window.innerHeight * 0.4,
+        depthScale: 1.0,
+        camDist: 5.15,
+        occlusion: 0,
+        behindCore: false,
+        zIndex: 16
+      });
+    });
+
+    this.tetherPodGlowPath = createSvgEl('path');
+    this.tetherPodGlowPath.setAttribute('class', 'tether-glow');
+    this.tetherPodPath = createSvgEl('path');
+    this.tetherPodPath.setAttribute('class', 'tether-line');
+    this.tetherPodDot = createSvgEl('circle');
+    this.tetherPodDot.setAttribute('class', 'tether-node');
+    this.tetherPodDot.setAttribute('r', '4');
+    this.tetherPodEndDot = createSvgEl('circle');
+    this.tetherPodEndDot.setAttribute('class', 'tether-node');
+    this.tetherPodEndDot.setAttribute('r', '3.5');
+    this.tetherSvg.append(
+      this.tetherPodGlowPath,
+      this.tetherPodPath,
+      this.tetherPodDot,
+      this.tetherPodEndDot
+    );
+  }
+
+  private bindEvents(): void {
+    window.addEventListener(
+      'pointermove',
+      (e) => {
+        this.ptrX = e.clientX;
+        this.ptrY = e.clientY;
+      },
+      { passive: true }
+    );
+
+    window.addEventListener('resize', () => {
+      this.resizeFxCanvas();
+    });
+
+    // Tactile Text Interrogate ([⊕ DEEP_SCAN]) across Inspector Pod & Rolling Teleprompter
+    document.addEventListener('mouseup', (e) => {
+      if ((e.target as HTMLElement | null)?.closest('#deep-scan-pill')) return;
+      window.setTimeout(() => this.evaluateTextSelection(), 10);
+    });
+    document.addEventListener('keyup', () => {
+      this.evaluateTextSelection();
+    });
+
+    this.deepScanPill.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+    });
+
+    this.deepScanPill.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!this.selectedTextBuffer) return;
+      const text = this.selectedTextBuffer;
+      this.hideDeepScanPill();
+      window.getSelection()?.removeAllRanges();
+      audioEngine.playClickPulse();
+      this.callbacks.onInterrogateSelection(text);
+    });
+
+    // Cold-Boot click skip
+    this.bootOverlay.addEventListener('click', () => {
+      this.skipColdBoot();
+    });
+  }
+
+  public setActivePodNode(nodeId: OrbitalNodeId | null): void {
+    this.activePodNodeId = nodeId;
+    this.nodeMap.forEach((dom, id) => {
+      dom.btn.classList.toggle('is-open', id === nodeId);
+    });
+    if (!nodeId) {
+      this.hideDeepScanPill();
+    }
+  }
+
+  public getLockedBrakeNodeId(): OrbitalNodeId | null {
+    return this.lockedBrakeNodeId;
+  }
+
+  public getAutoBloomNodeId(): OrbitalNodeId | null {
+    return this.autoBloomNodeId;
+  }
+
+  public getNodeDepthScale(id: OrbitalNodeId): number {
+    return this.nodeMap.get(id)?.depthScale ?? 1.0;
+  }
+
+  public setAutoBloomNode(
+    nodeId: OrbitalNodeId | null,
+    _initialMicroText?: string,
+    _profile: KineticProfile = 'prose'
+  ): void {
+    this.autoBloomNodeId = nodeId;
+    this.nodeMap.forEach((dom, id) => {
+      const active = id === nodeId;
+      dom.btn.classList.toggle('is-auto-bloomed', active);
+      dom.anchor.classList.toggle('is-auto-bloomed', active);
+    });
+  }
+
+  public setSatelliteMicroText(
+    nodeId: OrbitalNodeId,
+    text: string,
+    profile: KineticProfile = 'prose'
+  ): void {
+    const dom = this.nodeMap.get(nodeId);
+    if (!dom) return;
+    const normalized = text.replace(/\n{3,}/g, '\n\n').trim();
+    kineticText.streamText(dom.microStreamEl, normalized, {
+      showCaret: true,
+      profile,
+      transformDisplay: (sliced) => formatRollingMicroWindow(sliced, 6, 52),
+      onProgress: () => {
+        dom.microStreamEl.scrollTop = dom.microStreamEl.scrollHeight;
+      }
+    });
+  }
+
+  public isSatelliteStreamDone(nodeId: OrbitalNodeId): boolean {
+    const dom = this.nodeMap.get(nodeId);
+    if (!dom) return true;
+    return kineticText.isDone(dom.microStreamEl);
+  }
+
+  public forceCompleteSatelliteStream(nodeId: OrbitalNodeId): void {
+    const dom = this.nodeMap.get(nodeId);
+    if (!dom) return;
+    kineticText.forceCompleteElement(dom.microStreamEl);
+  }
+
+  public getNodePanX(target: OrbitalNodeId | 'CORE'): number {
+    const w = Math.max(1, window.innerWidth);
+    const coords = this.getEndpointCoords(target);
+    return Math.max(-0.85, Math.min(0.85, (coords.x / w) * 2 - 1));
+  }
+
+  public getSpatialDiagnostics(): {
+    zOrder: OrbitalNodeId[];
+    occludedNodes: OrbitalNodeId[];
+    positions: Record<string, { x: number; y: number; camDist: number; occlusion: number; zIndex: number }>;
+  } {
+    const items = Array.from(this.nodeMap.entries());
+    const zOrder = [...items]
+      .sort((a, b) => a[1].camDist - b[1].camDist)
+      .map(([id]) => id);
+    const occludedNodes = items
+      .filter(([, dom]) => dom.behindCore || dom.occlusion >= 0.25)
+      .map(([id]) => id);
+    const positions: Record<
+      string,
+      { x: number; y: number; camDist: number; occlusion: number; zIndex: number }
+    > = {};
+    for (const [id, dom] of items) {
+      positions[id] = {
+        x: Math.round(dom.x),
+        y: Math.round(dom.y),
+        camDist: Number(dom.camDist.toFixed(2)),
+        occlusion: Number(dom.occlusion.toFixed(2)),
+        zIndex: dom.zIndex
+      };
+    }
+    return { zOrder, occludedNodes, positions };
+  }
+
+  public setNodeStatus(id: OrbitalNodeId, patch: OrbitalNodeStatusPatch): void {
+    const dom = this.nodeMap.get(id);
+    if (!dom) return;
+    if (patch.status !== undefined) {
+      kineticText.morphLabel(dom.statusEl, patch.status);
+    }
+    if (patch.detail !== undefined) {
+      kineticText.morphLabel(dom.detailEl, patch.detail);
+    }
+    if (patch.cognitionActive !== undefined) {
+      dom.btn.classList.toggle('is-cognition-active', patch.cognitionActive);
+    }
+    if (patch.toolActive !== undefined) {
+      dom.btn.classList.toggle('is-tool-active', patch.toolActive);
+    }
+    if (patch.artifactReady !== undefined) {
+      dom.btn.classList.toggle('is-artifact-ready', patch.artifactReady);
+    }
+  }
+
+  public setArtifactQuickVisible(visible: boolean, label = '[OPEN ARTIFACT]'): void {
+    this.quickArtifactBtn.hidden = !visible;
+    kineticText.morphLabel(this.quickArtifactBtn, label);
+  }
+
+  private getEndpointCoords(target: OrbitalNodeId | 'CORE'): { x: number; y: number } {
+    if (target === 'CORE') return { x: this.coreX, y: this.coreY };
+    const node = this.nodeMap.get(target);
+    return node ? { x: node.x, y: node.y } : { x: this.coreX, y: this.coreY };
+  }
+
+  public spawnOrbitalPulse(
+    from: OrbitalNodeId | 'CORE',
+    to: OrbitalNodeId | 'CORE',
+    variant: 'cognition' | 'tool' | 'compile' | 'accent' = 'accent'
+  ): void {
+    const src = this.getEndpointCoords(from);
+    const dst = this.getEndpointCoords(to);
+    const colorVariant: SparkParticle['colorVariant'] =
+      variant === 'cognition'
+        ? 'cognition'
+        : variant === 'compile' || variant === 'tool'
+          ? 'ok'
+          : 'primary';
+
+    const count = 1;
+    for (let i = 0; i < count; i++) {
+      const spread = (Math.random() - 0.5) * 18;
+      this.sparks.push({
+        kind: 'ORBITAL',
+        colorVariant,
+        label: '',
+        sx: src.x,
+        sy: src.y,
+        cx: (src.x + dst.x) * 0.5 + spread,
+        cy: (src.y + dst.y) * 0.5 - 14 + spread * 0.35,
+        ex: dst.x,
+        ey: dst.y,
+        t: 0,
+        duration: 0.24
+      });
+    }
+  }
+
+  private resizeFxCanvas(): void {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    this.fxCanvas.width = Math.floor(w * dpr);
+    this.fxCanvas.height = Math.floor(h * dpr);
+    if (this.fxCtx) {
+      this.fxCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+  }
+
+  public spawnKeystrokeSpark(charLabel: string, startX: number, startY: number): void {
+    const hex = charLabel.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0');
+    const arcLift = -55 - Math.random() * 55;
+    this.sparks.push({
+      kind: 'KEYSTROKE',
+      colorVariant: 'white',
+      label: `${charLabel.trim() || '·'}·${hex}`,
+      sx: startX,
+      sy: startY,
+      cx: (startX + this.coreX) * 0.5 + (Math.random() - 0.5) * 90,
+      cy: Math.min(startY, this.coreY) + arcLift,
+      ex: this.coreX,
+      ey: this.coreY,
+      t: 0,
+      duration: 0.34,
+      onArrive: () => this.callbacks.onKeystrokeSparkImpact()
+    });
+  }
+
+  public spawnPhaseLockStream(): void {
+    const dst = this.getEndpointCoords('COGNITION');
+    for (let i = 0; i < 18; i++) {
+      const spreadY = (Math.random() - 0.5) * 110;
+      this.sparks.push({
+        kind: 'PHASE_STREAM',
+        colorVariant: 'primary',
+        label: '',
+        sx: this.coreX + (Math.random() - 0.5) * 28,
+        sy: this.coreY + (Math.random() - 0.5) * 28,
+        cx: (this.coreX + dst.x) * 0.5,
+        cy: this.coreY + spreadY,
+        ex: dst.x,
+        ey: dst.y,
+        t: -i * 0.014,
+        duration: 0.38 + Math.random() * 0.12
+      });
+    }
+  }
+
+  public triggerSonarPing(): void {
+    audioEngine.unlock();
+    audioEngine.playSonarPing();
+    this.sonars.push({
+      t: 0,
+      duration: 1.25,
+      cx: this.coreX,
+      cy: this.coreY
+    });
+    this.nodeMap.forEach(({ btn }) => btn.classList.add('is-pinged'));
+    if (this.pingTimer !== null) window.clearTimeout(this.pingTimer);
+    this.pingTimer = window.setTimeout(() => {
+      this.nodeMap.forEach(({ btn }) => btn.classList.remove('is-pinged'));
+    }, 1150);
+  }
+
+  public isColdBootRunning(): boolean {
+    return this.bootRunning;
+  }
+
+  public runColdBoot(): void {
+    this.clearBootTimers();
+    this.bootRunning = true;
+    this.bootDiags.replaceChildren();
+    this.bootOverlay.classList.add('is-active');
+    this.callbacks.onBootTriggerCore();
+    audioEngine.playColdBoot();
+
+    const lines = [
+      '01 // SYS_KERNEL: MK-85 LIVING ORBITAL AGENT',
+      '02 // WEBGL2_REACTOR: DARK-CORE FRESNEL CONTAINMENT',
+      '03 // AGENT_LOOP: 5 AUTONOMOUS TOOLS ARMED',
+      '04 // VISOR_HUD: CALIBRATION COMPLETE [READY]'
+    ];
+
+    lines.forEach((line, idx) => {
+      const t = window.setTimeout(() => {
+        const div = document.createElement('div');
+        div.textContent = line;
+        this.bootDiags.appendChild(div);
+      }, 180 + idx * 310);
+      this.bootTimers.push(t);
+    });
+
+    const endT = window.setTimeout(() => {
+      this.skipColdBoot();
+    }, 1780);
+    this.bootTimers.push(endT);
+  }
+
+  public skipColdBoot(): void {
+    if (!this.bootRunning) return;
+    this.clearBootTimers();
+    this.bootRunning = false;
+    this.bootOverlay.classList.remove('is-active');
+  }
+
+  private clearBootTimers(): void {
+    this.bootTimers.forEach((id) => window.clearTimeout(id));
+    this.bootTimers = [];
+  }
+
+  private evaluateTextSelection(): void {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      this.hideDeepScanPill();
+      return;
+    }
+    const text = sel.toString().trim();
+    if (text.length < 3) {
+      this.hideDeepScanPill();
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    const podResp = document.getElementById('pod-response');
+    const artifactEl = document.getElementById('artifact-viewer');
+    const inTarget =
+      Boolean(this.activePodNodeId) &&
+      ((podResp && podResp.contains(range.commonAncestorContainer)) ||
+        (artifactEl && artifactEl.contains(range.commonAncestorContainer)));
+    if (!inTarget) {
+      this.hideDeepScanPill();
+      return;
+    }
+
+    const rect = range.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      this.hideDeepScanPill();
+      return;
+    }
+
+    this.selectedTextBuffer = text.slice(0, 600);
+    const x = Math.max(20, Math.min(window.innerWidth - 140, rect.left + rect.width * 0.5 - 56));
+    const y = Math.max(60, rect.top - 34);
+    this.deepScanPill.style.left = `${x.toFixed(0)}px`;
+    this.deepScanPill.style.top = `${y.toFixed(0)}px`;
+    this.deepScanPill.classList.add('is-visible');
+  }
+
+  private hideDeepScanPill(): void {
+    this.selectedTextBuffer = '';
+    this.deepScanPill.classList.remove('is-visible');
+  }
+
+  /**
+   * 1-Line Compact Live Wire Ticker (throttled trailing emit, typed at 60 CPS, dims cleanly when idle)
+   */
+  public pushWireTickerFrame(compactText: string): void {
+    const now = performance.now();
+    const applyWire = (text: string) => {
+      this.lastWireEmitPerf = performance.now();
+      this.wireTickerEl.classList.remove('is-idle');
+      kineticText.morphLabel(this.wireBodyEl, text, { showCaret: true });
+      if (this.wireFadeTimer !== null) {
+        window.clearTimeout(this.wireFadeTimer);
+      }
+      this.wireFadeTimer = window.setTimeout(() => {
+        this.wireTickerEl.classList.add('is-idle');
+      }, 1600);
+    };
+
+    const elapsed = now - this.lastWireEmitPerf;
+    if (elapsed >= 240) {
+      this.pendingWireText = null;
+      if (this.pendingWireFlushTimer !== null) {
+        window.clearTimeout(this.pendingWireFlushTimer);
+        this.pendingWireFlushTimer = null;
+      }
+      applyWire(compactText);
+    } else {
+      this.pendingWireText = compactText;
+      if (this.pendingWireFlushTimer === null) {
+        this.pendingWireFlushTimer = window.setTimeout(() => {
+          this.pendingWireFlushTimer = null;
+          if (this.pendingWireText) {
+            const next = this.pendingWireText;
+            this.pendingWireText = null;
+            applyWire(next);
+          }
+        }, Math.max(40, 240 - elapsed));
+      }
+    }
+  }
+
+  /**
+   * Unified 60fps RAF Update: Safe Orbital Corridor + Magnetic Orbital Brake + Sparks
+   * Returns magnetic brake factor (0.15..1.0) for NeuralCoreScene orbital slow-down.
+   */
+  public updateFrame(
+    dt: number,
+    projection: CoreProjectionSnapshot,
+    telemetry: TelemetrySnapshotForCallouts
+  ): number {
+    const clampedDt = Math.min(dt, 0.05);
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    this.coreX = projection.coreX;
+    this.coreY = projection.coreY;
+
+    // 1. Head-Tracking Azimuth Compass & Pitch Ladders
+    const ptrRate = 1 - Math.exp(-12 * clampedDt);
+    this.smoothPtrX += (this.ptrX - this.smoothPtrX) * ptrRate;
+    this.smoothPtrY += (this.ptrY - this.smoothPtrY) * ptrRate;
+
+    const nx = (this.smoothPtrX / Math.max(1, w)) * 2 - 1;
+    const ny = (this.smoothPtrY / Math.max(1, h)) * 2 - 1;
+
+    const heading = (((nx * 35) % 360) + 360) % 360;
+    const dirTag =
+      heading < 22.5 || heading >= 337.5
+        ? 'N'
+        : heading < 67.5
+          ? 'NE'
+          : heading < 112.5
+            ? 'E'
+            : heading < 247.5
+              ? 'S'
+              : heading < 292.5
+                ? 'W'
+                : 'NW';
+    this.azimuthReadout.textContent = `HDG ${String(Math.round(heading)).padStart(3, '0')}° ${dirTag}`;
+    const compassOffsetPx = -195 - nx * 70 + Math.min(220, w * 0.28);
+    this.azimuthTrack.style.transform = `translate3d(${compassOffsetPx.toFixed(1)}px, 0, 0)`;
+
+    const pitchShift = -ny * 42;
+    const pitchTx = `translate3d(0, ${pitchShift.toFixed(1)}px, 0)`;
+    this.pitchTrackLeft.style.transform = pitchTx;
+    this.pitchTrackRight.style.transform = pitchTx;
+
+    this.reticleCoordsEl.textContent = `X:${String(Math.round(this.ptrX)).padStart(4, '0')} Y:${String(Math.round(this.ptrY)).padStart(4, '0')}`;
+    this.zoomReadoutEl.textContent = `ZM:${telemetry.zoomRatio.toFixed(2)}x`;
+
+    // Live TELEMETRY satellite status (throttled morph so 60 CPS completes smoothly)
+    const nowPerf = performance.now();
+    const telStatus =
+      telemetry.overchargeLevel > 0.15
+        ? `OC ${Math.round(telemetry.overchargeLevel * 100)}%`
+        : telemetry.httpStatus === -1
+          ? 'UPLINK'
+          : telemetry.httpStatus === 0 && telemetry.state === 'FAULT_RECOVERY'
+            ? 'ERR'
+            : telemetry.httpStatus > 0
+              ? `${telemetry.httpStatus}`
+              : 'IDLE';
+    const telDetail =
+      telemetry.ttfbMs > 0
+        ? `${telemetry.ttfbMs}ms · ${telemetry.tokPerSec.toFixed(1)}t/s · ${telemetry.modelVersion.replace('gemini-', 'g')}`
+        : telemetry.sigBytes > 0
+          ? `SIG ${telemetry.sigBytes}B // ${telemetry.sigPreview}`
+          : `${telemetry.modelVersion} · Δ${telemetry.lastDeltaMs}ms`;
+
+    const urgentTelChange = telStatus !== this.lastTelStatus && (telStatus === 'UPLINK' || telStatus === 'IDLE' || telStatus === 'ERR');
+    if (
+      (telStatus !== this.lastTelStatus || telDetail !== this.lastTelDetail) &&
+      (urgentTelChange || nowPerf - this.lastTelNodeUpdatePerf >= 320)
+    ) {
+      this.lastTelNodeUpdatePerf = nowPerf;
+      this.lastTelStatus = telStatus;
+      this.lastTelDetail = telDetail;
+      this.setNodeStatus('TELEMETRY', { status: telStatus, detail: telDetail });
+    }
+
+    // 2. True 3D World-Projected Orbital Layout + Depth Z-Sort + Core Occlusion + Magnetic Brake
+    this.floatPhase += clampedDt * this.currentBrakeFactor;
+    const minX = 112;
+    const maxX = Math.max(minX + 20, w - 112);
+    const minY = 96;
+    const podOpen = Boolean(this.activePodNodeId && this.orbitalPodEl.classList.contains('is-open'));
+    const podDockLeft = podOpen && this.orbitalPodEl.dataset.dock === 'left';
+    const podWidth = Math.min(460, w * 0.43);
+
+    const projMap = new Map(projection.callouts.map((pc) => [pc.id, pc]));
+    const scaleRate = 1 - Math.exp(-14 * clampedDt);
+
+    const ids = ORBITAL_NODE_DEFS.map((d) => d.id);
+    const coords = ids.map((id, idx) => {
+      const dom = this.nodeMap.get(id)!;
+      const anchor3D = projMap.get(id);
+      const rawScale = anchor3D?.depthScale ?? 1.0;
+      const rawDist = anchor3D?.camDist ?? 5.15;
+      const rawOcclusion = anchor3D?.occlusion ?? 0;
+
+      dom.depthScale += (rawScale - dom.depthScale) * scaleRate;
+      dom.camDist += (rawDist - dom.camDist) * scaleRate;
+      dom.occlusion += (rawOcclusion - dom.occlusion) * scaleRate;
+      dom.behindCore = anchor3D?.behindCore ?? false;
+
+      const baseX = anchor3D ? anchor3D.x : projection.coreX;
+      const baseY = anchor3D ? anchor3D.y : projection.coreY;
+      const dxCore = baseX - projection.coreX;
+      const dyCore = baseY - projection.coreY;
+      const distCore = Math.hypot(dxCore, dyCore);
+      const outY = distCore > 1 ? dyCore / distCore : -1;
+
+      const isFocused = id === this.autoBloomNodeId || id === this.activePodNodeId;
+      // Compact satellite beacon card (Full Inspector Pod handles verbose process display)
+      const hasQuickBtn = id === 'ARTIFACT_BAY' && !this.quickArtifactBtn.hidden;
+      const sideSign = dxCore >= -4 ? 1 : -1;
+      const rawHalfW = 92 * dom.depthScale;
+      const rawHalfH = (hasQuickBtn ? 38 : 26) * dom.depthScale;
+      const floatY = Math.sin(this.floatPhase * 1.1 + idx * 1.37) * 3.0;
+      const targetX = baseX + sideSign * (rawHalfW + 18);
+      const targetY = baseY + outY * 10 + floatY;
+
+      const halfW = rawHalfW + 10;
+      const halfH = rawHalfH + 8;
+
+      return {
+        id,
+        dom,
+        x: targetX,
+        y: targetY,
+        camDist: dom.camDist,
+        occlusion: dom.occlusion,
+        focused: isFocused,
+        halfW,
+        halfH
+      };
+    });
+
+    // Depth-aware soft local repulsion (lets clearly-separated front pass cleanly over back,
+    // while preventing text overlap in same depth plane or when Pod compresses viewport)
+    for (let pass = 0; pass < 6; pass++) {
+      for (let i = 0; i < coords.length; i++) {
+        for (let j = i + 1; j < coords.length; j++) {
+          const a = coords[i];
+          const b = coords[j];
+          const depthDiff = Math.abs(a.camDist - b.camDist);
+          const hasOccluded = a.occlusion > 0.42 || b.occlusion > 0.42;
+          if (!podOpen && depthDiff > 1.25 && hasOccluded) continue;
+
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const overlapX = a.halfW + b.halfW + 12 - Math.abs(dx);
+          const overlapY = a.halfH + b.halfH + 12 - Math.abs(dy);
+          if (overlapX > 0 && overlapY > 0) {
+            const weightA = a.focused ? 0.15 : b.focused ? 0.85 : 0.5;
+            const weightB = 1 - weightA;
+            if (overlapY <= overlapX * 1.25 || podOpen) {
+              const dirY = dy !== 0 ? (dy > 0 ? 1 : -1) : a.camDist <= b.camDist ? -1 : 1;
+              const push = Math.min(56, overlapY * 0.72) * dirY;
+              a.y -= push * weightA;
+              b.y += push * weightB;
+            } else {
+              const dirX = dx !== 0 ? (dx > 0 ? 1 : -1) : -1;
+              const push = Math.min(44, overlapX * 0.62) * dirX;
+              a.x -= push * weightA;
+              b.x += push * weightB;
+            }
+          }
+        }
+      }
+      for (const c of coords) {
+        const podClearance = c.id === this.activePodNodeId ? c.halfW + 16 : 98;
+        const activeMinX =
+          podOpen && podDockLeft && w > 820
+            ? Math.min(w - c.halfW - 12, 44 + podWidth + podClearance)
+            : Math.max(minX, c.halfW + 12);
+        const activeMaxX =
+          podOpen && !podDockLeft && w > 820
+            ? Math.max(c.halfW + 12, w - 44 - podWidth - podClearance)
+            : Math.min(maxX, w - c.halfW - 12);
+        const lowBoundY = Math.max(minY, c.halfH + 56);
+        const highBoundY = Math.max(lowBoundY + 24, h - 118 - c.halfH);
+        c.x = Math.max(activeMinX, Math.min(activeMaxX, c.x));
+        c.y = Math.max(lowBoundY, Math.min(highBoundY, c.y));
+      }
+    }
+
+    // Pinpoint Uncover Check: guarantee no satellite card sits directly on top of its 3D pinpoint
+    for (const c of coords) {
+      const anchor3D = projMap.get(c.id);
+      if (!anchor3D || anchor3D.behind) continue;
+      const dxPin = c.x - anchor3D.x;
+      const dyPin = c.y - anchor3D.y;
+      if (Math.abs(dxPin) < c.halfW + 10 && Math.abs(dyPin) < c.halfH + 10) {
+        const podClearance = c.id === this.activePodNodeId ? c.halfW + 16 : 98;
+        const activeMinX =
+          podOpen && podDockLeft && w > 820
+            ? Math.min(w - c.halfW - 12, 44 + podWidth + podClearance)
+            : Math.max(minX, c.halfW + 12);
+        const activeMaxX =
+          podOpen && !podDockLeft && w > 820
+            ? Math.max(c.halfW + 12, w - 44 - podWidth - podClearance)
+            : Math.min(maxX, w - c.halfW - 12);
+        const lowBoundY = Math.max(minY, c.halfH + 56);
+        const highBoundY = Math.max(lowBoundY + 24, h - 118 - c.halfH);
+
+        const rightCandidate = anchor3D.x + c.halfW + 16;
+        const leftCandidate = anchor3D.x - (c.halfW + 16);
+        if (dxPin >= 0 && rightCandidate <= activeMaxX) {
+          c.x = rightCandidate;
+        } else if (dxPin < 0 && leftCandidate >= activeMinX) {
+          c.x = leftCandidate;
+        } else if (rightCandidate <= activeMaxX) {
+          c.x = rightCandidate;
+        } else if (leftCandidate >= activeMinX) {
+          c.x = leftCandidate;
+        } else {
+          const aboveY = anchor3D.y - (c.halfH + 18);
+          const belowY = anchor3D.y + (c.halfH + 18);
+          c.y = aboveY >= lowBoundY ? aboveY : Math.min(highBoundY, belowY);
+        }
+      }
+    }
+
+    // Dynamic Z-sorting by camDist (far -> near)
+    const depthSorted = [...coords].sort((a, b) => b.camDist - a.camDist);
+    depthSorted.forEach((c, rank) => {
+      const z =
+        this.autoBloomNodeId === c.id || this.activePodNodeId === c.id
+          ? 25
+          : this.lockedBrakeNodeId === c.id
+            ? 22
+            : 11 + rank;
+      c.dom.zIndex = z;
+      c.dom.anchor.style.zIndex = String(z);
+    });
+
+    // Hysteresis Magnetic Orbital Brake (55px enter, 85px exit — zero edge flutter)
+    const distById = new Map<OrbitalNodeId, number>();
+    let closestId: OrbitalNodeId | null = null;
+    let closestDist = Infinity;
+
+    for (const c of coords) {
+      const boxDx = Math.max(0, Math.abs(this.ptrX - c.dom.x) - c.halfW);
+      const boxDy = Math.max(0, Math.abs(this.ptrY - c.dom.y) - c.halfH);
+      const dist = Math.hypot(boxDx, boxDy);
+      distById.set(c.id, dist);
+      if (dist < closestDist) {
+        closestDist = dist;
+        closestId = c.id;
+      }
+    }
+
+    if (this.lockedBrakeNodeId !== null) {
+      const lockedDist = distById.get(this.lockedBrakeNodeId) ?? Infinity;
+      if (lockedDist > 85) {
+        this.lockedBrakeNodeId = null;
+      }
+    }
+    if (this.lockedBrakeNodeId === null && closestId !== null && closestDist <= 55) {
+      this.lockedBrakeNodeId = closestId;
+    }
+
+    const activeBrakeDist =
+      this.lockedBrakeNodeId !== null ? (distById.get(this.lockedBrakeNodeId) ?? 85) : 999;
+    const brake =
+      this.lockedBrakeNodeId !== null
+        ? Math.max(0.15, Math.min(0.35, 0.15 + Math.max(0, activeBrakeDist - 55) * (0.2 / 30)))
+        : 1.0;
+    this.currentBrakeFactor = brake;
+
+    const rackFocusId = this.autoBloomNodeId ?? this.activePodNodeId;
+
+    for (const c of coords) {
+      const isBrakedNode = this.lockedBrakeNodeId === c.id;
+      const isFocused = this.autoBloomNodeId === c.id || this.activePodNodeId === c.id;
+      const isRackDimmed = rackFocusId !== null && c.id !== rackFocusId && !isBrakedNode;
+      const lerpSmooth = isBrakedNode ? 1 - Math.exp(-20 * clampedDt) : 1 - Math.exp(-15 * clampedDt);
+      c.dom.x += (c.x - c.dom.x) * lerpSmooth;
+      c.dom.y += (c.y - c.dom.y) * lerpSmooth;
+      c.dom.btn.classList.toggle('is-magnetic-near', isBrakedNode);
+
+      const emph = isBrakedNode || isFocused ? 1.04 : 1.0;
+      const finalScale = c.dom.depthScale * emph;
+      const occ = isFocused || isBrakedNode ? 0 : c.dom.occlusion;
+      let alpha = Math.max(0.38, 1 - occ * 0.58);
+      if (isRackDimmed) {
+        alpha *= 0.72;
+      }
+
+      const blurNum = isRackDimmed ? 0.45 : occ > 0.14 ? occ * 1.45 : 0;
+      const brightNum = isRackDimmed ? 0.86 : 1 - occ * 0.28;
+
+      c.dom.anchor.style.transform = `translate3d(${c.dom.x.toFixed(1)}px, ${c.dom.y.toFixed(1)}px, 0)`;
+      c.dom.anchor.style.opacity = alpha.toFixed(3);
+      c.dom.anchor.style.filter =
+        blurNum > 0.05 || brightNum < 0.99
+          ? `blur(${blurNum.toFixed(2)}px) brightness(${brightNum.toFixed(2)})`
+          : 'none';
+      c.dom.btn.style.transform = `scale3d(${finalScale.toFixed(3)}, ${finalScale.toFixed(3)}, 1)`;
+      c.dom.btn.dataset.depthScale = c.dom.depthScale.toFixed(3);
+      c.dom.btn.dataset.behindCore = c.dom.behindCore ? '1' : '0';
+      c.dom.btn.dataset.occlusion = c.dom.occlusion.toFixed(2);
+
+      const anchor3D = projMap.get(c.id);
+      if (!anchor3D || anchor3D.behind) {
+        c.dom.leader.setAttribute('opacity', '0');
+        c.dom.pinDot.setAttribute('opacity', '0');
+        c.dom.cornerDot.setAttribute('opacity', '0');
+        continue;
+      }
+
+      const rawBtnW = Math.max(184, c.dom.btn.offsetWidth || 0);
+      const rawBtnH = Math.max(38, c.dom.btn.offsetHeight || 0);
+      const cardCenterY = c.dom.y - 26 + rawBtnH * 0.5;
+      const cardHalfW = rawBtnW * 0.5 * finalScale;
+      const cardHalfH = rawBtnH * 0.5 * finalScale;
+      const cornerX = anchor3D.x <= c.dom.x ? c.dom.x - cardHalfW : c.dom.x + cardHalfW;
+      const cornerY = anchor3D.y <= cardCenterY ? cardCenterY - cardHalfH : cardCenterY + cardHalfH;
+
+      const dxT = cornerX - anchor3D.x;
+      const dyT = cornerY - anchor3D.y;
+      const chamfer = Math.min(Math.abs(dxT), Math.abs(dyT)) * 0.65;
+      const elbowX = anchor3D.x + Math.sign(dxT) * chamfer;
+      const elbowY = anchor3D.y + Math.sign(dyT) * chamfer;
+
+      const leaderOpacity = isFocused
+        ? 0.9
+        : rackFocusId !== null
+          ? isBrakedNode
+            ? 0.72
+            : 0.09
+          : Math.max(0.22, alpha * 0.72);
+
+      const isCogNode = c.dom.btn.classList.contains('is-cognition-active');
+      const isOkNode =
+        c.dom.btn.classList.contains('is-tool-active') ||
+        c.dom.btn.classList.contains('is-artifact-ready');
+      c.dom.leader.classList.toggle('is-cognition', isCogNode);
+      c.dom.leader.classList.toggle('is-ok', !isCogNode && isOkNode);
+      c.dom.pinDot.classList.toggle('is-cognition', isCogNode);
+      c.dom.pinDot.classList.toggle('is-ok', !isCogNode && isOkNode);
+      c.dom.cornerDot.classList.toggle('is-cognition', isCogNode);
+      c.dom.cornerDot.classList.toggle('is-ok', !isCogNode && isOkNode);
+
+      c.dom.leader.setAttribute('opacity', leaderOpacity.toFixed(2));
+      c.dom.leader.setAttribute(
+        'points',
+        `${anchor3D.x.toFixed(1)},${anchor3D.y.toFixed(1)} ${elbowX.toFixed(1)},${elbowY.toFixed(1)} ${cornerX.toFixed(1)},${cornerY.toFixed(1)}`
+      );
+      c.dom.pinDot.setAttribute('cx', anchor3D.x.toFixed(1));
+      c.dom.pinDot.setAttribute('cy', anchor3D.y.toFixed(1));
+      c.dom.pinDot.setAttribute('opacity', Math.min(1, leaderOpacity + 0.15).toFixed(2));
+      c.dom.cornerDot.setAttribute('cx', cornerX.toFixed(1));
+      c.dom.cornerDot.setAttribute('cy', cornerY.toFixed(1));
+      c.dom.cornerDot.setAttribute('opacity', leaderOpacity.toFixed(2));
+    }
+
+    // 3. Glowing Energy Tether from 3D Satellite Pinpoint to Active Full Inspector Pod Edge
+    if (this.activePodNodeId && this.orbitalPodEl.classList.contains('is-open')) {
+      const node = this.nodeMap.get(this.activePodNodeId);
+      const anchor3D = projMap.get(this.activePodNodeId);
+      const podRect = this.orbitalPodEl.getBoundingClientRect();
+      if (node && podRect.width > 40) {
+        const srcX = anchor3D && !anchor3D.behind ? anchor3D.x : node.x;
+        const srcY = anchor3D && !anchor3D.behind ? anchor3D.y : node.y;
+        const dockLeft = this.orbitalPodEl.dataset.dock === 'left';
+        const podEdgeX =
+          w <= 820 ? podRect.left + podRect.width * 0.5 : dockLeft ? podRect.right : podRect.left;
+        const podEdgeY = Math.max(
+          podRect.top + 38,
+          Math.min(podRect.bottom - 38, srcY * 0.45 + (podRect.top + podRect.height * 0.42) * 0.55)
+        );
+        const elbowX = srcX + (podEdgeX - srcX) * 0.58;
+        const pathD = `M ${srcX.toFixed(1)} ${srcY.toFixed(1)} L ${elbowX.toFixed(1)} ${podEdgeY.toFixed(1)} L ${podEdgeX.toFixed(1)} ${podEdgeY.toFixed(1)}`;
+
+        this.tetherPodGlowPath.setAttribute('d', pathD);
+        this.tetherPodPath.setAttribute('d', pathD);
+        this.tetherPodDot.setAttribute('cx', srcX.toFixed(1));
+        this.tetherPodDot.setAttribute('cy', srcY.toFixed(1));
+        this.tetherPodEndDot.setAttribute('cx', podEdgeX.toFixed(1));
+        this.tetherPodEndDot.setAttribute('cy', podEdgeY.toFixed(1));
+
+        this.tetherPodGlowPath.setAttribute('opacity', '0.95');
+        this.tetherPodPath.setAttribute('opacity', '1');
+        this.tetherPodDot.setAttribute('opacity', '1');
+        this.tetherPodEndDot.setAttribute('opacity', '1');
+      }
+    } else {
+      this.tetherPodGlowPath.setAttribute('opacity', '0');
+      this.tetherPodPath.setAttribute('opacity', '0');
+      this.tetherPodDot.setAttribute('opacity', '0');
+      this.tetherPodEndDot.setAttribute('opacity', '0');
+    }
+
+    // 4. Unified 2D FX Overlay Canvas (Sparks & 360° Radar Sonar Pings)
+    this.renderFxOverlay(clampedDt, w, h);
+    return brake;
+  }
+
+  private renderFxOverlay(dt: number, w: number, h: number): void {
+    if (!this.fxCtx) return;
+    const ctx = this.fxCtx;
+    ctx.clearRect(0, 0, w, h);
+
+    if (this.sparks.length === 0 && this.sonars.length === 0) return;
+
+    const styles = getComputedStyle(document.documentElement);
+    const accent = styles.getPropertyValue('--accent-primary').trim() || '#00f0ff';
+    const cogHex = styles.getPropertyValue('--accent-cognition').trim() || '#f59e0b';
+    const okHex = styles.getPropertyValue('--accent-ok').trim() || '#10b981';
+
+    for (let i = this.sparks.length - 1; i >= 0; i--) {
+      const p = this.sparks[i];
+      p.t += dt;
+      if (p.t < 0) continue;
+
+      const u = Math.min(1, p.t / p.duration);
+      const inv = 1 - u;
+      const x = inv * inv * p.sx + 2 * inv * u * p.cx + u * u * p.ex;
+      const y = inv * inv * p.sy + 2 * inv * u * p.cy + u * u * p.ey;
+
+      ctx.save();
+      ctx.globalAlpha = u < 0.85 ? 0.95 : (1 - u) * 6;
+      ctx.fillStyle =
+        p.colorVariant === 'white'
+          ? '#ffffff'
+          : p.colorVariant === 'cognition'
+            ? cogHex
+            : p.colorVariant === 'ok'
+              ? okHex
+              : accent;
+      ctx.beginPath();
+      ctx.arc(x, y, p.kind === 'KEYSTROKE' ? 2.8 : 2.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (p.kind === 'KEYSTROKE' && p.label) {
+        ctx.font = '700 9.5px "JetBrains Mono", monospace';
+        ctx.fillStyle = accent;
+        ctx.fillText(p.label, x + 6, y - 4);
+      }
+      ctx.restore();
+
+      if (u >= 1) {
+        p.onArrive?.();
+        this.sparks.splice(i, 1);
+      }
+    }
+
+    const maxR = Math.hypot(w, h) * 0.65;
+    for (let i = this.sonars.length - 1; i >= 0; i--) {
+      const s = this.sonars[i];
+      s.t += dt;
+      const u = Math.min(1, s.t / s.duration);
+      const r = u * maxR;
+      const alpha = (1 - u) * 0.78;
+
+      ctx.save();
+      ctx.strokeStyle = accent;
+      ctx.globalAlpha = alpha;
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.arc(s.cx, s.cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+
+      if (r > 35) {
+        ctx.globalAlpha = alpha * 0.35;
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        ctx.arc(s.cx, s.cy, r - 28, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      const sweepAngle = u * Math.PI * 2.5 - Math.PI * 0.5;
+      ctx.globalAlpha = alpha * 0.55;
+      ctx.beginPath();
+      ctx.moveTo(s.cx, s.cy);
+      ctx.lineTo(s.cx + Math.cos(sweepAngle) * r, s.cy + Math.sin(sweepAngle) * r);
+      ctx.stroke();
+      ctx.restore();
+
+      if (u >= 1) {
+        this.sonars.splice(i, 1);
+      }
+    }
+  }
+}
