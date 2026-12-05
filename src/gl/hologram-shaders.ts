@@ -166,10 +166,10 @@ void main() {
     pos += radialDir * explodeAmp + explodeCurl * (uExplode * 0.14);
   }
 
-  pos *= clamp(uHandScale, 0.65, 1.38);
+  pos *= clamp(uHandScale, 0.55, 1.85);
   float maxStageR = length(pos);
-  if (maxStageR > 2.25) {
-    pos *= 2.25 / maxStageR;
+  if (maxStageR > 3.6) {
+    pos *= 3.6 / maxStageR;
   }
 
   pos *= uBootScale;
@@ -180,11 +180,11 @@ void main() {
   float viewZ = -mvPosition.z;
   float sizeBase = mix(5.2, 9.6, aSeed.y);
   float morphSizeBoost = 1.0 + bellSharp * 0.42 + uVocalPulse * 0.14 + uStateBOverdrive * 0.16;
-  gl_PointSize = clamp((sizeBase * morphSizeBoost * uPixelRatio) / max(viewZ, 1.05), 1.75, 7.2);
+  gl_PointSize = clamp((sizeBase * morphSizeBoost * uPixelRatio) / max(viewZ, 0.42), 1.75, 7.6);
 
   vLayer = layer;
   vMorphBell = bellSharp;
-  vDepth = clamp((viewZ - 1.6) / 7.5, 0.0, 1.0);
+  vDepth = clamp((viewZ - 0.15) / 5.5, 0.0, 1.0);
   vViewZ = viewZ;
   vSpark = 0.5 + 0.5 * sin(uTime * 3.4 + aSeed.x * 31.4159 + aSeed.z * 12.566);
   vCenterRadial = length(pos.xy);
@@ -228,13 +228,14 @@ void main() {
   float whiteCoreMix = 0.30 + hotCenter * 0.38 + vMorphBell * 0.24 + uClassroomBoost * 0.22 + uDoomsdayBoost * 0.08;
   vec3 finalColor = mix(col, vec3(1.0), clamp(whiteCoreMix * hotCenter + vMorphBell * 0.18, 0.0, 0.85));
 
-  // Optical lens near-clip fade, rack-focus Pod contrast attenuation, and CORE_SPEAK center clarity
-  float nearFade = smoothstep(0.45, 1.45, vViewZ);
+  // Interior optical near-clip fade, close-range additive overdraw calm, rack-focus & CORE_SPEAK clarity
+  float nearFade = smoothstep(0.06, 0.28, vViewZ);
+  float closeCalm = mix(0.58, 1.0, smoothstep(0.16, 0.95, vViewZ));
   float rackDim = mix(1.0, 0.38, uRackFocus);
   float readoutDim = mix(1.0, smoothstep(0.32, 1.05, vCenterRadial) * 0.72 + 0.18, uCoreReadoutActive * 0.65);
   float depthFade = mix(0.95, 0.42, vDepth);
 
-  float alpha = core * depthFade * (0.56 + vSpark * 0.24 + vMorphBell * 0.22) * nearFade * rackDim * readoutDim * uVisibility;
+  float alpha = core * depthFade * (0.56 + vSpark * 0.24 + vMorphBell * 0.22) * nearFade * closeCalm * rackDim * readoutDim * uVisibility;
   if (alpha < 0.004) discard;
 
   gl_FragColor = vec4(finalColor, min(0.96, alpha));

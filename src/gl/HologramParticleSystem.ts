@@ -32,6 +32,7 @@ export interface HologramUpdateParams {
   handExplode?: number;
   handScale?: number;
   handViewLocked?: boolean;
+  autoSpinScale?: number;
 }
 
 /**
@@ -337,19 +338,22 @@ export class HologramParticleSystem {
 
     // Gentle living exhibition rotation + inherit Core kinetic flywheel inertia + 60fps hand spin
     const viewLocked = Boolean(params.handViewLocked);
-    const baseSpinY = viewLocked ? 0 : this.currentMode === 'svg' ? 0.24 : 0.34;
+    const autoSpinScale = THREE.MathUtils.clamp(params.autoSpinScale ?? 1.0, 0, 1);
+    const baseSpinY = viewLocked ? 0 : (this.currentMode === 'svg' ? 0.24 : 0.34) * autoSpinScale;
     const handSpinY = viewLocked ? 0 : (params.handSpinVelY ?? 0);
     const handSpinX = viewLocked ? 0 : (params.handSpinVelX ?? 0);
     this.points.rotation.y += dt * (baseSpinY + params.kineticSpinVel * 0.62 + handSpinY);
     if (this.currentMode === 'svg') {
       // Keep 2.5D emblems mostly front-readable with subtle floating nod
       if (!viewLocked) {
-        const targetPitch = Math.sin(params.elapsedTime * 0.65) * 0.10;
-        this.points.rotation.x += (targetPitch - this.points.rotation.x) * (1 - Math.exp(-3.5 * dt));
+        if (autoSpinScale > 0.05) {
+          const targetPitch = Math.sin(params.elapsedTime * 0.65) * 0.10 * autoSpinScale;
+          this.points.rotation.x += (targetPitch - this.points.rotation.x) * (1 - Math.exp(-3.5 * dt));
+        }
         this.points.rotation.x += dt * (params.kineticTiltVelX * 0.32 + handSpinX * 0.55);
       }
     } else {
-      const ambientPitch = viewLocked ? 0 : 0.065;
+      const ambientPitch = viewLocked ? 0 : 0.065 * autoSpinScale;
       this.points.rotation.x +=
         dt * (ambientPitch + params.kineticTiltVelX * 0.42 + handSpinX * 0.65);
       if (!viewLocked) {
@@ -370,7 +374,7 @@ export class HologramParticleSystem {
     (u.uPointer3D.value as THREE.Vector3).copy(params.pointer3D);
     (u.uDissolveMode.value as number) = this.dissolvingToCore ? 1.0 : 0.0;
     (u.uExplode.value as number) = THREE.MathUtils.clamp(params.handExplode ?? 0, 0, 0.85);
-    (u.uHandScale.value as number) = THREE.MathUtils.clamp(params.handScale ?? 1, 0.65, 1.38);
+    (u.uHandScale.value as number) = THREE.MathUtils.clamp(params.handScale ?? 1, 0.55, 1.85);
     (u.uColorPrimary.value as THREE.Color).copy(params.primaryColor);
     (u.uColorCognition.value as THREE.Color).copy(params.cognitionColor);
     (u.uColorAccent.value as THREE.Color).copy(params.accentColor);
