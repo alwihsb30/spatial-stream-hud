@@ -212,6 +212,8 @@ export interface HandPerfTelemetrySummary {
   rejectCount: number;
 }
 
+export type HandTrackingTransport = 'NATIVE_WS' | 'BROWSER_WASM';
+
 export interface HandControlDiagnosticsSnapshot {
   enabled: boolean;
   status: HandControlStatus;
@@ -224,6 +226,9 @@ export interface HandControlDiagnosticsSnapshot {
   numHands?: 1 | 2;
   activeDelegate?: 'GPU' | 'CPU' | null;
   perf?: HandPerfTelemetrySummary;
+  transport?: HandTrackingTransport;
+  wsConnected?: boolean;
+  wsRttMs?: number | null;
 }
 
 export interface OrbitalArtifact {

@@ -3,7 +3,8 @@ import type {
   HandControlStatus,
   HandGestureKind,
   HandPerfTelemetrySummary,
-  HandPointingZone
+  HandPointingZone,
+  HandTrackingTransport
 } from '../types/protocol';
 import {
   computeCompactCaptureDimensions,
@@ -22,9 +23,22 @@ import {
   type HandTrackingTelemetry,
   resolveHandTrackingStatus
 } from '../utils/hand-gestures';
+import {
+  DEFAULT_SPATIAL_WS_URL,
+  isLoopbackWsUrl,
+  type SpatialHandFrameMessage,
+  SpatialToLegacyFrameAdapter
+} from '../utils/spatial-protocol';
 import type { HandWorkerInMessage, HandWorkerOutMessage } from '../workers/hand.worker';
+import {
+  SpatialWsClient,
+  type SpatialWsClientCallbacks,
+  type SpatialWsClientLike,
+  type SpatialWsClientOptions
+} from './spatial-ws-client';
 
 const INIT_TIMEOUT_MS = 15000;
+const NATIVE_DEFAULT_FPS_CAP = 30;
 
 interface VideoFrameCallbackMetadataLike {
   presentedFrames?: number;
@@ -40,28 +54,47 @@ type VideoWithFrameCallback = HTMLVideoElement & {
 
 export interface HandControlCallbacks {
   onFrame: (frame: HandGestureFrame, telemetry: HandTrackingTelemetry) => void;
+  onSpatialFrame?: (msg: SpatialHandFrameMessage) => void;
   onStatusChange: (diagnostics: HandControlDiagnosticsSnapshot) => void;
 }
 
+export interface HandControlControllerOptions {
+  transport?: HandTrackingTransport;
+  wsUrl?: string;
+  wsClientFactory?: (
+    options: SpatialWsClientOptions,
+    callbacks: SpatialWsClientCallbacks
+  ) => SpatialWsClientLike;
+}
+
 /**
- * Opt-in webcam capture + lazy Web Worker bridge for off-thread MediaPipe hand tracking.
- * Defaults to 1-hand CPU WASM SIMD (zero WebGL2 contention with Three.js PostPipeline),
- * mounts the hidden `<video>` in the DOM with non-throttled compositor visibility, drives
- * frame dispatch via `requestVideoFrameCallback` (with `currentTime` deduplication fallback),
- * passes native `<= 320x240` `ImageBitmap` frames without main-thread Skia resize stalls,
- * enforces strict single in-flight backpressure & `ImageBitmap.close()`, and exposes
- * non-biometric runtime perf telemetry.
+ * Dual-transport hand tracking controller:
+ * - Default `NATIVE_WS`: attaches to the local Python MediaPipe daemon over loopback WebSocket
+ *   with zero browser `getUserMedia`, `<video>`, `ImageBitmap`, or `hand.worker.ts` instantiation.
+ * - Opt-in `BROWSER_WASM`: lazy off-thread MediaPipe WASM SIMD fallback inside a Web Worker.
  */
 export class HandControlController {
   private readonly callbacks: HandControlCallbacks;
-  private readonly fpsCap = HAND_DEFAULT_FPS_CAP;
   private readonly cadenceGate = new FrameCadenceGate(HAND_DEFAULT_FPS_CAP);
   private readonly perfTracker = new HandPerfTracker(60);
+  private readonly nativeAdapter = new SpatialToLegacyFrameAdapter();
+  private readonly wsClientFactory: (
+    options: SpatialWsClientOptions,
+    callbacks: SpatialWsClientCallbacks
+  ) => SpatialWsClientLike;
+
+  private transport: HandTrackingTransport;
+  private wsUrl: string;
+  private wsClient: SpatialWsClientLike | null = null;
+  private wsConnected = false;
+  private wsRttMs: number | null = null;
+  private nativePaused = false;
+  private fpsCap = NATIVE_DEFAULT_FPS_CAP;
 
   private enabled = false;
   private workerReady = false;
   private activeDelegate: HandLandmarkerDelegate | null = null;
-  private numHands: 1 | 2 = HAND_DEFAULT_NUM_HANDS;
+  private numHands: 1 | 2 = 2;
   private captureWidth = HAND_CAPTURE_WIDTH;
   private captureHeight = HAND_CAPTURE_HEIGHT;
   private handsDetected: 0 | 1 | 2 = 0;
@@ -83,8 +116,62 @@ export class HandControlController {
   private opGen = 0;
   private initTimeoutId: number | null = null;
 
-  constructor(callbacks: HandControlCallbacks) {
+  constructor(callbacks: HandControlCallbacks, options?: HandControlControllerOptions) {
     this.callbacks = callbacks;
+    this.transport = options?.transport ?? 'NATIVE_WS';
+    this.wsUrl = options?.wsUrl ?? DEFAULT_SPATIAL_WS_URL;
+    this.wsClientFactory =
+      options?.wsClientFactory ?? ((opts, cbs) => new SpatialWsClient(opts, cbs));
+    this.numHands = this.transport === 'NATIVE_WS' ? 2 : HAND_DEFAULT_NUM_HANDS;
+    this.fpsCap = this.transport === 'NATIVE_WS' ? NATIVE_DEFAULT_FPS_CAP : HAND_DEFAULT_FPS_CAP;
+  }
+
+  public getTransport(): HandTrackingTransport {
+    return this.transport;
+  }
+
+  public getWsUrl(): string {
+    return this.wsUrl;
+  }
+
+  public isWsConnected(): boolean {
+    return this.wsConnected;
+  }
+
+  public getWsRttMs(): number | null {
+    return this.wsRttMs;
+  }
+
+  public async setTransport(transport: HandTrackingTransport, wsUrl?: string): Promise<void> {
+    const nextUrl = wsUrl !== undefined ? wsUrl : this.wsUrl;
+    const unchanged = transport === this.transport && nextUrl === this.wsUrl;
+    if (unchanged) return;
+
+    const wasEnabled = this.enabled;
+    this.opGen++;
+    this.cleanupRuntime();
+    this.perfTracker.resetSession();
+
+    this.transport = transport;
+    this.wsUrl = nextUrl;
+    this.numHands = transport === 'NATIVE_WS' ? 2 : HAND_DEFAULT_NUM_HANDS;
+    this.fpsCap = transport === 'NATIVE_WS' ? NATIVE_DEFAULT_FPS_CAP : HAND_DEFAULT_FPS_CAP;
+    this.perfTracker.setNumHands(this.numHands);
+
+    this.enabled = false;
+    this.workerReady = false;
+    this.activeDelegate = null;
+    this.handsDetected = 0;
+    this.status = 'OFF';
+    this.activeGesture = 'NONE';
+    this.dwellProgress = 0;
+    this.pointingZone = 'NONE';
+    this.fallbackReason = null;
+    this.emitStatus();
+
+    if (wasEnabled) {
+      await this.enable();
+    }
   }
 
   public isEnabled(): boolean {
@@ -116,7 +203,9 @@ export class HandControlController {
     if (this.numHands === next) return;
     this.numHands = next;
     this.perfTracker.setNumHands(next);
-    if (this.worker && this.enabled) {
+    if (this.transport === 'NATIVE_WS') {
+      this.wsClient?.setMaxHands(next);
+    } else if (this.worker && this.enabled) {
       try {
         this.worker.postMessage({
           type: 'CONFIGURE',
@@ -154,18 +243,27 @@ export class HandControlController {
   }
 
   public getDiagnostics(): HandControlDiagnosticsSnapshot {
+    const resolution =
+      this.transport === 'NATIVE_WS'
+        ? this.numHands === 2
+          ? 'NATIVE_2H'
+          : 'NATIVE_1H'
+        : `${this.captureWidth}x${this.captureHeight}`;
     return {
       enabled: this.enabled,
       status: this.status,
       fpsCap: this.fpsCap,
-      resolution: `${this.captureWidth}x${this.captureHeight}`,
+      resolution,
       activeGesture: this.activeGesture,
       viewLocked: this.viewLocked,
       dwellProgress: this.dwellProgress,
       fallbackReason: this.fallbackReason,
       numHands: this.numHands,
       activeDelegate: this.activeDelegate,
-      perf: this.getPerfTelemetry()
+      perf: this.getPerfTelemetry(),
+      transport: this.transport,
+      wsConnected: this.transport === 'NATIVE_WS' ? this.wsConnected : false,
+      wsRttMs: this.transport === 'NATIVE_WS' ? this.wsRttMs : null
     };
   }
 
@@ -178,7 +276,9 @@ export class HandControlController {
   }
 
   public resetGestureState(): void {
-    if (this.worker) {
+    if (this.transport === 'NATIVE_WS') {
+      this.nativeAdapter.reset();
+    } else if (this.worker) {
       try {
         this.worker.postMessage({ type: 'RESET' } satisfies HandWorkerInMessage);
       } catch {
@@ -205,8 +305,14 @@ export class HandControlController {
       (this.status === 'INIT' ||
         this.status === 'NO_HAND' ||
         this.status === 'TRACKING' ||
-        this.status === 'LOCKED')
+        this.status === 'LOCKED' ||
+        (this.transport === 'NATIVE_WS' && this.wsClient !== null))
     ) {
+      return;
+    }
+
+    if (this.transport === 'NATIVE_WS') {
+      this.enableNativeWs();
       return;
     }
 
@@ -418,7 +524,147 @@ export class HandControlController {
     this.emitStatus();
   }
 
+  private enableNativeWs(): void {
+    if (!isLoopbackWsUrl(this.wsUrl)) {
+      this.enterFallback('NON_LOOPBACK_WS_URL');
+      return;
+    }
+
+    const myGen = ++this.opGen;
+    this.cleanupRuntime();
+    this.perfTracker.resetSession();
+    this.perfTracker.setNumHands(this.numHands);
+    this.nativeAdapter.reset();
+
+    this.enabled = true;
+    this.workerReady = false;
+    this.activeDelegate = null;
+    this.wsConnected = false;
+    this.wsRttMs = null;
+    this.nativePaused = typeof document !== 'undefined' ? Boolean(document.hidden) : false;
+    this.fpsCap = NATIVE_DEFAULT_FPS_CAP;
+    this.handsDetected = 0;
+    this.status = 'INIT';
+    this.activeGesture = 'NONE';
+    this.viewLocked = false;
+    this.dwellProgress = 0;
+    this.pointingZone = 'NONE';
+    this.fallbackReason = null;
+    this.emitStatus();
+
+    const client = this.wsClientFactory(
+      { url: this.wsUrl, maxHands: this.numHands },
+      {
+        onConnected: () => {
+          if (myGen !== this.opGen || !this.enabled) return;
+          this.wsConnected = true;
+          this.workerReady = true;
+          this.fallbackReason = null;
+          this.status = this.recomputeStatus();
+          if (this.nativePaused) {
+            this.wsClient?.setPaused(true);
+          }
+          this.emitStatus();
+        },
+        onHello: (msg) => {
+          if (myGen !== this.opGen || !this.enabled) return;
+          this.wsConnected = true;
+          this.workerReady = true;
+          this.fallbackReason = null;
+          this.fpsCap = msg.targetHz;
+          this.status = this.recomputeStatus();
+          this.emitStatus();
+        },
+        onFrame: (msg) => {
+          if (myGen !== this.opGen || !this.enabled || this.nativePaused) return;
+          this.perfTracker.recordWorkerResult(msg.infMs, performance.now(), 0);
+          this.callbacks.onSpatialFrame?.(msg);
+
+          const prevStatus = this.status;
+          const prevGesture = this.activeGesture;
+          const prevHandsDetected = this.handsDetected;
+          const prevDwellPct = Math.round(this.dwellProgress * 100);
+
+          const adapted = this.nativeAdapter.adapt(msg);
+          this.activeGesture = adapted.frame.activeGesture;
+          this.dwellProgress = adapted.frame.fistDwellProgress;
+          this.pointingZone = adapted.frame.pointingZone;
+          this.handsDetected = adapted.telemetry.handsDetected;
+          this.status = this.recomputeStatus();
+
+          this.callbacks.onFrame(adapted.frame, adapted.telemetry);
+          if (
+            this.status !== prevStatus ||
+            this.activeGesture !== prevGesture ||
+            this.handsDetected !== prevHandsDetected ||
+            Math.round(this.dwellProgress * 100) !== prevDwellPct
+          ) {
+            this.emitStatus();
+          }
+        },
+        onStatus: (msg) => {
+          if (myGen !== this.opGen || !this.enabled) return;
+          if (msg.state === 'CAMERA_ERROR' || msg.cameraState === 'ERROR') {
+            if (this.fallbackReason !== 'CAMERA_ERROR') {
+              this.fallbackReason = 'CAMERA_ERROR';
+              this.handsDetected = 0;
+              this.activeGesture = 'NONE';
+              this.status = this.recomputeStatus();
+              this.emitStatus();
+            }
+          } else if (msg.cameraState === 'OPEN' && this.fallbackReason === 'CAMERA_ERROR') {
+            this.fallbackReason = null;
+            this.status = this.recomputeStatus();
+            this.emitStatus();
+          }
+        },
+        onRtt: (rttMs) => {
+          if (myGen !== this.opGen || !this.enabled) return;
+          this.wsRttMs = rttMs;
+        },
+        onDisconnected: (reason) => {
+          if (myGen !== this.opGen || !this.enabled) return;
+          if (reason === 'NON_LOOPBACK_WS_URL') {
+            this.enterFallback('NON_LOOPBACK_WS_URL');
+            return;
+          }
+          this.nativeAdapter.reset();
+          this.wsConnected = false;
+          this.wsRttMs = null;
+          this.workerReady = false;
+          this.handsDetected = 0;
+          this.activeGesture = 'NONE';
+          this.dwellProgress = 0;
+          this.pointingZone = 'NONE';
+          this.fallbackReason = reason.slice(0, 96);
+          this.status = 'FALLBACK';
+          this.emitStatus();
+        }
+      }
+    );
+
+    this.wsClient = client;
+    client.connect();
+  }
+
   public handleVisibilityChange(hidden: boolean): void {
+    if (this.transport === 'NATIVE_WS') {
+      if (!this.enabled || !this.wsClient) return;
+      if (this.nativePaused === hidden) return;
+      this.nativePaused = hidden;
+      this.wsClient.setPaused(hidden);
+      if (hidden) {
+        this.nativeAdapter.reset();
+        this.handsDetected = 0;
+        this.activeGesture = 'NONE';
+        this.dwellProgress = 0;
+        this.pointingZone = 'NONE';
+        this.status = this.recomputeStatus();
+        this.emitStatus();
+      }
+      return;
+    }
+
     if (
       hidden &&
       (this.enabled || this.status === 'INIT' || this.stream !== null || this.worker !== null)
@@ -430,8 +676,10 @@ export class HandControlController {
   /**
    * Fallback frame pump invoked from RAF ONLY when `requestVideoFrameCallback` is unsupported.
    * Deduplicates on `videoEl.currentTime` so MediaPipe never processes duplicate webcam frames.
+   * Zero-cost no-op in `NATIVE_WS` mode.
    */
   public pumpCaptureFrame(nowMs: number): void {
+    if (this.transport === 'NATIVE_WS') return;
     if (this.usingVideoFrameCallback) return;
     if (!this.videoEl) return;
     const curTime = this.videoEl.currentTime;
@@ -593,9 +841,19 @@ export class HandControlController {
   private cleanupRuntime(): void {
     this.clearInitTimeout();
     this.cadenceGate.reset();
+    this.nativeAdapter.reset();
     this.usingVideoFrameCallback = false;
     this.lastVideoPresentedFrames = -1;
     this.lastVideoTimeSec = -1;
+    this.wsConnected = false;
+    this.wsRttMs = null;
+    this.nativePaused = false;
+
+    if (this.wsClient) {
+      const client = this.wsClient;
+      this.wsClient = null;
+      client.disconnect();
+    }
 
     if (this.videoEl && this.videoFrameCallbackId !== null) {
       const videoWithCb = this.videoEl as VideoWithFrameCallback;

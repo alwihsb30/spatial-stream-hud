@@ -99,6 +99,7 @@ import {
   shouldTriggerFistTtsInterrupt,
   shouldTriggerHandShortcut
 } from './utils/hand-gestures';
+import { isLoopbackWsUrl } from './utils/spatial-protocol';
 import {
   buildInteractiveSandboxReply,
   DEFAULT_LOCAL_BASE_URL,
@@ -177,8 +178,8 @@ const SLASH_COMMANDS: SlashCommandDef[] = [
   },
   {
     cmd: '/hands',
-    usage: '/hands [on|off|1hand|2hand|lock|unlock|reset]',
-    desc: 'Toggle keyboardless MediaPipe webcam hand gesture tracking (Alt+Shift+H)'
+    usage: '/hands [on|off|native|browser|1hand|2hand|lock|unlock|reset]',
+    desc: 'Toggle keyboardless hand tracking (native WS daemon default or /hands browser fallback)'
   },
   { cmd: '/ping', usage: '/ping', desc: 'Emit 360° Radar Sonar Ping' },
   { cmd: '/boot', usage: '/boot', desc: 'Replay Cold-Boot Visor Ignition Sequence' },
@@ -1688,6 +1689,7 @@ class AegisApp {
         audioEngine.setOverchargeLevel(0);
       } else {
         this.lastRafTime = performance.now();
+        this.handControl.handleVisibilityChange(false);
       }
     });
 
@@ -2666,7 +2668,9 @@ class AegisApp {
               : diag.status === 'LOCKED'
                 ? '[HANDS:LOCK]'
                 : diag.status === 'FALLBACK'
-                  ? '[HANDS:MOUSE]'
+                  ? diag.fallbackReason === 'DAEMON_OFFLINE'
+                    ? '[HANDS:OFFLINE]'
+                    : '[HANDS:MOUSE]'
                   : '[HANDS]';
     }
 
@@ -2727,20 +2731,25 @@ class AegisApp {
       this.logRuntimeEvent('MODE', `HAND_CONTROL -> ${diag.status}${reasonSuffix}`);
       if (diag.status === 'INIT') {
         this.showSnapshotStatusHint(
-          `HANDS // INITIALIZING MEDIAPIPE WORKER (${HAND_CAPTURE_RESOLUTION} @ ${HAND_DEFAULT_FPS_CAP} FPS)`
+          diag.transport === 'NATIVE_WS'
+            ? 'HANDS // CONNECTING TO NATIVE SPATIAL DAEMON (ws://127.0.0.1:8765/v1/stream)'
+            : `HANDS // INITIALIZING MEDIAPIPE WORKER (${HAND_CAPTURE_RESOLUTION} @ ${HAND_DEFAULT_FPS_CAP} FPS)`
         );
       } else if (majorStatus === 'TRACKING') {
         this.handEnabledAtMs = performance.now();
         this.handMouseTakeoverUntilMs = 0;
         this.refreshHandHitTargetCache();
-        const delegateTag = this.handControl.getActiveDelegate();
+        const delegateTag =
+          diag.transport === 'NATIVE_WS' ? 'NATIVE' : this.handControl.getActiveDelegate();
         const modeTag = this.handControl.getNumHands() === 2 ? '2-HAND' : '1-HAND';
         this.showSnapshotStatusHint(
           `HANDS // ACTIVE (${modeTag}${delegateTag ? ` · ${delegateTag}` : ''}) • PINCH TAP/DRAG • FIST ORBIT`
         );
       } else if (diag.status === 'FALLBACK') {
         this.showSnapshotStatusHint(
-          `HANDS // PASSIVE MOUSE FALLBACK (${diag.fallbackReason ?? 'UNAVAILABLE'})`
+          diag.fallbackReason === 'DAEMON_OFFLINE'
+            ? 'HANDS // DAEMON OFFLINE — RUN: npm run daemon (OR /hands browser)'
+            : `HANDS // PASSIVE MOUSE FALLBACK (${diag.fallbackReason ?? 'UNAVAILABLE'})`
         );
       } else if (diag.status === 'OFF') {
         this.showSnapshotStatusHint('HANDS // DISABLED (CAMERA RELEASED)');
@@ -2764,9 +2773,12 @@ class AegisApp {
     const dwellPct = Math.round(Math.max(0, Math.min(1, diag.dwellProgress)) * 100);
     const handsCount = this.handLatestTelemetry.handsDetected;
     const hoverLabel = this.handHoveredTarget?.label ?? '';
-    const delegateTag = this.handControl.getActiveDelegate() ?? '';
+    const delegateTag =
+      diag.transport === 'NATIVE_WS' ? 'NATIVE' : (this.handControl.getActiveDelegate() ?? '');
     const numHandsMode = this.handControl.getNumHands();
-    const key = `${diag.status}|${diag.activeGesture}|${diag.viewLocked ? '1' : '0'}|${dwellPct}|${handsCount}|${numHandsMode}|${this.handPinchPhase}|${this.handCursorFreezeState}|${hoverLabel}|${diag.resolution}|${delegateTag}|${diag.fallbackReason ?? ''}|${this.theme}|${this.handFallbackDismissed ? '1' : '0'}`;
+    const transportTag = diag.transport ?? 'NATIVE_WS';
+    const wsTag = diag.wsConnected ? '1' : '0';
+    const key = `${diag.status}|${diag.activeGesture}|${diag.viewLocked ? '1' : '0'}|${dwellPct}|${handsCount}|${numHandsMode}|${this.handPinchPhase}|${this.handCursorFreezeState}|${hoverLabel}|${diag.resolution}|${delegateTag}|${transportTag}|${wsTag}|${diag.fallbackReason ?? ''}|${this.theme}|${this.handFallbackDismissed ? '1' : '0'}`;
     if (key === this.lastHandHudKey) return;
     this.lastHandHudKey = key;
 
@@ -5991,6 +6003,35 @@ class AegisApp {
           void this.handControl.enable();
         } else if (sub === 'off' || sub === 'stop' || sub === 'disable') {
           this.handControl.disable();
+        } else if (sub === 'browser' || sub === 'wasm') {
+          void this.handControl.setTransport('BROWSER_WASM').then(() => {
+            if (!this.handControl.isEnabled() && this.handControl.getDiagnostics().status !== 'FALLBACK') {
+              void this.handControl.enable();
+            }
+          });
+          this.logRuntimeEvent('MODE', 'HAND_TRANSPORT -> BROWSER_WASM');
+          this.showSnapshotStatusHint('HANDS // SWITCHED TO BROWSER WASM FALLBACK');
+        } else if (sub === 'native' || sub === 'ws' || sub === 'daemon') {
+          void this.handControl.setTransport('NATIVE_WS').then(() => {
+            if (!this.handControl.isEnabled()) {
+              void this.handControl.enable();
+            }
+          });
+          this.logRuntimeEvent('MODE', 'HAND_TRANSPORT -> NATIVE_WS');
+          this.showSnapshotStatusHint('HANDS // SWITCHED TO NATIVE WS DAEMON');
+        } else if (sub.startsWith('ws://') || sub.startsWith('wss://')) {
+          const rawUrl = arg.trim();
+          if (isLoopbackWsUrl(rawUrl)) {
+            void this.handControl.setTransport('NATIVE_WS', rawUrl).then(() => {
+              if (!this.handControl.isEnabled()) {
+                void this.handControl.enable();
+              }
+            });
+            this.logRuntimeEvent('MODE', 'HAND_TRANSPORT -> NATIVE_WS_CUSTOM_LOOPBACK');
+            this.showSnapshotStatusHint(`HANDS // CONNECTING TO ${rawUrl}`);
+          } else {
+            this.showSnapshotStatusHint('HANDS // LOOPBACK WS URL REQUIRED (127.0.0.1 / localhost)');
+          }
         } else if (sub === '2hand' || sub === '2hands' || sub === 'two' || sub === 'twohand') {
           this.handControl.setNumHands(2);
           this.logRuntimeEvent('MODE', 'HAND_MODE -> 2-HAND');
@@ -6008,7 +6049,7 @@ class AegisApp {
         ) {
           this.handControl.setNumHands(1);
           this.logRuntimeEvent('MODE', 'HAND_MODE -> 1-HAND');
-          this.showSnapshotStatusHint('HANDS // 1-HAND MODE ACTIVE (LOW-LATENCY CPU DEFAULT)');
+          this.showSnapshotStatusHint('HANDS // 1-HAND MODE ACTIVE');
         } else if (sub === 'lock') {
           if (this.handControl.isEnabled()) {
             this.handControl.setViewLocked(true);
