@@ -114,6 +114,7 @@ class AegisApp {
   private activeMood: CoreMood = 'CALM';
   private activeFocusTopic = 'STANDBY';
   private phaseLockPlayed = false;
+  private openedCognitionForTurn = false;
   private speechGateOpen = false;
   private gatedTtsBuffer = '';
   private gatedSpeechFlush = false;
@@ -823,6 +824,7 @@ class AegisApp {
       }
 
       this.readout.updateScope(dt, this.state);
+      this.readout.flushRawStreams();
       this.tactileHud.updateFrame(
         dt,
         this.visorFx.getNodeVisualRect(this.tactileHud.getActiveTargetId())
@@ -1846,6 +1848,7 @@ class AegisApp {
     this.activeThoughtAccum = '';
     this.activeAnswerAccum = '';
     this.phaseLockPlayed = false;
+    this.openedCognitionForTurn = false;
     this.currentTokPerSec = 0;
     this.setMoodState('ANALYTICAL', 'PERCEIVING');
     this.visorFx.setNodeStatus('COGNITION', {
@@ -2076,7 +2079,7 @@ class AegisApp {
           }
           if (msg.answerDelta) {
             this.activeAnswerAccum += msg.answerDelta;
-            this.activeLiveTurn?.feedAnswerStream(this.activeAnswerAccum, false);
+            this.activeLiveTurn?.feedAnswerDelta(msg.answerDelta, false);
             this.corePulse.feedStreamText(this.activeAnswerAccum, false);
             if (this.speechGateOpen) {
               audioEngine.enqueueStreamingText(msg.answerDelta);
@@ -2092,9 +2095,20 @@ class AegisApp {
           this.readout.updateSignatureMatrix(msg.thoughtSignature);
         }
 
-        if (msg.thoughtDelta) {
-          this.activeThoughtAccum += msg.thoughtDelta;
-          this.readout.updateLiveThought(this.activeThoughtAccum);
+        if (msg.thoughtDelta || msg.hasNativeThought) {
+          if (!this.openedCognitionForTurn) {
+            this.openedCognitionForTurn = true;
+            if (!this.director.isManualOverride()) {
+              this.director.promoteImmediateSatellite('COGNITION', 'left-upper');
+            } else if (!this.readout.getOpenNodeId()) {
+              this.readout.openPod('COGNITION', { source: 'director', zone: 'left-upper' });
+            }
+          }
+          if (msg.thoughtDelta) {
+            this.activeThoughtAccum += msg.thoughtDelta;
+            this.director.touchActiveSatellite('COGNITION');
+            this.readout.updateLiveThought(this.activeThoughtAccum, msg.thoughtDelta);
+          }
         }
         this.currentTokPerSec = msg.tokPerSec;
         this.liveTtfbMs = msg.ttfbMs;
@@ -2113,7 +2127,7 @@ class AegisApp {
         break;
       }
       case 'STREAM_DONE': {
-        this.activeLiveTurn?.feedAnswerStream(msg.modelText, true);
+        this.activeLiveTurn?.feedAnswerDelta('', true);
         this.corePulse.feedStreamText(msg.modelText, true);
         if (msg.thoughtSignature) {
           this.setLiveSignature(msg.thoughtSignature);
@@ -2191,7 +2205,7 @@ class AegisApp {
         this.visorFx.setNodeStatus('COGNITION', { status: 'ABORTED', cognitionActive: false });
         this.visorFx.setNodeStatus('AGENT_OPS', { toolActive: false });
         if (msg.modelText.trim()) {
-          this.activeLiveTurn?.feedAnswerStream(msg.modelText, true);
+          this.activeLiveTurn?.feedAnswerDelta('', true);
           this.readout.updateSignatureMatrix(msg.thoughtSignature, msg.metrics.totalTokens);
           this.readout.finalizeCognition(
             msg.thoughtText || '// STREAM ABORTED BY OPERATOR',
@@ -2629,6 +2643,7 @@ class AegisApp {
     this.demoActive = true;
     this.presentationActive = true;
     this.phaseLockPlayed = false;
+    this.openedCognitionForTurn = false;
     this.speechGateOpen = false;
     this.gatedTtsBuffer = '';
     this.gatedSpeechFlush = false;
