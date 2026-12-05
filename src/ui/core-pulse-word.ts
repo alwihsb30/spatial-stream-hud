@@ -5,6 +5,9 @@ export interface SmartBeat {
   emphasis: number;
   rawStartWord: number;
   rawEndWord: number;
+  startChar: number;
+  endChar: number;
+  bareEndChar: number;
   hasCommaPause: boolean;
   hasSentencePause: boolean;
 }
@@ -14,6 +17,11 @@ export interface SpokenTimingSnapshot {
   speakingOrQueued: boolean;
   ttsActuallyStarted: boolean;
   currentWordGlobalIndex: number;
+  utteranceId: number;
+  utteranceText: string;
+  utteranceStarted: boolean;
+  utteranceEnded: boolean;
+  activeCharIndex: number;
 }
 
 export type PulsePhase = 'IDLE' | 'IMPLODE' | 'EXPAND' | 'HOLD' | 'OUTRO';
@@ -144,12 +152,31 @@ function computeEmphasis(text: string, isMergedConnector = false): number {
 /**
  * Smart Beat Tokenizer: defaults to 1 word per beat, merging short connectors/prepositions
  * (<= 4 chars like di/ke/dari/yang/dan/the/to/of/in) with the adjacent word cleanly.
+ * Tracks exact UTF-16 character spans in the cleaned string for strict SpeechSynthesis onboundary sync.
  */
 export function tokenizeSmartBeats(rawText: string, isFinal: boolean): SmartBeat[] {
   const cleaned = cleanProseForCore(rawText);
   if (!cleaned) return [];
 
-  let words = cleaned.split(/\s+/).filter(Boolean);
+  interface WordSpan {
+    text: string;
+    startChar: number;
+    endChar: number;
+    bareEndChar: number;
+  }
+
+  let words: WordSpan[] = [];
+  const wordRe = /\S+/g;
+  let match: RegExpExecArray | null;
+  while ((match = wordRe.exec(cleaned)) !== null) {
+    const token = match[0];
+    const startChar = match.index;
+    const endChar = startChar + token.length;
+    const trailMatch = token.match(/[.,!?;:—)"'»\]]+$/);
+    const trailLen = trailMatch ? trailMatch[0].length : 0;
+    const bareEndChar = Math.max(startChar + 1, endChar - trailLen);
+    words.push({ text: token, startChar, endChar, bareEndChar });
+  }
   if (words.length === 0) return [];
 
   // Hold incomplete trailing token during live SSE streaming
@@ -159,7 +186,7 @@ export function tokenizeSmartBeats(rawText: string, isFinal: boolean): SmartBeat
   if (words.length === 0) return [];
 
   // Hold un-paired trailing connector so it merges with its companion instead of flashing solo
-  if (!isFinal && isShortConnector(words[words.length - 1])) {
+  if (!isFinal && isShortConnector(words[words.length - 1].text)) {
     words = words.slice(0, -1);
   }
   if (words.length === 0) return [];
@@ -170,25 +197,31 @@ export function tokenizeSmartBeats(rawText: string, isFinal: boolean): SmartBeat
   while (i < words.length) {
     const first = words[i];
     const next = i + 1 < words.length ? words[i + 1] : null;
-    if (next && isShortConnector(first) && first.length + 1 + next.length <= 18) {
-      const merged = `${first} ${next}`;
-      const tailChar = next.slice(-1);
+    if (next && isShortConnector(first.text) && first.text.length + 1 + next.text.length <= 18) {
+      const merged = `${first.text} ${next.text}`;
+      const tailChar = next.text.slice(-1);
       beats.push({
         text: merged,
         emphasis: computeEmphasis(merged, true),
         rawStartWord: i,
         rawEndWord: i + 1,
+        startChar: first.startChar,
+        endChar: next.endChar,
+        bareEndChar: next.bareEndChar,
         hasCommaPause: /[,;:—]/.test(tailChar),
         hasSentencePause: /[.!?]/.test(tailChar)
       });
       i += 2;
     } else {
-      const tailChar = first.slice(-1);
+      const tailChar = first.text.slice(-1);
       beats.push({
-        text: first,
-        emphasis: computeEmphasis(first),
+        text: first.text,
+        emphasis: computeEmphasis(first.text),
         rawStartWord: i,
         rawEndWord: i,
+        startChar: first.startChar,
+        endChar: first.endChar,
+        bareEndChar: first.bareEndChar,
         hasCommaPause: /[,;:—]/.test(tailChar),
         hasSentencePause: /[.!?]/.test(tailChar)
       });
@@ -206,29 +239,33 @@ export class CorePulseWordController {
   private tagEl = document.getElementById('core-pulse-tag')!;
   private idxEl = document.getElementById('core-pulse-idx')!;
 
+  private silentBeats: SmartBeat[] = [];
   private beats: SmartBeat[] = [];
   private streamFinalized = false;
   private gateOpen = false;
   private activeIdx = -1;
   private pendingNextIdx = -1;
+  private activeUtteranceId = 0;
+  private vocalModeUsed = false;
   private phase: PulsePhase = 'IDLE';
   private phaseSec = 0;
   private holdSec = 0;
-  private ttsWaitSec = 0;
   private finishedEmitted = false;
   private faultMode = false;
   private prevBeatHadPause = false;
 
   public resetForNewTurn(): void {
+    this.silentBeats = [];
     this.beats = [];
     this.streamFinalized = false;
     this.gateOpen = false;
     this.activeIdx = -1;
     this.pendingNextIdx = -1;
+    this.activeUtteranceId = 0;
+    this.vocalModeUsed = false;
     this.phase = 'IDLE';
     this.phaseSec = 0;
     this.holdSec = 0;
-    this.ttsWaitSec = 0;
     this.finishedEmitted = false;
     this.faultMode = false;
     this.prevBeatHadPause = false;
@@ -268,12 +305,15 @@ export class CorePulseWordController {
     this.tagEl.hidden = false;
     this.tagEl.textContent = 'TX // SYNC';
     this.stageEl.classList.remove('is-fault');
-    this.beats = tokenizeSmartBeats(rawText, isFinal);
+    this.silentBeats = tokenizeSmartBeats(rawText, isFinal);
+    if (!this.vocalModeUsed) {
+      this.beats = this.silentBeats;
+      if (this.activeIdx >= this.beats.length) {
+        this.activeIdx = Math.max(-1, this.beats.length - 1);
+      }
+    }
     if (isFinal) {
       this.streamFinalized = true;
-    }
-    if (this.activeIdx >= this.beats.length) {
-      this.activeIdx = Math.max(-1, this.beats.length - 1);
     }
   }
 
@@ -284,13 +324,40 @@ export class CorePulseWordController {
     this.stageEl.classList.add('is-fault');
     this.tagEl.textContent = `FAULT // ${code}`;
     this.tagEl.hidden = false;
-    this.beats = tokenizeSmartBeats(message, true);
+    this.silentBeats = tokenizeSmartBeats(message, true);
+    this.beats = this.silentBeats;
     this.streamFinalized = true;
     this.gateOpen = true;
   }
 
   public isActive(): boolean {
     return this.phase !== 'IDLE' && !this.stageEl.hidden;
+  }
+
+  private findBeatIndexForChar(beats: SmartBeat[], charIndex: number): number {
+    if (beats.length === 0) return -1;
+    if (charIndex <= 0) return 0;
+    for (let i = 0; i < beats.length; i++) {
+      if (charIndex < beats[i].bareEndChar) {
+        return i;
+      }
+    }
+    for (let i = 0; i < beats.length; i++) {
+      if (charIndex < beats[i].endChar) {
+        return i;
+      }
+    }
+    return beats.length - 1;
+  }
+
+  private displayBeat(idx: number): void {
+    const beat = this.beats[idx];
+    if (!beat) return;
+    this.wordEl.textContent = beat.text;
+    this.wordEl.classList.toggle('is-emphatic', beat.emphasis >= 0.42);
+    this.idxEl.textContent = `${String(idx + 1).padStart(2, '0')}/${String(this.beats.length).padStart(2, '0')}`;
+    this.stageEl.hidden = false;
+    this.stageEl.classList.add('is-active');
   }
 
   public tick(
@@ -300,31 +367,93 @@ export class CorePulseWordController {
   ): PulseTickResult {
     const clampedDt = Math.min(dt, 0.05);
 
-    if (!this.gateOpen || this.beats.length === 0) {
-      return {
-        active: false,
-        phase: 'IDLE',
-        wordText: '',
-        beatIndex: -1,
-        totalBeats: this.beats.length,
-        syntheticPulse: 0,
-        syntheticBreath: 0,
-        finishedAll: false
-      };
+    const idleResult: PulseTickResult = {
+      active: false,
+      phase: 'IDLE',
+      wordText: '',
+      beatIndex: -1,
+      totalBeats: this.beats.length,
+      syntheticPulse: 0,
+      syntheticBreath: 0,
+      finishedAll: false
+    };
+
+    if (!this.gateOpen) {
+      return idleResult;
+    }
+
+    const useStrictVocalMode = !this.faultMode && spoken.vocalEnabled;
+    let vocalAllowAdvance = false;
+    let vocalTargetBeatIdx = -1;
+    let vocalShouldClose = false;
+
+    if (useStrictVocalMode) {
+      this.vocalModeUsed = true;
+
+      if (!spoken.utteranceStarted || spoken.utteranceId <= 0 || !spoken.utteranceText) {
+        if (!spoken.speakingOrQueued) {
+          if (this.activeIdx >= 0 && this.phase !== 'OUTRO') {
+            this.phase = 'OUTRO';
+            this.phaseSec = 0;
+            vocalShouldClose = true;
+          } else if (this.activeIdx === -1) {
+            return idleResult;
+          }
+        } else if (this.activeIdx === -1) {
+          // Strict utterance.onstart gating: stay hidden until onstart fires
+          return idleResult;
+        }
+        // If activeIdx >= 0 while awaiting next utterance's onstart, hold still without advancing
+      } else {
+        if (this.activeUtteranceId !== spoken.utteranceId) {
+          const nextBeats = tokenizeSmartBeats(spoken.utteranceText, true);
+          if (nextBeats.length === 0) {
+            return idleResult;
+          }
+          this.beats = nextBeats;
+          this.streamFinalized = true;
+          this.activeUtteranceId = spoken.utteranceId;
+          const startIdx = this.findBeatIndexForChar(this.beats, Math.max(0, spoken.activeCharIndex));
+          this.activeIdx = startIdx;
+          this.pendingNextIdx = -1;
+          this.phase = 'EXPAND';
+          this.phaseSec = 0;
+          this.holdSec = 0;
+          this.displayBeat(this.activeIdx);
+        }
+
+        vocalAllowAdvance = !spoken.utteranceEnded;
+        vocalTargetBeatIdx = Math.max(
+          this.activeIdx,
+          this.findBeatIndexForChar(this.beats, Math.max(0, spoken.activeCharIndex))
+        );
+      }
+    } else if (!this.faultMode) {
+      if (this.vocalModeUsed) {
+        if (this.activeIdx >= 0 && this.phase !== 'OUTRO') {
+          this.phase = 'OUTRO';
+          this.phaseSec = 0;
+        } else if (this.activeIdx === -1) {
+          return idleResult;
+        }
+      } else {
+        this.beats = this.silentBeats;
+      }
+    }
+
+    if (this.beats.length === 0) {
+      return idleResult;
     }
 
     if (this.activeIdx === -1) {
+      if (useStrictVocalMode) {
+        return idleResult;
+      }
       this.activeIdx = 0;
       this.phase = 'EXPAND';
       this.phaseSec = 0;
       this.holdSec = 0;
-      this.ttsWaitSec = 0;
-      const firstBeat = this.beats[0];
-      this.wordEl.textContent = firstBeat.text;
-      this.wordEl.classList.toggle('is-emphatic', firstBeat.emphasis >= 0.42);
-      this.idxEl.textContent = `01/${String(this.beats.length).padStart(2, '0')}`;
-      this.stageEl.hidden = false;
-      this.stageEl.classList.add('is-active');
+      this.displayBeat(0);
     }
 
     let syntheticPulse = 0;
@@ -350,13 +479,9 @@ export class CorePulseWordController {
       syntheticBreath = this.prevBeatHadPause ? -0.16 * Math.sin(u * Math.PI) : 0;
 
       if (this.phaseSec >= IMPLODE_SEC) {
-        const nextIdx = nextIdxPeek;
-        this.activeIdx = nextIdx;
+        this.activeIdx = nextIdxPeek;
         this.pendingNextIdx = -1;
-        const nextBeat = this.beats[this.activeIdx];
-        this.wordEl.textContent = nextBeat.text;
-        this.wordEl.classList.toggle('is-emphatic', nextBeat.emphasis >= 0.42);
-        this.idxEl.textContent = `${String(this.activeIdx + 1).padStart(2, '0')}/${String(this.beats.length).padStart(2, '0')}`;
+        this.displayBeat(this.activeIdx);
         this.phase = 'EXPAND';
         this.phaseSec = 0;
         this.holdSec = 0;
@@ -386,49 +511,56 @@ export class CorePulseWordController {
       const bell = 0.5 - 0.5 * Math.cos(Math.min(1, this.phaseSec / EXPAND_SEC) * Math.PI * 2);
       syntheticPulse = (0.12 + Math.pow(emp, 1.08) * 0.66) * bell;
 
-      if (this.phaseSec >= EXPAND_SEC) {
+      if (useStrictVocalMode && vocalAllowAdvance && vocalTargetBeatIdx > this.activeIdx + 1) {
+        const curBeat = this.beats[this.activeIdx];
+        this.prevBeatHadPause = Boolean(curBeat?.hasCommaPause || curBeat?.hasSentencePause);
+        this.pendingNextIdx = vocalTargetBeatIdx;
+        this.phase = 'IMPLODE';
+        this.phaseSec = 0;
+      } else if (this.phaseSec >= EXPAND_SEC) {
         this.phase = 'HOLD';
         this.phaseSec = 0;
       }
     } else if (this.phase === 'HOLD') {
       this.holdSec += clampedDt;
-      if (spoken.vocalEnabled && !spoken.ttsActuallyStarted) {
-        this.ttsWaitSec += clampedDt;
-      }
       scale = 1.0 + liveVocalPulse * 0.022;
       letterSpacingEm = 0.14;
 
       const curBeat = this.beats[this.activeIdx];
-      const isTwoWordOrLong = curBeat
-        ? curBeat.rawEndWord > curBeat.rawStartWord || curBeat.text.length >= 9
-        : false;
-      const organicHold =
-        (isTwoWordOrLong ? 0.33 : 0.28) +
-        (curBeat?.hasCommaPause ? 0.08 : 0) +
-        (curBeat?.hasSentencePause ? 0.14 : 0);
-
-      const useTtsSync =
-        spoken.vocalEnabled && spoken.ttsActuallyStarted && spoken.speakingOrQueued;
-
-      if (this.activeIdx + 1 < this.beats.length) {
-        const shouldAdvance = useTtsSync
-          ? spoken.currentWordGlobalIndex > curBeat.rawEndWord && this.holdSec >= 0.11
-          : this.holdSec >= organicHold &&
-            (!spoken.vocalEnabled || !spoken.speakingOrQueued || this.ttsWaitSec >= 0.36);
-
-        if (shouldAdvance) {
+      if (useStrictVocalMode) {
+        if (vocalShouldClose || (!spoken.speakingOrQueued && !vocalAllowAdvance)) {
+          this.phase = 'OUTRO';
+          this.phaseSec = 0;
+        } else if (
+          vocalAllowAdvance &&
+          vocalTargetBeatIdx > this.activeIdx &&
+          this.activeIdx + 1 < this.beats.length
+        ) {
           this.prevBeatHadPause = Boolean(curBeat?.hasCommaPause || curBeat?.hasSentencePause);
-          this.pendingNextIdx = this.activeIdx + 1;
+          this.pendingNextIdx = Math.min(this.beats.length - 1, vocalTargetBeatIdx);
           this.phase = 'IMPLODE';
           this.phaseSec = 0;
         }
-      } else if (
-        this.streamFinalized &&
-        (!useTtsSync || !spoken.speakingOrQueued) &&
-        this.holdSec >= 0.95
-      ) {
-        this.phase = 'OUTRO';
-        this.phaseSec = 0;
+      } else {
+        const isTwoWordOrLong = curBeat
+          ? curBeat.rawEndWord > curBeat.rawStartWord || curBeat.text.length >= 9
+          : false;
+        const organicHold =
+          (isTwoWordOrLong ? 0.33 : 0.28) +
+          (curBeat?.hasCommaPause ? 0.08 : 0) +
+          (curBeat?.hasSentencePause ? 0.14 : 0);
+
+        if (this.activeIdx + 1 < this.beats.length) {
+          if (this.holdSec >= organicHold) {
+            this.prevBeatHadPause = Boolean(curBeat?.hasCommaPause || curBeat?.hasSentencePause);
+            this.pendingNextIdx = this.activeIdx + 1;
+            this.phase = 'IMPLODE';
+            this.phaseSec = 0;
+          }
+        } else if (this.streamFinalized && this.holdSec >= 0.95) {
+          this.phase = 'OUTRO';
+          this.phaseSec = 0;
+        }
       }
     } else if (this.phase === 'OUTRO') {
       const u = Math.min(1, this.phaseSec / OUTRO_SEC);

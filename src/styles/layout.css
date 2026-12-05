@@ -11,6 +11,7 @@ body {
   width: 100%;
   height: 100vh;
   overflow: hidden;
+  overscroll-behavior: none;
   background-color: var(--bg-void);
   color: var(--text-readout);
   font-family: var(--font-sans);
@@ -500,6 +501,7 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   left: auto;
   width: min(700px, 48vw);
   height: auto;
+  min-height: 0;
   max-height: calc(100vh - 190px);
   padding: 10px 14px;
   display: flex;
@@ -513,6 +515,7 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   z-index: 42;
   contain: layout style;
   overflow: hidden;
+  overscroll-behavior: contain;
   transform: perspective(1200px) rotateY(-8deg) scale(0.88) translate3d(24px, 0, 0);
   transform-origin: center center;
   transition:
@@ -793,13 +796,24 @@ body.has-projection .command-crosshair {
     right: 14px;
     width: auto;
     height: auto;
+    min-height: 0;
+    max-height: calc(100vh - 188px);
     top: 76px;
     bottom: 112px;
     transform: scale(0.95);
+    overscroll-behavior: contain;
   }
   .orbital-inspector-pod.is-open,
   .orbital-inspector-pod[data-dock='left'].is-open {
     transform: none;
+  }
+  .hud-drawer {
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-width: none;
+    max-height: calc(100vh - 148px);
+    min-height: 0;
   }
   .timeline-rail {
     display: none;

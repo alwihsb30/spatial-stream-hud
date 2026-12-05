@@ -86,6 +86,12 @@
   color: var(--accent-cognition);
 }
 
+.hud-btn.is-voice-error {
+  background: rgba(var(--accent-fault-rgb), 0.16);
+  border-color: rgba(var(--accent-fault-rgb), 0.72);
+  color: var(--accent-fault);
+}
+
 .node-pill {
   flex-shrink: 0;
   height: 22px;
@@ -429,12 +435,14 @@
 
 .pod-pane-header {
   flex: 0 0 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 5px;
   max-height: 22%;
   overflow-x: hidden;
   overflow-y: auto;
+  overscroll-behavior: contain;
   scrollbar-width: none;
 }
 
@@ -497,6 +505,7 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -613,11 +622,13 @@
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   padding-right: 4px;
 }
 
 .pod-memory-live-log {
   flex-shrink: 0;
+  min-height: 0;
   padding: 6px 8px;
   border: 1px solid rgba(var(--accent-primary-rgb), 0.32);
   border-left: 2px solid var(--accent-primary);
@@ -632,6 +643,7 @@
   max-height: 92px;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
 }
 
 .pod-memory-live-log[hidden] {
@@ -640,9 +652,11 @@
 
 .pod-memory-turns {
   flex-shrink: 0;
+  min-height: 0;
   max-height: 54px;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -683,8 +697,10 @@
 
 .pod-system-card {
   flex-shrink: 0;
+  min-height: 0;
   max-height: 150px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .pod-system-card:empty {
@@ -699,6 +715,7 @@
   gap: 7px;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   padding-right: 2px;
 }
 
@@ -849,6 +866,7 @@
   padding: 8px 10px;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   border: 1px solid var(--border-hairline);
   background: var(--code-bg);
   font-family: var(--font-mono);
@@ -882,6 +900,7 @@
   max-height: 185px;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -1201,6 +1220,7 @@
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   padding-right: 4px;
   font-family: var(--font-mono);
   font-size: 11px;
@@ -1277,6 +1297,7 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   padding: 8px 6px 18px 0;
   display: flex;
   flex-direction: column;
@@ -1505,6 +1526,7 @@
   max-height: 44px;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   padding-bottom: 5px;
   border-bottom: 1px solid var(--border-hairline);
 }
@@ -1552,6 +1574,7 @@
   max-height: 76px;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   resize: none;
@@ -1573,9 +1596,38 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   font-family: var(--font-mono);
   font-size: 9.5px;
   color: var(--text-dim);
+}
+
+#cmd-status-left.is-error {
+  color: var(--accent-fault);
+  font-weight: 600;
+}
+
+.voice-toast {
+  padding: 4px 8px;
+  border: 1px solid rgba(var(--accent-primary-rgb), 0.45);
+  border-left: 2px solid var(--accent-primary);
+  background: rgba(5, 11, 18, 0.92);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  line-height: 1.35;
+  color: var(--text-readout);
+  letter-spacing: 0.04em;
+}
+
+.voice-toast.is-error {
+  border-color: rgba(var(--accent-fault-rgb), 0.65);
+  border-left-color: var(--accent-fault);
+  background: rgba(var(--accent-fault-rgb), 0.14);
+  color: #fecaca;
+}
+
+.voice-toast[hidden] {
+  display: none !important;
 }
 
 .slash-popover {
@@ -1589,6 +1641,7 @@
   flex-direction: column;
   max-height: 210px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   z-index: 60;
 }
 
@@ -1803,6 +1856,8 @@
   top: 56px;
   right: 18px;
   width: min(440px, 92vw);
+  max-width: calc(100vw - 24px);
+  min-height: 0;
   max-height: calc(100vh - 156px);
   background: var(--bg-drawer);
   border: 1px solid var(--border-strong);
@@ -1810,6 +1865,8 @@
   z-index: 380;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+  overscroll-behavior: contain;
   opacity: 0;
   pointer-events: none;
   transform: perspective(1200px) rotateY(-8deg) translate3d(24px, -10px, 0) scale(0.95);
@@ -1825,6 +1882,7 @@
 }
 
 .hud-drawer__head {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1838,15 +1896,20 @@
 }
 
 .hud-drawer__body {
+  flex: 1 1 auto;
+  min-height: 0;
   padding: 12px;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
 
 .drawer-section {
+  flex-shrink: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -2043,9 +2106,11 @@
 }
 
 .stack-list {
+  min-height: 0;
   max-height: 150px;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -2168,6 +2233,7 @@
   max-height: 185px;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -2223,6 +2289,7 @@
   margin: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   font-family: var(--font-mono);
   font-size: 12.5px;
   line-height: 1.5;

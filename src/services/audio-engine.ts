@@ -1,16 +1,25 @@
 import { CoreMood, MOOD_PROFILES } from '../types/protocol';
 import { SpeechRecognitionInstance } from '../types/speech';
+import { SpokenTimingSnapshot } from '../ui/core-pulse-word';
 
 const MUTE_KEY = 'aegis_mk85_sfx_mute';
 const VOCAL_KEY = 'aegis_mk85_vocal_v2';
 
+export interface VoiceTranscriptUpdate {
+  committed: string;
+  interim: string;
+  isFinal: boolean;
+}
+
 export interface VoiceCallbacks {
-  onTranscript: (text: string, isFinal: boolean) => void;
-  onStatus: (statusText: string, active: boolean) => void;
+  onTranscript: (update: VoiceTranscriptUpdate) => void;
+  onStatus: (statusText: string, active: boolean, isError?: boolean) => void;
+  onComplete?: (finalText: string, hadError: boolean) => void;
 }
 
 interface SyllableBeat {
   charIndex: number;
+  wordEndChar: number;
   wordIndex: number;
   startSec: number;
   durSec: number;
@@ -21,10 +30,23 @@ interface SyllableBeat {
 }
 
 interface QueuedUtterance {
+  id: number;
   cleanText: string;
   lang: 'id' | 'en';
   wordCount: number;
   timeline: SyllableBeat[];
+}
+
+interface ActiveUtteranceState {
+  item: QueuedUtterance;
+  genId: number;
+  started: boolean;
+  ended: boolean;
+  startPerf: number;
+  hasRealWordBoundaries: boolean;
+  fallbackActive: boolean;
+  activeCharIndex: number;
+  activeWordIndex: number;
 }
 
 const STOP_WORDS = new Set([
@@ -88,9 +110,11 @@ function cleanSpeechText(raw: string): string {
   return raw
     .replace(/\[MOOD:[^\]\n]*\]/gi, ' ')
     .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/```[\s\S]*$/g, ' ')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/https?:\/\/\S+/g, ' ')
     .replace(/`([^`]+)`/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
     .replace(/[*_~>#|]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -110,7 +134,8 @@ function compileSyllableTimeline(
     const tok = tokens[tIdx];
     const foundAt = text.indexOf(tok, searchPos);
     const charIndex = foundAt >= 0 ? foundAt : searchPos;
-    searchPos = charIndex + tok.length;
+    const wordEndChar = charIndex + tok.length;
+    searchPos = wordEndChar;
 
     if (/^[.,;!?—]+$/.test(tok)) {
       const isMajor = /[.!?]/.test(tok);
@@ -118,6 +143,7 @@ function compileSyllableTimeline(
       const formant = tok.includes('?') ? 0.88 : isMajor ? 0.22 : 0.34;
       beats.push({
         charIndex,
+        wordEndChar,
         wordIndex: Math.max(0, wordCounter - 1),
         startSec: cursorTime,
         durSec: pauseSec,
@@ -161,6 +187,7 @@ function compileSyllableTimeline(
       const strength = Math.max(0.04, Math.min(0.88, rawStrength));
       beats.push({
         charIndex,
+        wordEndChar,
         wordIndex: thisWordIdx,
         startSec: cursorTime,
         durSec: baseSylDur,
@@ -192,6 +219,13 @@ class AudioEngine {
   private micAnalyser: AnalyserNode | null = null;
   private voiceActive = false;
   private useSyntheticMicWave = false;
+  private voiceGenId = 0;
+  private voiceCommittedText = '';
+  private voiceLatestInterim = '';
+  private voiceHadError = false;
+  private skipMicAnalyserForSession = false;
+  private micAttachedPerf = 0;
+  private activeVoiceCallbacks: VoiceCallbacks | null = null;
 
   // Natural Spoken AI (VOCAL: ON Default) + Dual-Lock Syllable Envelope
   private vocalOutEnabled: boolean = localStorage.getItem(VOCAL_KEY) !== '0';
@@ -202,8 +236,13 @@ class AudioEngine {
   private ttsInCodeFence = false;
   private ttsSpeaking = false;
   private ttsStartedInTurn = false;
+  private nextUtteranceId = 0;
+  private speechGenId = 0;
+  private cancelCooldownUntil = 0;
+  private pumpTimer: number | null = null;
+  private currentSynthUtterance: SpeechSynthesisUtterance | null = null;
   private utteranceQueue: QueuedUtterance[] = [];
-  private activeQueueItem: QueuedUtterance | null = null;
+  private activeUtterance: ActiveUtteranceState | null = null;
   private activeBeatIdx = 0;
   private utterStartPerf = 0;
   private vocalPulse = 0;
@@ -273,23 +312,31 @@ class AudioEngine {
     if (this.cachedVoices.length === 0) return null;
 
     const matching = this.cachedVoices.filter((v) => v.lang.toLowerCase().startsWith(lang));
-    const pool =
-      matching.length > 0
-        ? matching
-        : this.cachedVoices.filter((v) => v.lang.toLowerCase().startsWith('en'));
-    const candidates = pool.length > 0 ? pool : this.cachedVoices;
+    if (matching.length === 0) {
+      return null;
+    }
 
     let best: SpeechSynthesisVoice | null = null;
     let bestScore = -1;
 
-    for (const v of candidates) {
+    for (const v of matching) {
       let score = 0;
-      if (/online.*natural|neural/i.test(v.name)) score += 120;
-      else if (/natural/i.test(v.name)) score += 95;
-      if (/google/i.test(v.name)) score += 80;
-      if (!v.localService) score += 30;
-      if (/gadis|ardi|ryan|aria|andrew|guy|jenny|sonia/i.test(v.name)) score += 20;
-      if (v.default) score += 5;
+      if (v.localService) {
+        // Strongly prioritize local Chrome/OS voices for low startup latency and reliable onboundary events
+        score += 1000;
+        if (v.default) score += 25;
+        if (v.lang.toLowerCase() === (lang === 'id' ? 'id-id' : 'en-us')) score += 15;
+        if (/natural|neural/i.test(v.name)) score += 20;
+        if (/andika|david|zira|mark|aria|guy|jenny|ryan|sonia|samantha|daniel/i.test(v.name)) {
+          score += 10;
+        }
+      } else {
+        if (/online.*natural|neural/i.test(v.name)) score += 120;
+        else if (/natural/i.test(v.name)) score += 95;
+        if (/google/i.test(v.name)) score += 80;
+        if (/gadis|ardi|ryan|aria|andrew|guy|jenny|sonia/i.test(v.name)) score += 20;
+        if (v.default) score += 5;
+      }
 
       if (score > bestScore) {
         bestScore = score;
@@ -1018,103 +1065,196 @@ class AudioEngine {
     this.cancelSpeech();
 
     if (this.voiceActive) {
-      this.stopVoiceInput(callbacks.onStatus);
+      this.stopVoiceInput({ reason: 'manual' });
       return;
     }
 
     const SpeechCtor = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechCtor) {
-      callbacks.onStatus('VOICE // SPEECH RECOGNITION UNSUPPORTED', false);
+      const msg = 'VOICE ERR // SPEECH RECOGNITION UNSUPPORTED IN THIS BROWSER';
+      callbacks.onStatus(msg, false, true);
       this.playFault();
+      callbacks.onComplete?.('', true);
       return;
     }
 
+    this.voiceCommittedText = '';
+    this.voiceLatestInterim = '';
+    this.voiceHadError = false;
+    this.activeVoiceCallbacks = callbacks;
+    this.launchSpeechRecognition(SpeechCtor, callbacks, false);
+  }
+
+  private launchSpeechRecognition(
+    SpeechCtor: NonNullable<Window['SpeechRecognition']>,
+    callbacks: VoiceCallbacks,
+    retriedWithoutMic: boolean
+  ): void {
+    const genId = ++this.voiceGenId;
     this.voiceActive = true;
-    this.useSyntheticMicWave = false;
-    callbacks.onStatus('VOICE // LISTENING (FFT ARMED)', true);
+    this.useSyntheticMicWave = this.skipMicAnalyserForSession;
+    callbacks.onStatus('VOICE // ARMING MIC...', true, false);
 
     const rec = new SpeechCtor();
-    rec.continuous = true;
+    rec.continuous = false;
     rec.interimResults = true;
+    rec.maxAlternatives = 1;
     rec.lang = navigator.language || 'en-US';
     this.recognition = rec;
 
+    rec.onstart = () => {
+      if (genId !== this.voiceGenId || !this.voiceActive) return;
+      callbacks.onStatus('VOICE // LISTENING — SPEAK NOW', true, false);
+      if (!this.skipMicAnalyserForSession) {
+        void this.attachMicAnalyser(genId);
+      } else {
+        this.useSyntheticMicWave = true;
+      }
+    };
+
     rec.onresult = (event) => {
+      if (genId !== this.voiceGenId || !this.voiceActive) return;
       let interim = '';
       let finalChunk = '';
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const res = event.results[i];
         const txt = res[0]?.transcript ?? '';
         if (res.isFinal) {
-          finalChunk += txt;
+          finalChunk += `${txt} `;
         } else {
-          interim += txt;
+          interim += `${txt} `;
         }
       }
-      if (finalChunk.trim()) {
-        callbacks.onTranscript(finalChunk.trim(), true);
-      } else if (interim.trim()) {
-        callbacks.onTranscript(interim.trim(), false);
+      const cleanFinal = finalChunk.replace(/\s+/g, ' ').trim();
+      if (cleanFinal) {
+        this.voiceCommittedText = [this.voiceCommittedText, cleanFinal].filter(Boolean).join(' ');
       }
+      this.voiceLatestInterim = interim.replace(/\s+/g, ' ').trim();
+      callbacks.onTranscript({
+        committed: this.voiceCommittedText,
+        interim: this.voiceLatestInterim,
+        isFinal: Boolean(cleanFinal) && !this.voiceLatestInterim
+      });
     };
 
     rec.onerror = (err) => {
-      callbacks.onStatus(`VOICE // ${err.error.toUpperCase()}`, false);
-      this.stopVoiceInput(callbacks.onStatus);
+      if (genId !== this.voiceGenId) return;
+      const code = (err.error || 'unknown').toLowerCase();
+
+      // Recover automatically if Windows WebRTC/AudioSession conflicts with webkitSpeechRecognition
+      if (
+        (code === 'audio-capture' || code === 'aborted') &&
+        this.micStream &&
+        !retriedWithoutMic &&
+        !this.skipMicAnalyserForSession &&
+        performance.now() - this.micAttachedPerf < 2200
+      ) {
+        this.skipMicAnalyserForSession = true;
+        this.useSyntheticMicWave = true;
+        this.teardownMicAnalyser();
+        this.detachRecognition(rec);
+        this.launchSpeechRecognition(SpeechCtor, callbacks, true);
+        return;
+      }
+
+      const msg = this.formatVoiceError(code);
+      this.voiceHadError = true;
+      this.playFault();
+      this.stopVoiceInput({ reason: 'error', statusText: msg, isError: true });
     };
 
     rec.onend = () => {
+      if (genId !== this.voiceGenId) return;
       if (this.voiceActive) {
-        this.stopVoiceInput(callbacks.onStatus);
+        this.stopVoiceInput({ reason: 'ended' });
       }
     };
 
     try {
       rec.start();
     } catch {
-      this.voiceActive = false;
-      callbacks.onStatus('VOICE // FAILED TO START RECOGNITION', false);
-      return;
-    }
-
-    try {
-      if (navigator.mediaDevices?.getUserMedia && this.ctx) {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true }
-        });
-        if (!this.voiceActive) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        this.micStream = stream;
-        this.micSource = this.ctx.createMediaStreamSource(stream);
-        this.micAnalyser = this.ctx.createAnalyser();
-        this.micAnalyser.fftSize = 128;
-        this.micAnalyser.smoothingTimeConstant = 0.72;
-        this.micSource.connect(this.micAnalyser);
-      } else {
-        this.useSyntheticMicWave = true;
-      }
-    } catch {
-      this.useSyntheticMicWave = true;
-      callbacks.onStatus('VOICE // DICTATION ACTIVE (SYNTH FFT)', true);
+      if (genId !== this.voiceGenId) return;
+      this.voiceHadError = true;
+      this.playFault();
+      this.stopVoiceInput({
+        reason: 'error',
+        statusText: 'VOICE ERR // FAILED TO START RECOGNITION',
+        isError: true
+      });
     }
   }
 
-  public stopVoiceInput(onStatus?: (statusText: string, active: boolean) => void): void {
-    this.voiceActive = false;
-    this.useSyntheticMicWave = false;
-
-    if (this.recognition) {
-      const rec = this.recognition;
-      this.recognition = null;
+  private async attachMicAnalyser(genId: number): Promise<void> {
+    if (!navigator.mediaDevices?.getUserMedia || !this.ctx) {
+      this.useSyntheticMicWave = true;
+      return;
+    }
+    try {
+      let stream: MediaStream;
       try {
-        rec.stop();
+        // Non-APM passive mic tap avoids Windows communication-mode conflict with webkitSpeechRecognition
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+        });
       } catch {
-        // ignore
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+      if (genId !== this.voiceGenId || !this.voiceActive) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      this.micStream = stream;
+      this.micAttachedPerf = performance.now();
+      this.micSource = this.ctx.createMediaStreamSource(stream);
+      this.micAnalyser = this.ctx.createAnalyser();
+      this.micAnalyser.fftSize = 128;
+      this.micAnalyser.minDecibels = -85;
+      this.micAnalyser.maxDecibels = -22;
+      this.micAnalyser.smoothingTimeConstant = 0.72;
+      this.micSource.connect(this.micAnalyser);
+      this.useSyntheticMicWave = false;
+    } catch {
+      if (genId === this.voiceGenId && this.voiceActive) {
+        this.useSyntheticMicWave = true;
       }
     }
+  }
 
+  private formatVoiceError(code: string): string {
+    switch (code) {
+      case 'not-allowed':
+      case 'service-not-allowed':
+        return 'VOICE ERR // MIC PERMISSION DENIED OR BLOCKED';
+      case 'network':
+        return 'VOICE ERR // STT NETWORK UNAVAILABLE IN WEBVIEW';
+      case 'no-speech':
+        return 'VOICE // NO SPEECH DETECTED — CHECK MIC INPUT';
+      case 'audio-capture':
+        return 'VOICE ERR // NO MICROPHONE DEVICE DETECTED';
+      case 'aborted':
+        return 'VOICE // CAPTURE ABORTED';
+      default:
+        return `VOICE ERR // ${code.toUpperCase()}`;
+    }
+  }
+
+  private detachRecognition(rec: SpeechRecognitionInstance | null): void {
+    if (!rec) return;
+    rec.onstart = null;
+    rec.onresult = null;
+    rec.onerror = null;
+    rec.onend = null;
+    try {
+      rec.stop();
+    } catch {
+      // ignore
+    }
+    if (this.recognition === rec) {
+      this.recognition = null;
+    }
+  }
+
+  private teardownMicAnalyser(): void {
     if (this.micSource) {
       try {
         this.micSource.disconnect();
@@ -1129,8 +1269,57 @@ class AudioEngine {
       this.micStream.getTracks().forEach((track) => track.stop());
       this.micStream = null;
     }
+  }
 
-    onStatus?.('VOICE // STANDBY', false);
+  public stopVoiceInput(opts?: {
+    reason?: 'manual' | 'ended' | 'error';
+    statusText?: string;
+    isError?: boolean;
+  }): void {
+    this.voiceGenId++;
+    const wasActive = this.voiceActive || this.recognition !== null || this.micStream !== null;
+    this.voiceActive = false;
+    this.useSyntheticMicWave = false;
+
+    const callbacks = this.activeVoiceCallbacks;
+    this.activeVoiceCallbacks = null;
+
+    if (this.recognition) {
+      const rec = this.recognition;
+      this.recognition = null;
+      rec.onstart = null;
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.stop();
+      } catch {
+        // ignore
+      }
+    }
+
+    this.teardownMicAnalyser();
+
+    if (!wasActive && !opts?.statusText) return;
+
+    if (!this.voiceHadError && this.voiceLatestInterim) {
+      this.voiceCommittedText = [this.voiceCommittedText, this.voiceLatestInterim]
+        .filter(Boolean)
+        .join(' ');
+    }
+    const finalText = this.voiceCommittedText.trim();
+    this.voiceLatestInterim = '';
+    this.voiceCommittedText = '';
+
+    const isError = Boolean(opts?.isError || this.voiceHadError);
+    const statusText =
+      opts?.statusText ??
+      (finalText
+        ? 'VOICE // CAPTURED — PRESS ENTER OR EXEC TO SEND'
+        : 'VOICE // STANDBY');
+
+    callbacks?.onStatus(statusText, false, isError);
+    callbacks?.onComplete?.(finalText, isError);
   }
 
   public prepareVocalTurn(promptHint: string): void {
@@ -1200,6 +1389,17 @@ class AudioEngine {
       }
     }
 
+    // Prevent Chrome cloud TTS cutoff on ultra-long clauses without sentence punctuation
+    if (splitAt <= 0 && this.ttsRawBuffer.length >= 220) {
+      for (let i = 210; i >= 90; i--) {
+        const ch = this.ttsRawBuffer[i];
+        if (ch === ',' || ch === ':' || /\s/.test(ch)) {
+          splitAt = i + 1;
+          break;
+        }
+      }
+    }
+
     if (splitAt > 0) {
       const segment = this.ttsRawBuffer.slice(0, splitAt);
       this.ttsRawBuffer = this.ttsRawBuffer.slice(splitAt);
@@ -1234,40 +1434,82 @@ class AudioEngine {
     this.moodPitch = p.ttsPitch;
   }
 
-  public getSpokenCursorInfo(): {
-    vocalEnabled: boolean;
-    speakingOrQueued: boolean;
-    ttsActuallyStarted: boolean;
-    revealedWords: number;
-    currentWordGlobalIndex: number;
-  } {
-    const hasPending =
-      this.ttsSpeaking || this.activeQueueItem !== null || this.utteranceQueue.length > 0;
-    if (!this.vocalOutEnabled || !hasPending) {
+  public hasPendingOrActiveSpeech(): boolean {
+    if (!this.vocalOutEnabled || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      return false;
+    }
+    return (
+      this.activeUtterance !== null ||
+      this.utteranceQueue.length > 0 ||
+      this.ttsRawBuffer.trim().length > 0 ||
+      this.ttsSpeaking
+    );
+  }
+
+  public getSpokenCursorInfo(): SpokenTimingSnapshot {
+    const vocalSupported =
+      this.vocalOutEnabled && typeof window !== 'undefined' && 'speechSynthesis' in window;
+    const active = this.activeUtterance;
+    const hasPending = active !== null || this.utteranceQueue.length > 0;
+    if (!vocalSupported || !hasPending) {
       return {
-        vocalEnabled: this.vocalOutEnabled,
+        vocalEnabled: vocalSupported,
         speakingOrQueued: false,
         ttsActuallyStarted: this.ttsStartedInTurn,
-        revealedWords: Number.MAX_SAFE_INTEGER,
-        currentWordGlobalIndex: -1
+        currentWordGlobalIndex: -1,
+        utteranceId: 0,
+        utteranceText: '',
+        utteranceStarted: false,
+        utteranceEnded: true,
+        activeCharIndex: -1
       };
     }
     const curGlobal = Math.max(0, this.turnCompletedWords + this.activeUtteranceWordOffset);
     return {
       vocalEnabled: true,
       speakingOrQueued: true,
-      ttsActuallyStarted: this.ttsStartedInTurn,
-      revealedWords: curGlobal + 2,
-      currentWordGlobalIndex: curGlobal
+      ttsActuallyStarted: Boolean(active?.started && !active?.ended),
+      currentWordGlobalIndex: curGlobal,
+      utteranceId: active?.item.id ?? 0,
+      utteranceText: active?.item.cleanText ?? '',
+      utteranceStarted: Boolean(active?.started && !active?.ended),
+      utteranceEnded: Boolean(active?.ended),
+      activeCharIndex: active?.activeCharIndex ?? -1
     };
   }
 
   public cancelSpeech(): void {
+    const synthAvailable = typeof window !== 'undefined' && 'speechSynthesis' in window;
+    const wasBusy =
+      this.ttsSpeaking ||
+      this.activeUtterance !== null ||
+      this.utteranceQueue.length > 0 ||
+      this.pumpTimer !== null ||
+      (synthAvailable && (window.speechSynthesis.speaking || window.speechSynthesis.pending));
+
+    this.speechGenId++;
+    if (this.pumpTimer !== null) {
+      window.clearTimeout(this.pumpTimer);
+      this.pumpTimer = null;
+    }
+    if (this.currentSynthUtterance) {
+      this.currentSynthUtterance.onstart = null;
+      this.currentSynthUtterance.onboundary = null;
+      this.currentSynthUtterance.onend = null;
+      this.currentSynthUtterance.onerror = null;
+      this.currentSynthUtterance = null;
+    }
+    if (this.activeUtterance) {
+      this.activeUtterance.ended = true;
+      this.activeUtterance.started = false;
+      this.activeUtterance.fallbackActive = false;
+      this.activeUtterance = null;
+    }
+
     this.ttsRawBuffer = '';
     this.ttsFenceCarry = '';
     this.ttsInCodeFence = false;
     this.utteranceQueue = [];
-    this.activeQueueItem = null;
     this.activeBeatIdx = 0;
     this.ttsSpeaking = false;
     this.ttsStartedInTurn = false;
@@ -1278,7 +1520,11 @@ class AudioEngine {
     this.turnLangLock = null;
     this.turnCompletedWords = 0;
     this.activeUtteranceWordOffset = 0;
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+
+    if (synthAvailable) {
+      if (wasBusy) {
+        this.cancelCooldownUntil = performance.now() + 65;
+      }
       try {
         window.speechSynthesis.cancel();
       } catch {
@@ -1298,6 +1544,7 @@ class AudioEngine {
     const rate = this.moodRate;
     const compiled = compileSyllableTimeline(cleanText, rate);
     const item: QueuedUtterance = {
+      id: ++this.nextUtteranceId,
       cleanText,
       lang: this.turnLangLock,
       wordCount: compiled.wordCount,
@@ -1305,26 +1552,61 @@ class AudioEngine {
     };
     this.utteranceQueue.push(item);
 
-    if (!this.activeQueueItem) {
+    if (!this.activeUtterance && this.pumpTimer === null) {
       this.pumpUtteranceQueue();
     }
   }
 
   private pumpUtteranceQueue(): void {
     if (!this.vocalOutEnabled || !('speechSynthesis' in window)) return;
-    const next = this.utteranceQueue.shift();
-    if (!next) {
-      this.activeQueueItem = null;
+    if (this.activeUtterance && !this.activeUtterance.ended) return;
+
+    if (this.utteranceQueue.length === 0) {
+      this.activeUtterance = null;
       this.ttsSpeaking = false;
       this.activeUtteranceWordOffset = 0;
       return;
     }
 
-    this.activeQueueItem = next;
+    const myGenId = this.speechGenId;
+    const waitMs = this.cancelCooldownUntil - performance.now();
+    if (waitMs > 0) {
+      if (this.pumpTimer !== null) {
+        window.clearTimeout(this.pumpTimer);
+      }
+      this.pumpTimer = window.setTimeout(() => {
+        this.pumpTimer = null;
+        if (myGenId !== this.speechGenId) return;
+        this.pumpUtteranceQueue();
+      }, Math.ceil(waitMs));
+      return;
+    }
+
+    const next = this.utteranceQueue.shift();
+    if (!next) {
+      this.activeUtterance = null;
+      this.ttsSpeaking = false;
+      this.activeUtteranceWordOffset = 0;
+      return;
+    }
+
+    const state: ActiveUtteranceState = {
+      item: next,
+      genId: myGenId,
+      started: false,
+      ended: false,
+      startPerf: 0,
+      hasRealWordBoundaries: false,
+      fallbackActive: false,
+      activeCharIndex: -1,
+      activeWordIndex: -1
+    };
+    this.activeUtterance = state;
     this.activeBeatIdx = 0;
     this.activeUtteranceWordOffset = 0;
 
     const utter = new SpeechSynthesisUtterance(next.cleanText);
+    this.currentSynthUtterance = utter;
     const voice = this.pickBestVoice(next.lang);
     if (voice) {
       utter.voice = voice;
@@ -1335,19 +1617,51 @@ class AudioEngine {
     utter.rate = this.moodRate;
     utter.pitch = this.moodPitch;
 
+    const detachHandlers = () => {
+      utter.onstart = null;
+      utter.onboundary = null;
+      utter.onend = null;
+      utter.onerror = null;
+      if (this.currentSynthUtterance === utter) {
+        this.currentSynthUtterance = null;
+      }
+    };
+
     utter.onstart = () => {
-      if (this.activeQueueItem !== next) return;
+      if (myGenId !== this.speechGenId || this.activeUtterance !== state || state.ended) return;
+      state.started = true;
+      state.startPerf = performance.now();
+      state.activeCharIndex = 0;
+      state.activeWordIndex = 0;
       this.ttsSpeaking = true;
       this.ttsStartedInTurn = true;
-      this.utterStartPerf = performance.now();
+      this.utterStartPerf = state.startPerf;
       this.activeBeatIdx = 0;
+      this.activeUtteranceWordOffset = 0;
     };
 
     utter.onboundary = (ev) => {
-      if (this.activeQueueItem !== next || ev.name === 'sentence') return;
-      const idx = next.timeline.findIndex((b) => !b.isPause && b.charIndex >= ev.charIndex);
+      if (
+        myGenId !== this.speechGenId ||
+        this.activeUtterance !== state ||
+        state.ended ||
+        !state.started ||
+        ev.name === 'sentence'
+      ) {
+        return;
+      }
+      let idx = next.timeline.findIndex((b) => !b.isPause && ev.charIndex < b.wordEndChar);
+      if (idx < 0) {
+        idx = next.timeline.findIndex((b) => !b.isPause && b.charIndex >= ev.charIndex);
+      }
       if (idx >= 0) {
         const beat = next.timeline[idx];
+        if (ev.charIndex > 0 || beat.wordIndex > 0 || next.wordCount <= 1) {
+          state.hasRealWordBoundaries = true;
+          state.fallbackActive = false;
+        }
+        state.activeCharIndex = ev.charIndex;
+        state.activeWordIndex = beat.wordIndex;
         this.activeBeatIdx = idx;
         this.activeUtteranceWordOffset = beat.wordIndex;
         this.utterStartPerf = performance.now() - beat.startSec * 1000;
@@ -1356,22 +1670,38 @@ class AudioEngine {
       }
     };
 
-    const finish = () => {
-      if (this.activeQueueItem !== next) return;
+    const finish = (stopQueue: boolean) => {
+      detachHandlers();
+      if (myGenId !== this.speechGenId || this.activeUtterance !== state || state.ended) return;
+      state.ended = true;
+      state.started = false;
+      state.fallbackActive = false;
       this.turnCompletedWords += next.wordCount;
       this.activeUtteranceWordOffset = 0;
-      this.activeQueueItem = null;
+      this.activeUtterance = null;
       this.ttsSpeaking = false;
+      if (stopQueue) {
+        this.utteranceQueue = [];
+        return;
+      }
       this.pumpUtteranceQueue();
     };
 
-    utter.onend = finish;
-    utter.onerror = finish;
+    utter.onend = () => finish(false);
+    utter.onerror = (ev) => {
+      const errCode = (ev as unknown as { error?: string }).error ?? '';
+      const stopQueue =
+        errCode === 'canceled' || errCode === 'interrupted' || errCode === 'not-allowed';
+      finish(stopQueue);
+    };
 
     try {
+      if (window.speechSynthesis.paused) {
+        window.speechSynthesis.resume();
+      }
       window.speechSynthesis.speak(utter);
     } catch {
-      finish();
+      finish(true);
     }
   }
 
@@ -1383,32 +1713,67 @@ class AudioEngine {
     let targetFormant = this.vocalFormant;
     let targetBreath = 0;
 
-    if (this.ttsSpeaking && this.activeQueueItem) {
-      const elapsedSec = Math.max(0, (performance.now() - this.utterStartPerf) / 1000);
-      const tl = this.activeQueueItem.timeline;
+    const st = this.activeUtterance;
+    if (this.ttsSpeaking && st && st.started && !st.ended) {
+      const nowPerf = performance.now();
+      const elapsedSec = Math.max(0, (nowPerf - st.startPerf) / 1000);
+      const tl = st.item.timeline;
 
-      while (
-        this.activeBeatIdx + 1 < tl.length &&
-        elapsedSec >= tl[this.activeBeatIdx + 1].startSec
-      ) {
-        this.activeBeatIdx++;
+      // Chrome cloud voices often omit onboundary: engage utterance-locked fallback after ~250ms
+      if (!st.hasRealWordBoundaries && !st.fallbackActive && nowPerf - st.startPerf >= 250) {
+        st.fallbackActive = true;
       }
 
-      const beat = tl[this.activeBeatIdx];
-      if (beat) {
-        this.activeUtteranceWordOffset = beat.wordIndex;
-        targetFormant = beat.formant;
-        if (beat.isPause) {
-          targetBreath = beat.breath;
-        } else {
-          const localT = elapsedSec - beat.startSec;
+      if (st.fallbackActive) {
+        while (
+          this.activeBeatIdx + 1 < tl.length &&
+          elapsedSec >= tl[this.activeBeatIdx + 1].startSec
+        ) {
+          this.activeBeatIdx++;
+        }
+        const beat = tl[this.activeBeatIdx];
+        if (beat) {
+          st.activeCharIndex = beat.charIndex;
+          st.activeWordIndex = beat.wordIndex;
+          this.activeUtteranceWordOffset = beat.wordIndex;
+          targetFormant = beat.formant;
+          if (beat.isPause) {
+            targetBreath = beat.breath;
+          } else {
+            const localT = elapsedSec - beat.startSec;
+            if (localT >= 0 && localT <= beat.durSec) {
+              const u = localT / Math.max(0.02, beat.durSec);
+              const hann = 0.5 - 0.5 * Math.cos(u * Math.PI * 2);
+              const floor = beat.strength * 0.28;
+              targetPulse = floor + (beat.strength - floor) * hann;
+            } else {
+              targetPulse = beat.strength * 0.18;
+            }
+          }
+        }
+      } else {
+        // Real onboundary mode: animate intra-word pulse without advancing words ahead of onboundary
+        const wordElapsedSec = Math.max(0, (nowPerf - this.utterStartPerf) / 1000);
+        let beatIdx = this.activeBeatIdx;
+        while (
+          beatIdx + 1 < tl.length &&
+          tl[beatIdx + 1].wordIndex === st.activeWordIndex &&
+          wordElapsedSec >= tl[beatIdx + 1].startSec
+        ) {
+          beatIdx++;
+        }
+        this.activeBeatIdx = beatIdx;
+        const beat = tl[beatIdx];
+        if (beat) {
+          targetFormant = beat.formant;
+          const localT = wordElapsedSec - beat.startSec;
           if (localT >= 0 && localT <= beat.durSec) {
             const u = localT / Math.max(0.02, beat.durSec);
             const hann = 0.5 - 0.5 * Math.cos(u * Math.PI * 2);
             const floor = beat.strength * 0.28;
             targetPulse = floor + (beat.strength - floor) * hann;
           } else {
-            targetPulse = beat.strength * 0.18;
+            targetPulse = beat.strength * 0.16;
           }
         }
       }
@@ -1582,11 +1947,14 @@ class AudioEngine {
   public sampleSpectrum(outBins: Uint8Array<ArrayBuffer>, timeSec: number): number {
     if (this.micAnalyser && this.voiceActive && !this.useSyntheticMicWave) {
       this.micAnalyser.getByteFrequencyData(outBins);
+      const lowBin = Math.max(1, Math.floor(outBins.length * 0.02));
+      const highBin = Math.min(outBins.length, Math.ceil(outBins.length * 0.45));
       let sum = 0;
-      for (let i = 0; i < outBins.length; i++) {
+      for (let i = lowBin; i < highBin; i++) {
         sum += outBins[i];
       }
-      return Math.min(1, sum / (outBins.length * 110));
+      const count = Math.max(1, highBin - lowBin);
+      return Math.min(1, sum / (count * 82));
     }
 
     if (this.voiceActive) {
