@@ -261,14 +261,16 @@ const SHOCK_RING_FRAG = /* glsl */ `
 uniform vec3 uColor;
 uniform float uProgress;
 uniform float uOpacity;
+uniform float uThicknessScale;
 varying vec2 vUv;
 void main() {
   vec2 centered = (vUv - vec2(0.5)) * 2.0;
   float r = length(centered);
   if (r > 1.0 || r < 0.22) discard;
 
-  float frontEdge = exp(-pow((r - 0.88) * 15.0, 2.0));
-  float plasmaWake = exp(-max(0.0, 0.88 - r) * 6.5) * step(r, 0.90) * 0.45;
+  float thicknessScale = clamp(uThicknessScale, 0.4, 1.0);
+  float frontEdge = exp(-pow((r - 0.88) * (15.0 / thicknessScale), 2.0));
+  float plasmaWake = exp(-max(0.0, 0.88 - r) * (6.5 / thicknessScale)) * step(r, 0.90) * (0.45 * thicknessScale);
   float azim = 0.78 + 0.22 * sin(atan(centered.y, centered.x) * 6.0 + uProgress * 12.0);
   float intensity = (frontEdge + plasmaWake) * azim;
   vec3 col = mix(uColor, vec3(1.0), frontEdge * 0.72);
@@ -488,6 +490,7 @@ export class NeuralCoreScene {
 
   private keystrokeImpulse = 0;
   private phaseLockImpulse = 0;
+  private speakTransitionFx = 0;
   private tokenVelocity = 0;
   private audioLevel = 0;
   private targetStateValue = 0;
@@ -840,7 +843,8 @@ export class NeuralCoreScene {
         uniforms: {
           uColor: { value: this.primaryColor.clone() },
           uProgress: { value: 0 },
-          uOpacity: { value: 0 }
+          uOpacity: { value: 0 },
+          uThicknessScale: { value: 1 }
         },
         vertexShader: SHOCK_RING_VERT,
         fragmentShader: SHOCK_RING_FRAG,
@@ -866,7 +870,11 @@ export class NeuralCoreScene {
     }
   }
 
-  public triggerEnergyShockwaveRing(intensity = 1.0, dual = false): void {
+  public triggerEnergyShockwaveRing(
+    intensity = 1.0,
+    dual = false,
+    thicknessScale = 1.0
+  ): void {
     const count = dual ? 2 : 1;
     for (let k = 0; k < count; k++) {
       const slot = this.shockRingPool[this.shockRingCursor % SHOCK_RING_POOL_SIZE];
@@ -889,6 +897,11 @@ export class NeuralCoreScene {
       );
       (slot.mat.uniforms.uProgress.value as number) = 0;
       (slot.mat.uniforms.uOpacity.value as number) = slot.intensity;
+      (slot.mat.uniforms.uThicknessScale.value as number) = THREE.MathUtils.clamp(
+        thicknessScale,
+        0.4,
+        1.0
+      );
     }
 
     // Couple with particle radial wave from Core origin
@@ -1524,9 +1537,9 @@ export class NeuralCoreScene {
   public triggerPhaseLock(): void {
     this.targetImplosion = 0;
     this.currentImplosion = 0;
-    this.phaseLockImpulse = 1.25;
-    this.triggerEnergyShockwaveRing(1.45, true);
-    this.triggerCameraSnapFx(0, 0, 0.95, 11.0, 215);
+    this.speakTransitionFx = 0.9;
+    this.triggerEnergyShockwaveRing(0.95, true, 0.72);
+    this.triggerCameraSnapFx(0, 0, 0.62, 9.0, 180);
   }
 
   public setTokenVelocity(tokPerSec: number): void {
@@ -1718,6 +1731,7 @@ export class NeuralCoreScene {
     this.currentStateValue += (this.targetStateValue - this.currentStateValue) * lerpRate;
     this.keystrokeImpulse *= Math.exp(-10 * clampedDt);
     this.phaseLockImpulse *= Math.exp(-5.5 * clampedDt);
+    this.speakTransitionFx *= Math.exp(-2.8 * clampedDt);
     this.snapFovKickDeg *= Math.exp(-14 * clampedDt);
     this.impactBurst *= Math.exp(-12 * clampedDt);
     this.bloomSurge *= Math.exp(-7.5 * clampedDt);
@@ -2166,7 +2180,8 @@ export class NeuralCoreScene {
         this.bloomSurge * 0.55 +
         this.vocalPulse * 0.06 +
         this.currentOvercharge * 0.42;
-      const bloomStrength = Math.min(0.64, rawBloom);
+      const speakBloomLimit = 0.64 - this.speakTransitionFx * 0.14;
+      const bloomStrength = Math.min(0.64, rawBloom, speakBloomLimit);
       this.post.update({
         time: this.elapsedTime,
         bloomStrength,
@@ -2174,6 +2189,7 @@ export class NeuralCoreScene {
         waveProgress: this.waveProgress,
         waveStrength: this.waveStrength,
         impactBurst: this.impactBurst,
+        speakTransition: this.speakTransitionFx,
         faultIntensity: isFault
       });
       this.post.render();

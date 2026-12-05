@@ -630,4 +630,24 @@ export class WingsController {
     this.wiretapInspectorEl.textContent =
       '// Buffer cleared. Select a TX/RX packet to inspect masked JSON payload.';
   }
+
+  public selectLatestWiretapPacket(): void {
+    if (this.selectedWiretapRowEl?.isConnected) return;
+
+    const latest = this.wiretapPackets[this.wiretapPackets.length - 1];
+    if (!latest) {
+      this.wiretapInspectorEl.textContent = '// No Wiretap packets captured for this turn yet.';
+      return;
+    }
+
+    const row = Array.from(
+      this.wiretapListEl.querySelectorAll<HTMLElement>('[data-packet-id]')
+    ).find((candidate) => Number(candidate.dataset.packetId) === latest.id);
+    if (!row) return;
+
+    this.selectedWiretapRowEl?.classList.remove('is-selected');
+    row.classList.add('is-selected');
+    this.selectedWiretapRowEl = row;
+    this.wiretapInspectorEl.textContent = latest.rawJson;
+  }
 }

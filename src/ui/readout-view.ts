@@ -506,7 +506,10 @@ export class ReadoutView {
         } else {
           this.liveThoughtTextNode = null;
           this.pendingThoughtAppend = '';
-          this.renderHistoricalThoughtBlocks(snapshot);
+          this.renderHistoricalThoughtBlocks(
+            snapshot,
+            !this.cogLiveActive && !this.demoThoughtStreamActive
+          );
         }
       }
     });
@@ -747,6 +750,10 @@ export class ReadoutView {
     return this.activePodZone;
   }
 
+  public getStoredTurnCount(): number {
+    return this.turns.length;
+  }
+
   public togglePod(nodeId: OrbitalNodeId): void {
     if (this.openNodeId === nodeId) {
       this.closePod({ source: 'manual' });
@@ -775,7 +782,8 @@ export class ReadoutView {
     opts: { source?: 'manual' | 'director'; zone?: PodZone } = {}
   ): void {
     const source = opts.source ?? 'manual';
-    const zone = opts.zone ?? this.getDefaultZoneForNode(nodeId);
+    const requestedZone = opts.zone ?? this.getDefaultZoneForNode(nodeId);
+    const zone: PodZone = nodeId === 'TELEMETRY' ? 'right-upper' : requestedZone;
     const dockSide: 'left' | 'right' = zone.startsWith('left') ? 'left' : 'right';
 
     this.openNodeId = nodeId;
@@ -804,6 +812,9 @@ export class ReadoutView {
     document.body.classList.add('has-projection');
     this.standbyBtn.classList.remove('is-active');
     this.renderTimelineNodes();
+    if (nodeId === 'TELEMETRY') {
+      this.selectLatestPodWiretapPacket();
+    }
     this.callbacks.onPodStateChange(nodeId, dockSide, zone, source);
 
     if (source === 'manual') {
@@ -1656,7 +1667,7 @@ export class ReadoutView {
       this.stopwatchEl,
       `T+${(turn.metrics.durationMs / 1000).toFixed(2)}s`
     );
-    this.renderHistoricalThoughtBlocks(turn.thoughtText);
+    this.renderHistoricalThoughtBlocks(turn.thoughtText, true);
     this.updateSignatureMatrix(turn.thoughtSignature, turn.metrics.totalTokens);
 
     if (openMemoryPod) {
@@ -2057,6 +2068,10 @@ export class ReadoutView {
     );
   }
 
+  public isDemoMemoryRecapRevealDone(): boolean {
+    return kineticText.isDone(this.responseEl);
+  }
+
   public beginLiveTurn(seq: number, userText: string): LiveTurnHandle {
     this.activeTurnId = null;
     this.revokeUrls();
@@ -2287,17 +2302,18 @@ export class ReadoutView {
     this.cognitionAutoScroll.scheduleScroll();
   }
 
-  private renderHistoricalThoughtBlocks(rawThought: string): void {
+  private renderHistoricalThoughtBlocks(rawThought: string, immediate = false): void {
     this.lastThoughtSnapshot = rawThought;
     kineticText.clearElement(this.cognitionEl);
     this.liveThoughtBlocks = [];
     if (!rawThought.trim()) {
       this.cognitionEl.classList.remove('is-synthetic');
-      kineticText.streamText(
-        this.cognitionEl,
-        '// No explicit reasoning trace recorded for this turn.',
-        { showCaret: false }
-      );
+      const emptyMessage = '// No explicit reasoning trace recorded for this turn.';
+      if (immediate) {
+        this.cognitionEl.textContent = emptyMessage;
+      } else {
+        kineticText.streamText(this.cognitionEl, emptyMessage, { showCaret: false });
+      }
       return;
     }
     if (this.cogRawViewMode || (rawThought.startsWith('[SYNTHETIC_TRACE') && !rawThought.includes('**'))) {
@@ -2328,7 +2344,11 @@ export class ReadoutView {
         );
       })
       .join('');
-    kineticText.revealRichHtml(this.cognitionEl, html, { showCaret: true });
+    if (immediate) {
+      this.cognitionEl.innerHTML = html;
+    } else {
+      kineticText.revealRichHtml(this.cognitionEl, html, { showCaret: true });
+    }
   }
 
   public triggerPhaseLockWipe(): void {
@@ -2443,6 +2463,42 @@ export class ReadoutView {
       } else {
         this.podInlineWiretapJsonEl.textContent = pretty;
       }
+    }
+  }
+
+  private selectLatestPodWiretapPacket(): void {
+    if (this.selectedPodWireRowEl?.isConnected) return;
+
+    const latest = this.podWiretapPackets[this.podWiretapPackets.length - 1];
+    if (!latest) {
+      const empty = document.createElement('div');
+      empty.className = 'cognition-empty';
+      empty.textContent = '// No Wiretap packets captured for this turn yet.';
+      this.podWiretapPreviewEl.replaceChildren(empty);
+      kineticText.clearElement(this.podInlineWiretapJsonEl);
+      this.podInlineWiretapJsonEl.textContent =
+        '// No Wiretap packets captured for this turn yet.';
+      return;
+    }
+
+    const row = Array.from(
+      this.podWiretapPreviewEl.querySelectorAll<HTMLElement>('[data-pod-pkt-id]')
+    ).find((candidate) => Number(candidate.dataset.podPktId) === latest.id);
+    if (!row) return;
+
+    this.selectedPodWireRowEl?.classList.remove('is-selected');
+    row.classList.add('is-selected');
+    this.selectedPodWireRowEl = row;
+    this.podSelectedWireId = latest.id;
+    if (!this.telemetryJsonStreamActive) {
+      let pretty = latest.rawJson;
+      try {
+        pretty = JSON.stringify(JSON.parse(latest.rawJson), null, 2);
+      } catch {
+        // Keep non-JSON packets readable as received.
+      }
+      kineticText.clearElement(this.podInlineWiretapJsonEl);
+      this.podInlineWiretapJsonEl.textContent = pretty;
     }
   }
 

@@ -601,6 +601,8 @@ class AudioEngine {
     tokPerSec: number;
     entropyNorm: number;
     stateB: boolean;
+    standby: boolean;
+    speaking: boolean;
     panX: number;
   }): void {
     this.cognitionHumActive = params.active;
@@ -725,7 +727,13 @@ class AudioEngine {
         0.20 +
         Math.min(0.08, params.tokPerSec * 0.00022) +
         this.cogRevSmooth * 0.12;
-      this.cogGain.gain.setTargetAtTime(targetVol, now, 0.06);
+      const standbyScale = params.standby ? 0.18 : 1;
+      const speechDuckScale = params.speaking ? 0.2 : 1;
+      this.cogGain.gain.setTargetAtTime(
+        targetVol * standbyScale * speechDuckScale,
+        now,
+        params.speaking ? 0.06 : 0.2
+      );
 
       if (this.cogPanner) {
         this.cogPanner.pan.setTargetAtTime(
@@ -1460,6 +1468,10 @@ class AudioEngine {
       this.ttsRawBuffer.trim().length > 0 ||
       this.ttsSpeaking
     );
+  }
+
+  public isTtsSpeaking(): boolean {
+    return this.ttsSpeaking;
   }
 
   public getSpokenCursorInfo(): SpokenTimingSnapshot {

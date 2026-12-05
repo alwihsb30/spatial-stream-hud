@@ -402,11 +402,19 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
   let ttfbMs = 0;
   let promptTokens = 0;
   let thoughtsTokens = 0;
+  let hasReportedThoughtsTokens = false;
+  let nativeThoughtTextLength = 0;
   let outputTokens = 0;
   let totalTokens = 0;
   let finishReason = 'STOP';
   let httpStatus = 0;
   let lastDeltaMs = 0;
+
+  const updateThoughtTokenEstimate = (): void => {
+    if (!hasReportedThoughtsTokens && nativeThoughtTextLength > 0) {
+      thoughtsTokens = Math.max(1, Math.ceil(nativeThoughtTextLength / 4));
+    }
+  };
 
   try {
     for (let step = 1; step <= MAX_AGENT_STEPS; step++) {
@@ -630,6 +638,7 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
         if (!force && now - lastEmitTs < 33) return;
         if (!pendingThoughtDelta && !pendingAnswerDelta && !thoughtSignature && !force) return;
 
+        updateThoughtTokenEstimate();
         const estCharsTokens = Math.ceil((thoughtText.length + answerText.length) / 4);
         const curStreamedTokens = Math.max(thoughtsTokens + outputTokens, estCharsTokens);
         if (curStreamedTokens > prevStreamedTokens) {
@@ -704,7 +713,14 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
 
         if (parsed.usageMetadata) {
           promptTokens = parsed.usageMetadata.promptTokenCount ?? promptTokens;
-          thoughtsTokens = parsed.usageMetadata.thoughtsTokenCount ?? thoughtsTokens;
+          const reportedThoughtsTokens = parsed.usageMetadata.thoughtsTokenCount;
+          if (
+            typeof reportedThoughtsTokens === 'number' &&
+            Number.isFinite(reportedThoughtsTokens)
+          ) {
+            thoughtsTokens = Math.max(0, Math.floor(reportedThoughtsTokens));
+            hasReportedThoughtsTokens = true;
+          }
           outputTokens = parsed.usageMetadata.candidatesTokenCount ?? outputTokens;
           totalTokens = parsed.usageMetadata.totalTokenCount ?? totalTokens;
         }
@@ -737,6 +753,7 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
                 forceFlushThought = true;
               }
               sawNativeThoughtTokens = true;
+              nativeThoughtTextLength += txt.length;
               thoughtText += txt;
               pendingThoughtDelta += txt;
             }
@@ -947,6 +964,7 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
     }
 
     const durationMs = Math.round(performance.now() - startTime);
+    updateThoughtTokenEstimate();
     const genSec = firstGenTime
       ? Math.max(0.08, (performance.now() - firstGenTime) / 1000)
       : Math.max(0.08, durationMs / 1000);

@@ -599,6 +599,15 @@ export class VisorFxController {
     }
   }
 
+  public setMemoryTurnCount(turnCount: number, sessionCount: number): void {
+    const count = Math.max(0, Math.floor(turnCount));
+    const sessions = Math.max(0, Math.floor(sessionCount));
+    this.setNodeStatus('MEMORY', {
+      status: `${count}T`,
+      detail: `${count} TURNS · ${sessions} SES`
+    });
+  }
+
   public setArtifactQuickVisible(visible: boolean, label = '[OPEN ARTIFACT]'): void {
     this.quickArtifactBtn.hidden = !visible;
     kineticText.morphLabel(this.quickArtifactBtn, label);
