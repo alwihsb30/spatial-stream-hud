@@ -287,6 +287,7 @@ export class WingsController {
     this.wiretapDrawer.classList.toggle('is-open', wOpen);
     this.btnKernelPod.classList.toggle('is-active', kOpen);
     this.btnWiretapPod.classList.toggle('is-active', wOpen);
+    document.body.classList.toggle('has-drawer-open', kOpen || wOpen);
   }
 
   public isAnyDrawerOpen(): boolean {

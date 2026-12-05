@@ -211,7 +211,11 @@ export class TactileHudController {
   private smoothCursorX = this.ptrX;
   private smoothCursorY = this.ptrY;
   private cursorRotDeg = 0;
+  private cursorScale = 1.0;
   private cursorClickKick = 0;
+  private overPodSurface = false;
+  private overOtherTextSurface = false;
+  private podEl: HTMLElement | null;
   private coreScreenX = window.innerWidth * 0.5;
   private coreScreenY = window.innerHeight * 0.5;
   private coreScreenRadius = 110;
@@ -230,6 +234,7 @@ export class TactileHudController {
     this.reticle = reticleEl;
     this.cursorReticleHost = document.getElementById('cursor-reticle');
     this.cursorReticleSvg = this.cursorReticleHost?.querySelector('svg') ?? null;
+    this.podEl = document.getElementById('orbital-inspector-pod');
     this.bindEvents();
   }
 
@@ -245,6 +250,13 @@ export class TactileHudController {
       (e) => {
         this.ptrX = e.clientX;
         this.ptrY = e.clientY;
+        const target = e.target as HTMLElement | null;
+        this.overPodSurface = Boolean(target?.closest('#orbital-inspector-pod'));
+        this.overOtherTextSurface = Boolean(
+          target?.closest(
+            '#command-crosshair, #command-input, .hud-drawer, .hud-modal, input, textarea, select'
+          )
+        );
       },
       { passive: true }
     );
@@ -354,16 +366,21 @@ export class TactileHudController {
       );
       const overCore = distToCore <= Math.max(58, this.coreScreenRadius * 0.58);
       const isLockedTarget = Boolean(this.activeTargetId) || overCore;
+      const isPodReadable =
+        this.overPodSurface && (this.podEl?.classList.contains('is-open') ?? false);
+      const isTextDim = !isLockedTarget && (isPodReadable || this.overOtherTextSurface);
 
       this.cursorReticleHost.classList.toggle('is-target-lock', isLockedTarget);
+      this.cursorReticleHost.classList.toggle('is-text-dim', isTextDim);
       this.cursorReticleHost.style.transform = `translate3d(${this.smoothCursorX.toFixed(1)}px, ${this.smoothCursorY.toFixed(1)}px, 0)`;
 
       if (this.cursorReticleSvg) {
         const velSpin = (vx - vy) * 0.16;
         const targetDeg = (isLockedTarget ? 45 : 0) + velSpin + this.cursorClickKick * 28;
         this.cursorRotDeg += (targetDeg - this.cursorRotDeg) * (1 - Math.exp(-14 * clampedDt));
-        const baseScale = isLockedTarget ? 0.82 : 1.0;
-        const finalScale = Math.max(0.68, baseScale - this.cursorClickKick * 0.18);
+        const targetScale = isLockedTarget ? 0.82 : isTextDim ? 0.54 : 1.0;
+        this.cursorScale += (targetScale - this.cursorScale) * (1 - Math.exp(-14 * clampedDt));
+        const finalScale = Math.max(0.45, this.cursorScale - this.cursorClickKick * 0.18);
         this.cursorReticleSvg.style.transform = `scale3d(${finalScale.toFixed(3)}, ${finalScale.toFixed(3)}, 1) rotate(${this.cursorRotDeg.toFixed(1)}deg)`;
       }
     }
