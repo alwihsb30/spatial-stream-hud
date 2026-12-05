@@ -483,17 +483,17 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   display: none;
 }
 
-/* Layer 3: Dynamic 4-Zone Spatial Inspector Pod */
+/* Layer 3: Wide-Stage Spatial Inspector Pod (1/4 Header : 3/4 Content) */
 .orbital-inspector-pod {
   position: fixed;
-  top: 86px;
-  bottom: auto;
-  right: 30px;
+  top: 82px;
+  bottom: 108px;
+  right: 28px;
   left: auto;
-  width: min(476px, 43vw);
-  height: clamp(340px, 54vh, 520px);
-  max-height: calc(100vh - 202px);
-  padding: 13px 15px;
+  width: min(700px, 48vw);
+  height: auto;
+  max-height: calc(100vh - 190px);
+  padding: 10px 14px;
   display: flex;
   flex-direction: column;
   background: var(--bg-holo-strong);
@@ -504,7 +504,7 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   visibility: hidden;
   z-index: 42;
   contain: layout style;
-  overflow-x: hidden;
+  overflow: hidden;
   transform: perspective(1200px) rotateY(-8deg) scale(0.88) translate3d(24px, 0, 0);
   transform-origin: center center;
   transition:
@@ -514,39 +514,26 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
     visibility 0.22s linear;
 }
 
-.orbital-inspector-pod[data-zone='right-upper'] {
-  right: 30px;
-  left: auto;
-  top: 86px;
-  bottom: auto;
-}
-
+.orbital-inspector-pod[data-zone='right-upper'],
 .orbital-inspector-pod[data-zone='right-lower'] {
-  right: 30px;
+  right: 28px;
   left: auto;
-  top: auto;
-  bottom: 112px;
+  top: 82px;
+  bottom: 108px;
 }
 
-.orbital-inspector-pod[data-zone='left-upper'] {
-  left: 30px;
-  right: auto;
-  top: 86px;
-  bottom: auto;
-  transform: perspective(1200px) rotateY(8deg) scale(0.88) translate3d(-24px, 0, 0);
-}
-
+.orbital-inspector-pod[data-zone='left-upper'],
 .orbital-inspector-pod[data-zone='left-lower'] {
-  left: 30px;
+  left: 28px;
   right: auto;
-  top: auto;
-  bottom: 112px;
+  top: 82px;
+  bottom: 108px;
   transform: perspective(1200px) rotateY(8deg) scale(0.88) translate3d(-24px, 0, 0);
 }
 
 .orbital-inspector-pod[data-dock='left'] {
   right: auto;
-  left: 30px;
+  left: 28px;
 }
 
 .orbital-inspector-pod.is-open {
@@ -762,13 +749,18 @@ body.has-projection .command-crosshair {
     left: 12px;
     right: 12px;
   }
-  .orbital-inspector-pod {
-    right: 26px;
+  .orbital-inspector-pod,
+  .orbital-inspector-pod[data-zone='right-upper'],
+  .orbital-inspector-pod[data-zone='right-lower'] {
+    right: 20px;
     left: auto;
-    width: min(430px, 52vw);
+    width: min(700px, 48vw);
   }
-  .orbital-inspector-pod[data-dock='left'] {
-    left: 26px;
+  .orbital-inspector-pod[data-dock='left'],
+  .orbital-inspector-pod[data-zone='left-upper'],
+  .orbital-inspector-pod[data-zone='left-lower'] {
+    left: 20px;
+    right: auto;
   }
 }
 

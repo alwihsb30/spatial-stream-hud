@@ -388,35 +388,57 @@
   background: rgba(var(--accent-ok-rgb), 0.24);
 }
 
-/* Spatial Inspector Pod Body & Sub-Panes */
+/* Spatial Inspector Pod Body & Sub-Panes (1/4 Header : 3/4 Scrollable Content) */
+.orbital-pod__chrome {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+}
+
 .orbital-pod__head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-bottom: 8px;
+  padding-bottom: 5px;
   border-bottom: 1px dashed var(--border-hairline);
 }
 
 .orbital-pod__body {
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding-top: 8px;
+  padding-top: 6px;
   overflow: hidden;
 }
 
 .pod-pane {
   display: none;
   flex-direction: column;
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
-  gap: 8px;
+  gap: 6px;
+  overflow: hidden;
 }
 
 .pod-pane.is-active {
   display: flex;
+}
+
+.pod-pane-header {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 22%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.pod-pane-header::-webkit-scrollbar {
+  display: none;
 }
 
 .pod-submeta-row {
@@ -424,6 +446,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 @keyframes thoughtFocusIn {
@@ -443,16 +466,25 @@
   animation: thoughtFocusIn 0.22s var(--ease-expo) forwards;
 }
 
-.agent-mood-banner {
+.agent-ops-toprow {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 6px 8px;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.agent-mood-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 3px 8px;
   border: 1px solid rgba(var(--accent-primary-rgb), 0.25);
   background: rgba(var(--accent-primary-rgb), 0.06);
   font-family: var(--font-mono);
   font-size: 9.5px;
   color: var(--text-muted);
+  white-space: nowrap;
 }
 
 .agent-mood-banner strong {
@@ -512,18 +544,24 @@
 .artifact-header-stack {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   width: 100%;
   min-width: 0;
 }
 
 .artifact-tabs {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 4px;
-  overflow-x: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
   width: 100%;
   min-width: 0;
+}
+
+.artifact-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .artifact-tabs:empty {
@@ -540,6 +578,7 @@
 }
 
 .artifact-tab {
+  flex-shrink: 0;
   min-height: 22px;
   padding: 2px 8px;
   border: 1px solid var(--border-hairline);
@@ -548,11 +587,8 @@
   font-family: var(--font-mono);
   font-size: 9.5px;
   cursor: pointer;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  word-break: break-word;
+  white-space: nowrap;
   text-align: left;
-  max-width: 100%;
 }
 
 .artifact-tab.is-active {
@@ -601,12 +637,12 @@
 }
 
 .pod-memory-turns {
-  max-height: 104px;
+  max-height: 54px;
   overflow-y: auto;
   overflow-x: hidden;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
   padding-right: 4px;
 }
 
@@ -642,8 +678,24 @@
 }
 
 .pod-system-card {
-  max-height: 185px;
+  flex-shrink: 0;
+  max-height: 150px;
   overflow-y: auto;
+}
+
+.pod-system-card:empty {
+  display: none;
+}
+
+.pod-tel-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
 }
 
 /* Two-Gear Director Status & Skip-Trace Floating Bar (Above Safe Pod Top Boundary) */
@@ -701,7 +753,7 @@
   display: grid;
   grid-template-columns: repeat(5, 1fr);
   gap: 4px;
-  padding: 6px 0;
+  padding: 4px 0;
   border-bottom: 1px dashed var(--border-hairline);
 }
 
@@ -735,7 +787,7 @@
 
 .pod-mood-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(6, auto);
   gap: 4px;
 }
 
@@ -769,8 +821,9 @@
 }
 
 .pod-search-input {
-  width: 100%;
-  height: 26px;
+  flex: 1 1 160px;
+  min-width: 0;
+  height: 24px;
   padding: 0 8px;
   background: var(--bg-input);
   border: 1px solid var(--border-hairline);
@@ -975,17 +1028,18 @@
 
 .cog-telemetry-row {
   display: grid;
-  grid-template-columns: 1fr 124px;
+  grid-template-columns: 145px 96px minmax(0, 1fr);
   gap: 6px;
-  margin: 7px 0 6px;
+  margin: 0;
+  align-items: stretch;
 }
 
 .scope-frame,
 .synapse-frame {
-  height: 46px;
-  min-height: 46px;
+  height: 32px;
+  min-height: 32px;
   border: 1px solid rgba(var(--accent-primary-rgb), 0.18);
-  background: rgba(2, 5, 9, 0.56);
+  background: rgba(2, 5, 9, 0.72);
   overflow: hidden;
 }
 
@@ -996,13 +1050,19 @@
   display: block;
 }
 
-/* Cryptographic thoughtSignature Matrix (Authentic Complexity) */
+/* Cryptographic thoughtSignature Matrix (Compact Inline Strip) */
 .sig-matrix-panel {
-  margin-bottom: 6px;
-  padding: 5px 7px;
+  margin: 0;
+  padding: 3px 6px;
+  height: 32px;
+  min-width: 0;
   border: 1px solid rgba(var(--accent-primary-rgb), 0.18);
-  background: rgba(2, 6, 11, 0.62);
+  background: rgba(2, 6, 11, 0.72);
   font-family: var(--font-mono);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  overflow: hidden;
 }
 
 .sig-matrix__head {
@@ -1010,21 +1070,20 @@
   justify-content: space-between;
   align-items: center;
   gap: 6px;
-  font-size: 8.5px;
-  letter-spacing: 0.08em;
+  font-size: 8px;
+  letter-spacing: 0.06em;
   color: var(--accent-primary);
-  margin-bottom: 3px;
+  margin-bottom: 1px;
+  white-space: nowrap;
 }
 
 .sig-matrix__dump {
-  font-size: 8px;
-  line-height: 1.3;
+  font-size: 8.5px;
+  line-height: 1.15;
   color: var(--text-muted);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-  max-height: 36px;
+  white-space: nowrap;
   overflow: hidden;
+  text-overflow: ellipsis;
   opacity: 0.85;
 }
 
@@ -1997,6 +2056,29 @@
   display: grid;
   grid-template-columns: repeat(2, 1fr);
   gap: 6px;
+}
+
+.metric-grid--pod {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.metric-grid--pod .metric-cell {
+  padding: 4px 6px;
+}
+
+.metric-grid--pod .metric-cell__label {
+  font-size: 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.metric-grid--pod .metric-cell__val {
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .metric-cell {
