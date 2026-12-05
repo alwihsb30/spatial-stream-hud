@@ -155,6 +155,9 @@ let activeController: AbortController | null = null;
 let activeRequestId: string | null = null;
 let packetSeq = 0;
 let lastPacketPerfNow = performance.now();
+let pendingWirePackets: WiretapPacket[] = [];
+let pendingWireRequestId: string | null = null;
+let pendingWireFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
 interface PendingToolEntry {
   resolve: (result: Record<string, unknown>) => void;
@@ -206,6 +209,19 @@ function maskUrlKey(url: string): string {
   return url.replace(/([?&]key=)[^&]+/gi, '$1***REDACTED***');
 }
 
+function flushWiretapPackets(): void {
+  if (pendingWireFlushTimer !== null) {
+    clearTimeout(pendingWireFlushTimer);
+    pendingWireFlushTimer = null;
+  }
+  if (pendingWirePackets.length === 0 || pendingWireRequestId === null) return;
+  const packets = pendingWirePackets;
+  const requestId = pendingWireRequestId;
+  pendingWirePackets = [];
+  pendingWireRequestId = null;
+  ctx.postMessage({ type: 'WIRETAP_BATCH', requestId, packets });
+}
+
 function emitWiretap(
   requestId: string,
   dir: WiretapPacket['dir'],
@@ -221,22 +237,24 @@ function emitWiretap(
     typeof rawObjOrStr === 'string' ? rawObjOrStr : sanitizePayloadForWiretap(rawObjOrStr);
   const rawLine = buildCompactRawLine(rawObjOrStr);
   const bytes = new TextEncoder().encode(rawJson).length;
-
-  ctx.postMessage({
-    type: 'WIRETAP_PACKET',
-    requestId,
-    packet: {
-      id: ++packetSeq,
-      dir,
-      ts: Date.now(),
-      bytes,
-      deltaMs,
-      summary,
-      rawLine,
-      kind,
-      rawJson
-    }
+  if (pendingWireRequestId !== null && pendingWireRequestId !== requestId) {
+    flushWiretapPackets();
+  }
+  pendingWireRequestId = requestId;
+  pendingWirePackets.push({
+    id: ++packetSeq,
+    dir,
+    ts: Date.now(),
+    bytes,
+    deltaMs,
+    summary,
+    rawLine,
+    kind,
+    rawJson
   });
+  if (pendingWireFlushTimer === null) {
+    pendingWireFlushTimer = setTimeout(flushWiretapPackets, 90);
+  }
   return deltaMs;
 }
 
@@ -349,6 +367,7 @@ function appendReplayPart(parts: GeminiPart[], nextPart: GeminiPart): void {
 }
 
 async function runStream(cfg: StreamRequestConfig): Promise<void> {
+  flushWiretapPackets();
   if (activeController) {
     activeController.abort();
     clearPendingToolsForRequest('Superseded by new stream.');
@@ -904,36 +923,66 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
             throw new DOMException('Aborted', 'AbortError');
           }
 
-          const toolResult = await new Promise<Record<string, unknown>>((resolve, reject) => {
-            const timeoutId = setTimeout(() => {
-              pendingToolResolvers.delete(fc.callId);
-              resolve({
-                status: 'TIMEOUT',
-                note: `Tool ${fc.name} exceeded ${TOOL_EXEC_TIMEOUT_MS / 1000}s execution limit.`
-              });
-            }, TOOL_EXEC_TIMEOUT_MS);
-
-            pendingToolResolvers.set(fc.callId, {
-              resolve: (res) => {
-                clearTimeout(timeoutId);
-                resolve(res);
-              },
-              reject: (err) => {
-                clearTimeout(timeoutId);
-                reject(err);
+          const toolStartedAt = performance.now();
+          const toolHeartbeatId = setInterval(() => {
+            const elapsedMs = Math.round(performance.now() - toolStartedAt);
+            emitWiretap(
+              cfg.requestId,
+              'SYS',
+              'META',
+              `TOOL_EXEC // ${fc.name} · ${elapsedMs}ms`,
+              {
+                toolExecution: {
+                  id: fc.callId,
+                  name: fc.name,
+                  status: 'RUNNING',
+                  elapsedMs,
+                  args: fc.args
+                },
+                usageMetadata: {
+                  promptTokenCount: promptTokens,
+                  thoughtsTokenCount: thoughtsTokens,
+                  candidatesTokenCount: outputTokens,
+                  totalTokenCount: totalTokens
+                }
               }
-            });
+            );
+          }, 150);
+          let toolResult: Record<string, unknown>;
+          try {
+            toolResult = await new Promise<Record<string, unknown>>((resolve, reject) => {
+              const timeoutId = setTimeout(() => {
+                pendingToolResolvers.delete(fc.callId);
+                resolve({
+                  status: 'TIMEOUT',
+                  note: `Tool ${fc.name} exceeded ${TOOL_EXEC_TIMEOUT_MS / 1000}s execution limit.`
+                });
+              }, TOOL_EXEC_TIMEOUT_MS);
 
-            ctx.postMessage({
-              type: 'AGENT_TOOL_CALL',
-              requestId: cfg.requestId,
-              callId: fc.callId,
-              step,
-              name: fc.name,
-              args: fc.args,
-              rawBytes: fc.rawBytes
+              pendingToolResolvers.set(fc.callId, {
+                resolve: (res) => {
+                  clearTimeout(timeoutId);
+                  resolve(res);
+                },
+                reject: (err) => {
+                  clearTimeout(timeoutId);
+                  reject(err);
+                }
+              });
+
+              ctx.postMessage({
+                type: 'AGENT_TOOL_CALL',
+                requestId: cfg.requestId,
+                callId: fc.callId,
+                step,
+                name: fc.name,
+                args: fc.args,
+                rawBytes: fc.rawBytes
+              });
             });
-          });
+          } finally {
+            clearInterval(toolHeartbeatId);
+          }
 
           emitWiretap(
             cfg.requestId,
@@ -990,6 +1039,7 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
     }
 
     const fullRenderedHtml = renderMarkdownSafe(answerText);
+    flushWiretapPackets();
     ctx.postMessage({
       type: 'STREAM_DONE',
       requestId: cfg.requestId,
@@ -1020,6 +1070,7 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
 
     if (watchdogReason) {
       emitWiretap(cfg.requestId, 'SYS', 'ERR', `TIMEOUT // ${watchdogReason}`, watchdogReason);
+      flushWiretapPackets();
       ctx.postMessage({
         type: 'STREAM_ERROR',
         requestId: cfg.requestId,
@@ -1035,6 +1086,7 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
     if (controller.signal.aborted) {
       const durationMs = Math.round(performance.now() - startTime);
       const fullHtml = renderMarkdownSafe(answerText);
+      flushWiretapPackets();
       ctx.postMessage({
         type: 'STREAM_ABORTED',
         requestId: cfg.requestId,
@@ -1062,6 +1114,7 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
 
     const message = err instanceof Error ? err.message : 'Network connection failed';
     emitWiretap(cfg.requestId, 'SYS', 'ERR', `ERR // ${message}`, message);
+    flushWiretapPackets();
     ctx.postMessage({
       type: 'STREAM_ERROR',
       requestId: cfg.requestId,
@@ -1098,6 +1151,7 @@ function handleHttpError(requestId: string, status: number, rawBody: string): vo
   }
 
   emitWiretap(requestId, 'RX', 'ERR', `ERR ${status} // ${code}`, rawBody);
+  flushWiretapPackets();
 
   ctx.postMessage({
     type: 'STREAM_ERROR',
@@ -1117,6 +1171,7 @@ ctx.onmessage = (ev: MessageEvent<WorkerInMessage>) => {
   const msg = ev.data;
   if (msg.type === 'START_STREAM') {
     void runStream(msg.payload).catch((err) => {
+      flushWiretapPackets();
       ctx.postMessage({
         type: 'STREAM_ERROR',
         requestId: msg.payload.requestId,

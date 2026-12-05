@@ -239,7 +239,20 @@
   will-change: transform;
   transition:
     border-color 0.2s ease,
-    background-color 0.2s ease;
+    background-color 0.2s ease,
+    opacity 320ms var(--ease-snap),
+    scale 320ms var(--ease-snap);
+}
+
+.orbital-node-anchor.is-decluttered .orbital-node {
+  opacity: 0.24;
+  scale: 0.92;
+}
+
+.orbital-node-anchor.is-decluttered .orbital-node:hover,
+.orbital-node-anchor.is-decluttered .orbital-node:focus-visible {
+  opacity: 1;
+  scale: 1;
 }
 
 .orbital-node:hover,
@@ -720,6 +733,171 @@
   overflow-x: hidden;
   overscroll-behavior: contain;
   padding-right: 2px;
+}
+
+.pod-live-wire {
+  --live-wire-height: clamp(184px, 28vh, 224px);
+  flex: 0 0 auto;
+  min-height: 0;
+  height: 0;
+  margin-top: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow: hidden;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    height 320ms var(--ease-snap),
+    margin-top 320ms var(--ease-snap),
+    opacity 320ms var(--ease-snap),
+    visibility 320ms linear;
+}
+
+.pod-live-wire.is-visible {
+  height: calc(var(--live-wire-height) + 32px);
+  margin-top: 4px;
+  opacity: 1;
+  visibility: visible;
+}
+
+.pod-live-wire.is-visible.is-collapsed {
+  height: 32px;
+}
+
+.pod-live-wire__head {
+  min-height: 28px;
+  flex: 0 0 28px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 7px;
+  border: 1px solid rgba(var(--accent-primary-rgb), 0.28);
+  background: #080d13;
+  font-family: var(--font-mono);
+}
+
+.pod-live-wire__led {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  box-shadow: 0 0 0 transparent;
+}
+
+.pod-live-wire__led.is-rx {
+  background: var(--accent-cognition);
+  box-shadow: 0 0 9px rgba(var(--accent-cognition-rgb), 0.7);
+}
+
+.pod-live-wire__led.is-tx {
+  background: var(--accent-primary);
+  box-shadow: 0 0 9px rgba(var(--accent-primary-rgb), 0.7);
+}
+
+.pod-live-wire__led.is-sys {
+  background: var(--accent-ok);
+  box-shadow: 0 0 9px rgba(var(--accent-ok-rgb), 0.7);
+}
+
+.pod-live-wire__title {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  color: var(--accent-primary);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.075em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pod-live-wire__count {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pod-live-wire__toggle {
+  flex: 0 0 auto;
+  padding: 3px 6px;
+  border: 1px solid rgba(var(--accent-primary-rgb), 0.3);
+  background: transparent;
+  color: var(--accent-primary);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  cursor: pointer;
+}
+
+.pod-live-wire__body {
+  height: var(--live-wire-height);
+  min-height: 0;
+  flex: 0 0 auto;
+  overflow: auto;
+  border: 1px solid rgba(var(--accent-primary-rgb), 0.2);
+  background: #05090e;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  transition:
+    height 320ms var(--ease-snap),
+    opacity 320ms var(--ease-snap),
+    border-color 320ms var(--ease-snap);
+}
+
+.pod-live-wire.is-collapsed .pod-live-wire__body {
+  height: 0;
+  opacity: 0;
+  border-color: transparent;
+}
+
+.pod-live-wire__lines {
+  display: flex;
+  flex-direction: column;
+  padding: 4px 7px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.pod-live-wire__line {
+  display: block;
+  min-width: 0;
+  color: rgba(205, 222, 235, 0.68);
+}
+
+.pod-live-wire__line--header {
+  margin-top: 4px;
+  color: var(--accent-primary);
+}
+
+.pod-live-wire__line--header:first-child {
+  margin-top: 0;
+}
+
+.pod-live-wire__line--header[data-dir='RX'] {
+  color: var(--accent-cognition);
+}
+
+.pod-live-wire__line--header[data-dir='SYS'] {
+  color: var(--accent-ok);
+}
+
+.pod-live-wire__line--key {
+  color: rgba(var(--accent-primary-rgb), 0.82);
+}
+
+.pod-live-wire__line--string {
+  color: rgba(190, 220, 235, 0.82);
+}
+
+.pod-live-wire__line--number {
+  color: rgba(var(--accent-cognition-rgb), 0.92);
 }
 
 /* Two-Gear Director Status & Skip-Trace Floating Bar (Above Safe Pod Top Boundary) */
@@ -1599,10 +1777,24 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 0;
   font-family: var(--font-mono);
   font-size: 9.5px;
   color: var(--text-dim);
+}
+
+#cmd-status-left {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#cmd-status-right {
+  flex: 0 0 auto;
+  margin-left: 0;
+  white-space: nowrap;
 }
 
 #cmd-status-left.is-error {

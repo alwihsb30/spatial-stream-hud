@@ -420,6 +420,20 @@
             </div>
           </div>
 
+          <aside class="pod-live-wire" id="pod-live-wire" aria-label="Live Wire SSE and protocol stream" aria-hidden="true">
+            <div class="pod-live-wire__head">
+              <span class="pod-live-wire__led" id="pod-live-wire-led" aria-hidden="true"></span>
+              <span class="pod-live-wire__title">LIVE WIRE // SSE + PROTOCOL STREAM</span>
+              <span class="pod-live-wire__count" id="pod-live-wire-count">PACKETS: 0</span>
+              <button type="button" class="pod-live-wire__toggle" id="btn-pod-live-wire-toggle" aria-expanded="true" aria-controls="pod-live-wire-body" data-tactile>
+                COLLAPSE
+              </button>
+            </div>
+            <div class="pod-live-wire__body" id="pod-live-wire-body" tabindex="0" aria-label="Live protocol frames">
+              <div class="pod-live-wire__lines" id="pod-live-wire-lines" aria-live="off"></div>
+            </div>
+          </aside>
+
           <!-- Pane 5: TELEMETRY & COMMAND MATRIX -->
           <div class="pod-pane" data-pod-pane="TELEMETRY">
             <div class="pod-pane-header">

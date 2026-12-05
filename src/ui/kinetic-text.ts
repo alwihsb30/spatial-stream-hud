@@ -25,6 +25,9 @@ interface TextEntry {
   caretEl: HTMLSpanElement;
   lastRendered: string;
   lastDoneEmitted: boolean;
+  presentationWindowSec: number;
+  presentationElapsedSec: number;
+  adaptiveRateMult: number;
   transformDisplay?: (sliced: string, fullTarget: string, isDone: boolean) => string;
   onProgress?: (cursor: number, total: number, done: boolean) => void;
 }
@@ -182,7 +185,15 @@ export class KineticTextEngine {
   private onCharAdvance?: (profile: KineticProfile, count: number) => void;
 
   public setGearMultiplier(mult: number): void {
-    this.targetGearMult = Math.max(0.8, Math.min(3.0, mult));
+    this.targetGearMult = Math.max(0.18, Math.min(3.0, mult));
+  }
+
+  public setAdaptiveRevealWindow(el: HTMLElement, durationSec: number): void {
+    const entry = this.entries.get(el);
+    if (entry?.kind !== 'text') return;
+    entry.presentationWindowSec = Math.max(0.1, durationSec);
+    entry.presentationElapsedSec = 0;
+    entry.adaptiveRateMult = 1;
   }
 
   public getGearMultiplier(): number {
@@ -225,7 +236,10 @@ export class KineticTextEngine {
       textNode,
       caretEl,
       lastRendered: '',
-      lastDoneEmitted: false
+      lastDoneEmitted: false,
+      presentationWindowSec: 0,
+      presentationElapsedSec: 0,
+      adaptiveRateMult: 1
     };
     this.entries.set(el, entry);
     return entry;
@@ -530,8 +544,19 @@ export class KineticTextEngine {
             : entry.profile === 'label'
               ? 95
               : 86 + Math.min(75, backlog * 0.11);
-        const effCps = baseCps * (entry.isMorph ? 1.15 : this.currentGearMult);
-        const charSec = 1 / Math.max(40, effCps);
+        let stageRateMult = 1;
+        if (!entry.isMorph && entry.presentationWindowSec > 0) {
+          entry.presentationElapsedSec += clampedDt;
+          const remainingSec = Math.max(0.24, entry.presentationWindowSec - entry.presentationElapsedSec);
+          const desiredRate = backlog / Math.max(1, baseCps * remainingSec);
+          const maxStageRate = Math.max(3.0, this.currentGearMult);
+          const targetRate = Math.max(this.currentGearMult, Math.min(maxStageRate, desiredRate));
+          entry.adaptiveRateMult +=
+            (targetRate - entry.adaptiveRateMult) * (1 - Math.exp(-3.6 * clampedDt));
+          stageRateMult = Math.max(this.currentGearMult, entry.adaptiveRateMult);
+        }
+        const effCps = baseCps * (entry.isMorph ? 1.15 : stageRateMult);
+        const charSec = 1 / Math.max(12, effCps);
 
         if (entry.holdSec > 0) {
           entry.holdSec -= clampedDt;

@@ -243,7 +243,7 @@ export function buildDemoChunks(
   let stepIdx = 0;
 
   while (pos < text.length) {
-    const wave = (Math.sin(stepIdx * 1.91 + pos * 0.13) + 1) * 0.5;
+    const wave = (Math.sin(stepIdx * 0.82 + pos * 0.045) + 1) * 0.5;
     let size = Math.round(minChunk + wave * (maxChunk - minChunk));
 
     const nlIdx = text.indexOf('\n', pos + Math.max(2, Math.floor(minChunk * 0.6)));
@@ -255,7 +255,7 @@ export function buildDemoChunks(
     pos += chunk.length;
     stepIdx += 1;
 
-    const jitter = Math.sin(stepIdx * 2.47 + pos * 0.07) * 0.5 + 0.5;
+    const jitter = Math.sin(stepIdx * 0.58 + pos * 0.018) * 0.5 + 0.5;
     let delayMs = Math.round(minDelayMs + jitter * (maxDelayMs - minDelayMs));
     if (chunk.endsWith('\n')) {
       delayMs = Math.min(55, delayMs + 6);

@@ -496,17 +496,17 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
 .orbital-inspector-pod {
   position: fixed;
   top: 82px;
-  bottom: 108px;
+  bottom: auto;
   right: 28px;
   left: auto;
   width: min(700px, 48vw);
-  height: auto;
-  min-height: 0;
-  max-height: calc(100vh - 190px);
+  height: 280px;
+  min-height: 244px;
+  max-height: calc(100vh - 176px);
   padding: 10px 14px;
   display: flex;
   flex-direction: column;
-  background: var(--bg-holo-strong);
+  background: #070b10;
   border: 1px solid rgba(var(--accent-primary-rgb), 0.34);
   perspective: 1200px;
   pointer-events: none;
@@ -521,6 +521,7 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   transition:
     opacity 0.22s var(--ease-expo),
     transform 0.28s var(--ease-expo),
+    height 340ms var(--ease-snap),
     border-color 0.22s ease,
     visibility 0.22s linear;
 }
@@ -530,7 +531,7 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   right: 28px;
   left: auto;
   top: 82px;
-  bottom: 108px;
+  bottom: auto;
 }
 
 .orbital-inspector-pod[data-zone='left-upper'],
@@ -538,7 +539,7 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   left: 28px;
   right: auto;
   top: 82px;
-  bottom: 108px;
+  bottom: auto;
   transform: perspective(1200px) rotateY(8deg) scale(0.88) translate3d(-24px, 0, 0);
 }
 
@@ -734,7 +735,7 @@ body.shock-pulse .orbital-inspector-pod::after {
 .command-crosshair {
   position: fixed;
   left: 50%;
-  bottom: 20px;
+  bottom: 30px;
   transform: translate3d(-50%, 0, 0);
   width: min(560px, 88vw);
   max-height: 152px;
@@ -753,7 +754,7 @@ body.shock-pulse .orbital-inspector-pod::after {
 }
 
 body.has-projection .command-crosshair {
-  bottom: 14px;
+  bottom: 26px;
   width: min(540px, 86vw);
 }
 
@@ -795,11 +796,11 @@ body.has-projection .command-crosshair {
     left: 14px;
     right: 14px;
     width: auto;
-    height: auto;
-    min-height: 0;
-    max-height: calc(100vh - 188px);
+    height: 280px;
+    min-height: 220px;
+    max-height: calc(100vh - 176px);
     top: 76px;
-    bottom: 112px;
+    bottom: auto;
     transform: scale(0.95);
     overscroll-behavior: contain;
   }

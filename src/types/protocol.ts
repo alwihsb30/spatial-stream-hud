@@ -529,6 +529,7 @@ export type WorkerOutMessage =
       metrics: Partial<TurnMetrics>;
     }
   | { type: 'WIRETAP_PACKET'; requestId: string; packet: WiretapPacket }
+  | { type: 'WIRETAP_BATCH'; requestId: string; packets: WiretapPacket[] }
   | {
       type: 'PROTOCOL_FALLBACK';
       requestId: string;
