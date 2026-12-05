@@ -1,4 +1,5 @@
 import { audioEngine } from '../services/audio-engine';
+import { OrbitalNodeId } from '../types/protocol';
 
 export interface EncoderStep {
   value: number | string;
@@ -328,7 +329,14 @@ export class TactileHudController {
     }, 360);
   }
 
-  public updateFrame(dt: number): void {
+  public getActiveTargetId(): OrbitalNodeId | null {
+    return this.activeTargetId as OrbitalNodeId | null;
+  }
+
+  public updateFrame(
+    dt: number,
+    lockedRect?: { left: number; top: number; width: number; height: number } | null
+  ): void {
     const clampedDt = Math.min(dt, 0.05);
 
     // 1. Tactical Precision Cursor Reticle: smooth lerp inertia across entire viewport + Core/Satellite lock
@@ -368,12 +376,16 @@ export class TactileHudController {
       return;
     }
 
-    this.cachedRect = this.lockedEl.getBoundingClientRect();
+    if (lockedRect) {
+      this.cachedRect = lockedRect as DOMRect;
+    }
+    const rect = this.cachedRect;
+    if (!rect) return;
     const pad = 4;
-    const targetX = this.cachedRect.left - pad;
-    const targetY = this.cachedRect.top - pad;
-    const targetW = this.cachedRect.width + pad * 2;
-    const targetH = this.cachedRect.height + pad * 2;
+    const targetX = rect.left - pad;
+    const targetY = rect.top - pad;
+    const targetW = rect.width + pad * 2;
+    const targetH = rect.height + pad * 2;
 
     const rate = 1 - Math.exp(-22 * clampedDt);
     this.curX += (targetX - this.curX) * rate;

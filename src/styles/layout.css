@@ -96,12 +96,11 @@ body.phase-lock-recoil #visor-svg-layer {
   width: 100%;
   height: 100%;
   opacity: 0.94;
-  filter: drop-shadow(0 0 6px rgba(var(--accent-primary-rgb), 0.35));
-  transition: transform 0.18s var(--ease-snap), filter 0.2s ease, opacity 0.2s ease;
+  transition: opacity 0.18s ease;
 }
 
 .cursor-reticle-host.is-target-lock .visor-reticle-svg {
-  filter: drop-shadow(0 0 12px rgba(var(--accent-primary-rgb), 0.72));
+  opacity: 1;
 }
 
 .svg-degree-ring {
@@ -468,8 +467,7 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   min-width: 0;
   padding: 4px 8px;
   background: var(--bg-holo);
-  backdrop-filter: blur(8px);
-  border-bottom: 1px solid var(--border-hairline);
+  border: 1px solid var(--border-hairline);
   overflow: hidden;
 }
 
@@ -499,14 +497,7 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   display: flex;
   flex-direction: column;
   background: var(--bg-holo-strong);
-  backdrop-filter: blur(14px);
-  border-top: 1px solid rgba(var(--accent-primary-rgb), 0.42);
-  border-bottom: 1px solid rgba(var(--accent-primary-rgb), 0.42);
-  border-left: 1px solid rgba(var(--accent-primary-rgb), 0.16);
-  border-right: 1px solid rgba(var(--accent-primary-rgb), 0.16);
-  box-shadow:
-    0 24px 62px rgba(0, 0, 0, 0.72),
-    0 0 28px rgba(var(--accent-primary-rgb), 0.14);
+  border: 1px solid rgba(var(--accent-primary-rgb), 0.34);
   perspective: 1200px;
   pointer-events: none;
   opacity: 0;
@@ -520,7 +511,6 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
     opacity 0.22s var(--ease-expo),
     transform 0.28s var(--ease-expo),
     border-color 0.22s ease,
-    box-shadow 0.22s ease,
     visibility 0.22s linear;
 }
 
@@ -746,9 +736,7 @@ body.shock-pulse .orbital-inspector-pod::after {
   width: min(560px, 88vw);
   padding: 9px 12px;
   background: var(--bg-holo-strong);
-  backdrop-filter: blur(11px);
-  border-top: 1px solid rgba(var(--accent-primary-rgb), 0.25);
-  border-bottom: 1px solid rgba(var(--accent-primary-rgb), 0.25);
+  border: 1px solid rgba(var(--accent-primary-rgb), 0.32);
   pointer-events: auto;
   z-index: 35;
   display: flex;
@@ -757,7 +745,7 @@ body.shock-pulse .orbital-inspector-pod::after {
   transition:
     bottom 0.42s var(--ease-expo),
     width 0.42s var(--ease-expo),
-    box-shadow 0.25s ease;
+    border-color 0.22s ease;
 }
 
 body.has-projection .command-crosshair {
@@ -766,7 +754,7 @@ body.has-projection .command-crosshair {
 }
 
 .command-crosshair:focus-within {
-  box-shadow: 0 0 26px rgba(var(--accent-primary-rgb), 0.16);
+  border-color: var(--accent-primary);
 }
 
 @media (max-width: 1180px) {

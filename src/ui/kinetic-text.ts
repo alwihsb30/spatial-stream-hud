@@ -48,6 +48,7 @@ interface RichHtmlEntry {
   showCaret: boolean;
   caretEl: HTMLSpanElement;
   lastSegIdx: number;
+  onProgress?: (cursor: number, total: number, done: boolean) => void;
   onDone?: () => void;
 }
 
@@ -243,7 +244,9 @@ export class KineticTextEngine {
       entry.lastRendered = display;
     }
     const showNow = entry.showCaret && !done && total > 0;
-    entry.caretEl.hidden = !showNow;
+    if (entry.caretEl.hidden !== !showNow) {
+      entry.caretEl.hidden = !showNow;
+    }
     if (showNow) {
       if (entry.caretEl.parentNode !== entry.el) {
         entry.el.appendChild(entry.caretEl);
@@ -318,7 +321,11 @@ export class KineticTextEngine {
   public revealRichHtml(
     container: HTMLElement,
     html: string,
-    opts: { showCaret?: boolean; onDone?: () => void } = {}
+    opts: {
+      showCaret?: boolean;
+      onProgress?: (cursor: number, total: number, done: boolean) => void;
+      onDone?: () => void;
+    } = {}
   ): void {
     const prev = this.entries.get(container);
     if (prev && prev.kind === 'rich' && prev.rawHtml === html && container.isConnected) {
@@ -363,6 +370,7 @@ export class KineticTextEngine {
       showCaret: opts.showCaret ?? true,
       caretEl,
       lastSegIdx: -1,
+      onProgress: opts.onProgress,
       onDone: opts.onDone
     };
 
@@ -395,13 +403,17 @@ export class KineticTextEngine {
     if (newCursor >= entry.totalChars) {
       entry.caretEl.remove();
       entry.lastSegIdx = -1;
+      entry.onProgress?.(entry.cursor, entry.totalChars, true);
       entry.onDone?.();
       entry.onDone = undefined;
-    } else if (entry.showCaret && activeSegIdx >= 0 && activeSegIdx !== entry.lastSegIdx) {
-      const activeNode = entry.segments[activeSegIdx].node;
-      activeNode.parentNode?.insertBefore(entry.caretEl, activeNode.nextSibling);
-      entry.caretEl.hidden = false;
-      entry.lastSegIdx = activeSegIdx;
+    } else {
+      if (entry.showCaret && activeSegIdx >= 0 && activeSegIdx !== entry.lastSegIdx) {
+        const activeNode = entry.segments[activeSegIdx].node;
+        activeNode.parentNode?.insertBefore(entry.caretEl, activeNode.nextSibling);
+        entry.caretEl.hidden = false;
+        entry.lastSegIdx = activeSegIdx;
+      }
+      entry.onProgress?.(entry.cursor, entry.totalChars, false);
     }
   }
 

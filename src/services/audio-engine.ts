@@ -198,6 +198,7 @@ class AudioEngine {
   private cachedVoices: SpeechSynthesisVoice[] = [];
   private turnLangLock: 'id' | 'en' | null = null;
   private ttsRawBuffer = '';
+  private ttsFenceCarry = '';
   private ttsInCodeFence = false;
   private ttsSpeaking = false;
   private ttsStartedInTurn = false;
@@ -237,6 +238,7 @@ class AudioEngine {
   private cogRevSmooth = 0;
   private dataBusImpulse = 0;
   private lastDataBusPerf = 0;
+  private lastStageBusPerf = 0;
   private dataBusStepIdx = 0;
 
   constructor() {
@@ -694,9 +696,15 @@ class AudioEngine {
     variant: 'prose' | 'telemetry' | 'stage' = 'prose'
   ): void {
     const nowPerf = performance.now();
-    const minIntervalMs = variant === 'stage' ? 0 : stateB ? 30 : 46;
-    if (nowPerf - this.lastDataBusPerf < minIntervalMs) return;
-    this.lastDataBusPerf = nowPerf;
+    if (variant === 'stage') {
+      if (nowPerf - this.lastStageBusPerf < 150) return;
+      this.lastStageBusPerf = nowPerf;
+      this.lastDataBusPerf = nowPerf;
+    } else {
+      const minIntervalMs = stateB ? 30 : 46;
+      if (nowPerf - this.lastDataBusPerf < minIntervalMs) return;
+      this.lastDataBusPerf = nowPerf;
+    }
 
     this.dataBusImpulse = Math.min(1, this.dataBusImpulse + (variant === 'stage' ? 0.65 : 0.28));
 
@@ -1133,31 +1141,87 @@ class AudioEngine {
 
   public enqueueStreamingText(delta: string): void {
     if (!this.vocalOutEnabled || !('speechSynthesis' in window) || !delta) return;
-    this.ttsRawBuffer += delta;
-    this.ttsRawBuffer = this.ttsRawBuffer.replace(/```[\s\S]*?```/g, ' ');
 
-    const fenceIdx = this.ttsRawBuffer.indexOf('```');
-    const speakablePrefix = fenceIdx >= 0 ? this.ttsRawBuffer.slice(0, fenceIdx) : this.ttsRawBuffer;
-    const heldSuffix = fenceIdx >= 0 ? this.ttsRawBuffer.slice(fenceIdx) : '';
+    const incoming = this.ttsFenceCarry + delta;
+    this.ttsFenceCarry = '';
 
-    if (!speakablePrefix) return;
+    let pos = 0;
+    const prevBufLen = this.ttsRawBuffer.length;
 
-    const match = speakablePrefix.match(/[\s\S]*?[.!?;—\n]+(?=\s|$)/);
-    if (match && match[0].trim().length >= 18) {
-      const segment = match[0];
-      const remainder = speakablePrefix.slice(segment.length);
-      this.ttsRawBuffer = remainder + heldSuffix;
-      this.queueSpokenSegment(segment);
+    while (pos < incoming.length) {
+      const fenceIdx = incoming.indexOf('```', pos);
+      if (!this.ttsInCodeFence) {
+        if (fenceIdx !== -1) {
+          if (fenceIdx > pos) {
+            this.ttsRawBuffer += incoming.slice(pos, fenceIdx);
+          }
+          this.ttsInCodeFence = true;
+          pos = fenceIdx + 3;
+          continue;
+        }
+        const trailingTicks = incoming.endsWith('``') ? 2 : incoming.endsWith('`') ? 1 : 0;
+        const end = incoming.length - trailingTicks;
+        if (end > pos) {
+          this.ttsRawBuffer += incoming.slice(pos, end);
+        }
+        if (trailingTicks > 0) {
+          this.ttsFenceCarry = incoming.slice(end);
+        }
+        break;
+      } else {
+        if (fenceIdx !== -1) {
+          this.ttsRawBuffer += ' ';
+          this.ttsInCodeFence = false;
+          pos = fenceIdx + 3;
+          continue;
+        }
+        const trailingTicks = incoming.endsWith('``') ? 2 : incoming.endsWith('`') ? 1 : 0;
+        if (trailingTicks > 0) {
+          this.ttsFenceCarry = incoming.slice(incoming.length - trailingTicks);
+        }
+        break;
+      }
+    }
+
+    if (this.ttsRawBuffer.length === prevBufLen || this.ttsRawBuffer.length < 18) return;
+
+    // Scan incrementally from the newly appended boundary for sentence breaks
+    const scanStart = Math.max(0, prevBufLen - 1);
+    let splitAt = -1;
+    for (let i = scanStart; i < this.ttsRawBuffer.length; i++) {
+      const ch = this.ttsRawBuffer[i];
+      if (ch === '.' || ch === '!' || ch === '?' || ch === ';' || ch === '—' || ch === '\n') {
+        const nextCh = this.ttsRawBuffer[i + 1];
+        if (nextCh === undefined || /\s/.test(nextCh)) {
+          if (i + 1 >= 18) {
+            splitAt = i + 1;
+          }
+        }
+      }
+    }
+
+    if (splitAt > 0) {
+      const segment = this.ttsRawBuffer.slice(0, splitAt);
+      this.ttsRawBuffer = this.ttsRawBuffer.slice(splitAt);
+      if (segment.trim()) {
+        this.queueSpokenSegment(segment);
+      }
     }
   }
 
   public flushStreamingSpeech(): void {
     if (!this.vocalOutEnabled || !('speechSynthesis' in window)) {
       this.ttsRawBuffer = '';
+      this.ttsFenceCarry = '';
+      this.ttsInCodeFence = false;
       return;
     }
-    const cleanTail = this.ttsRawBuffer.replace(/```[\s\S]*$/g, '').trim();
+    if (!this.ttsInCodeFence && this.ttsFenceCarry) {
+      this.ttsRawBuffer += this.ttsFenceCarry;
+    }
+    const cleanTail = this.ttsRawBuffer.trim();
     this.ttsRawBuffer = '';
+    this.ttsFenceCarry = '';
     this.ttsInCodeFence = false;
     if (cleanTail) {
       this.queueSpokenSegment(cleanTail);
@@ -1200,6 +1264,7 @@ class AudioEngine {
 
   public cancelSpeech(): void {
     this.ttsRawBuffer = '';
+    this.ttsFenceCarry = '';
     this.ttsInCodeFence = false;
     this.utteranceQueue = [];
     this.activeQueueItem = null;
@@ -1224,7 +1289,7 @@ class AudioEngine {
 
   private queueSpokenSegment(rawSegment: string): void {
     const cleanText = cleanSpeechText(rawSegment);
-    if (!cleanText || this.ttsInCodeFence) return;
+    if (!cleanText) return;
 
     if (!this.turnLangLock) {
       this.turnLangLock = detectDominantLang(cleanText);
