@@ -107,6 +107,7 @@ export interface CoreProjectionSnapshot {
   camElevRad: number;
   cameraFlightProgress: number;
   cameraSettled: boolean;
+  focusedNodeId: OrbitalNodeId | null;
   callouts: ProjectedCallout[];
 }
 
@@ -1216,11 +1217,11 @@ export class NeuralCoreScene {
   }
 
   private buildOrbitalBeacons(): void {
-    const occluderGeom = new THREE.OctahedronGeometry(0.020, 0);
-    const wireSourceGeom = new THREE.OctahedronGeometry(0.0235, 0);
+    const occluderGeom = new THREE.OctahedronGeometry(0.024, 0);
+    const wireSourceGeom = new THREE.OctahedronGeometry(0.028, 0);
     const edgeGeom = new THREE.EdgesGeometry(wireSourceGeom);
     wireSourceGeom.dispose();
-    const pipGeom = new THREE.OctahedronGeometry(0.0075, 0);
+    const pipGeom = new THREE.OctahedronGeometry(0.0095, 0);
 
     const occluderMat = new THREE.MeshBasicMaterial({
       color: 0x050911,
@@ -1243,12 +1244,12 @@ export class NeuralCoreScene {
       g.setAttribute('position', new THREE.BufferAttribute(verts, 3));
       return g;
     };
-    const gimbalInnerGeom = buildGimbalLoopGeom(0.036, 56);
-    const gimbalOuterGeom = buildGimbalLoopGeom(0.046, 56);
+    const gimbalInnerGeom = buildGimbalLoopGeom(0.042, 56);
+    const gimbalOuterGeom = buildGimbalLoopGeom(0.054, 56);
 
-    // Segmented precision reticle: 4 corner arcs (56° each) + 4 cardinal 0.009 radial ticks
+    // Segmented precision reticle: 4 corner arcs (56° each) + 4 cardinal 0.011 radial ticks
     const reticleVerts: number[] = [];
-    const reticleR = 0.056;
+    const reticleR = 0.066;
     const halfSpan = THREE.MathUtils.degToRad(28);
     const arcSteps = 8;
     const cornerCenters = [
@@ -1279,8 +1280,8 @@ export class NeuralCoreScene {
         c * reticleR,
         s * reticleR,
         0,
-        c * (reticleR + 0.009),
-        s * (reticleR + 0.009),
+        c * (reticleR + 0.011),
+        s * (reticleR + 0.011),
         0
       );
     }
@@ -2139,6 +2140,8 @@ export class NeuralCoreScene {
       };
     });
 
+    const activeFocus = this.resolveActiveFocus();
+
     return {
       coreX,
       coreY,
@@ -2153,6 +2156,7 @@ export class NeuralCoreScene {
       camElevRad: this.currentCamElev,
       cameraFlightProgress: this.flightProgress,
       cameraSettled: this.flightSettled,
+      focusedNodeId: activeFocus?.nodeId ?? null,
       callouts
     };
   }
@@ -2376,22 +2380,52 @@ export class NeuralCoreScene {
       const isMobile = window.innerWidth <= 820;
 
       if (!isMobile) {
-        const aspectComp = THREE.MathUtils.clamp(this.camera.aspect / 1.72, 0.74, 1.08);
-        const focusZoom = THREE.MathUtils.clamp(zoomScale, 0.88, 1.18);
-        const dBack = 0.64 * focusZoom;
-        const dLat = 0.64 * aspectComp * focusZoom;
-        const dElev = 0.07;
-        const dLookLat = 0.72 * aspectComp;
+        const aspectComp = THREE.MathUtils.clamp(this.camera.aspect / 1.72, 0.76, 1.08);
+        const focusZoom = THREE.MathUtils.clamp(zoomScale, 0.88, 1.16);
+        const dBack = 0.58 * focusZoom;
+        const dLat = 0.72 * aspectComp * focusZoom;
+        const dLookLat = 0.62 * aspectComp;
+        const isLowerZone = Boolean(activeFocus.zone?.endsWith('lower'));
+        const satDeltaY = this.tempVecA.y - this.coreGroup.position.y;
+
+        this.tempFocusLookAt
+          .copy(this.coreGroup.position)
+          .addScaledVector(this.tempBasisT, satSideSign * dLookLat);
+        this.tempFocusLookAt.y += satDeltaY * 0.42 + (isLowerZone ? -0.05 : 0.05);
 
         this.tempFocusCamPos
           .copy(this.tempVecA)
           .addScaledVector(this.tempBasisR, dBack)
-          .addScaledVector(this.tempBasisT, -satSideSign * (dLat - effectivePtrX * 0.03))
-          .addScaledVector(this.tempBasisN, dElev - effectivePtrY * 0.025);
-        this.tempFocusLookAt
-          .copy(this.coreGroup.position)
-          .addScaledVector(this.tempBasisT, satSideSign * dLookLat)
-          .addScaledVector(this.tempBasisN, 0.02);
+          .addScaledVector(this.tempBasisT, -satSideSign * (dLat - effectivePtrX * 0.03));
+
+        // Analytically align camera Y so foreground satellite rides in a calm vertical band relative to Pod
+        const bandTargetNdcY = isLowerZone ? -0.05 : 0.08;
+        const orbitNdcBreath = THREE.MathUtils.clamp(satDeltaY * 0.085, -0.085, 0.085);
+        const targetSatNdcY = bandTargetNdcY + orbitNdcBreath - effectivePtrY * 0.025;
+
+        this.tempVecD.copy(this.tempFocusLookAt).sub(this.tempFocusCamPos);
+        const lookDist = Math.max(0.8, this.tempVecD.length());
+        this.tempVecD.divideScalar(lookDist);
+        this.tempVecE.copy(this.tempVecD).cross(this.tempUpAxis);
+        if (this.tempVecE.lengthSq() < 1e-6) {
+          this.tempVecE.set(1, 0, 0);
+        } else {
+          this.tempVecE.normalize();
+        }
+        this.tempVecF.copy(this.tempVecE).cross(this.tempVecD).normalize();
+
+        this.tempVecC.copy(this.tempVecA).sub(this.tempFocusCamPos);
+        const satViewZ = Math.max(0.42, this.tempVecC.dot(this.tempVecD));
+        const satViewY = this.tempVecC.dot(this.tempVecF);
+        const halfTanFov = Math.tan(THREE.MathUtils.degToRad(25.0));
+        const desiredSatViewY = targetSatNdcY * satViewZ * halfTanFov;
+        const leverGain = Math.max(0.35, this.tempVecF.y * (1 - satViewZ / lookDist));
+        const camDeltaY = THREE.MathUtils.clamp(
+          (satViewY - desiredSatViewY) / leverGain,
+          -0.85,
+          0.85
+        );
+        this.tempFocusCamPos.y += camDeltaY;
       } else {
         const dBack = 1.12;
         const dLat = 0.22 * THREE.MathUtils.clamp(this.camera.aspect / 0.55, 0.7, 1.2);
@@ -2424,26 +2458,29 @@ export class NeuralCoreScene {
 
       desiredAzimuth = this.currentCamAzimuth + angleErr;
       desiredElev = focusDesElev;
-      const arcLift = 1.05 * THREE.MathUtils.smoothstep(totalAngErr, 0.14, 1.30);
+      const arcLift = 0.96 * THREE.MathUtils.smoothstep(totalAngErr, 0.12, 1.25);
       desiredRadius = focusDesBaseRadius + arcLift;
 
       const gazePivotBlend = THREE.MathUtils.smoothstep(totalAngErr, 0.10, 0.75) * 0.72;
       this.desiredLookAt.copy(this.tempFocusLookAt).lerp(this.coreGroup.position, gazePivotBlend);
       this.targetFov = 50.0 + 2.8 * THREE.MathUtils.smoothstep(totalAngErr, 0.20, 1.10);
 
-      const flightSmoothTime = this.fastGearActive ? 0.28 : 0.40;
-      smoothPosTime = THREE.MathUtils.lerp(
-        flightSmoothTime,
-        0.24,
-        THREE.MathUtils.smoothstep(this.flightProgress, 0.72, 1.0)
-      );
+      const flightSmoothTime = this.fastGearActive ? 0.25 : 0.35;
+      smoothPosTime = this.flightSettled
+        ? 0.135
+        : THREE.MathUtils.lerp(
+            flightSmoothTime,
+            0.19,
+            THREE.MathUtils.smoothstep(this.flightProgress, 0.68, 1.0)
+          );
     } else {
       this.desiredLookAt.copy(this.coreGroup.position);
       this.targetFov = 52.0;
       smoothPosTime = 0.28;
     }
 
-    const smoothLookTime = Math.max(0.18, smoothPosTime * 0.85);
+    const smoothLookTime =
+      focusBeacon && this.flightSettled ? 0.115 : Math.max(0.16, smoothPosTime * 0.85);
     smoothDampVec3(this.currentLookAt, this.desiredLookAt, this.lookAtVel, smoothLookTime, clampedDt);
     this.currentCamAzimuth = smoothDampScalar(
       this.currentCamAzimuth,
@@ -2452,7 +2489,7 @@ export class NeuralCoreScene {
       smoothPosTime,
       clampedDt
     );
-    const maxAzSpeed = this.fastGearActive ? 6.2 : 4.3;
+    const maxAzSpeed = this.fastGearActive ? 6.6 : 4.8;
     this.camAzimuthVel.value = THREE.MathUtils.clamp(
       this.camAzimuthVel.value,
       -maxAzSpeed,
@@ -2488,7 +2525,16 @@ export class NeuralCoreScene {
         ? 1
         : Math.max(this.flightProgress, progressNow);
       const lookErr = this.currentLookAt.distanceTo(this.tempFocusLookAt);
-      if (remAngleErr <= 0.16 && remRadErr <= 0.28 && lookErr <= 0.26) {
+      const azSpeed = Math.abs(this.camAzimuthVel.value);
+      const elSpeed = Math.abs(this.camElevVel.value);
+      if (
+        remAngleErr <= 0.085 &&
+        remElevErr <= 0.075 &&
+        remRadErr <= 0.16 &&
+        lookErr <= 0.14 &&
+        azSpeed <= 0.60 &&
+        elSpeed <= 0.50
+      ) {
         this.flightSettled = true;
         this.flightProgress = 1;
       }
@@ -2608,7 +2654,7 @@ export class NeuralCoreScene {
       const depthDim = depthNormNow < 0 ? THREE.MathUtils.lerp(0.46, 1.0, depthNormNow + 1) : 1.0;
 
       // Real 1/viewZ perspective scale (zero distComp anti-perspective shrinking)
-      const s = (1 + beacon.activeBoost * 0.14 + beacon.arrivalFlash * 0.24) * bootScale;
+      const s = (1 + beacon.activeBoost * 0.34 + beacon.arrivalFlash * 0.26) * bootScale;
       beacon.group.scale.setScalar(s);
 
       beacon.crystalGroup.rotation.y += clampedDt * (1.1 + beacon.activeBoost * 2.1);
@@ -2631,28 +2677,37 @@ export class NeuralCoreScene {
         (1 - this.currentRackFocus * (1 - beacon.activeBoost) * 0.36) *
         (isTarget ? 1.0 : depthDim);
       beacon.edgeMat.color.copy(beaconColor);
-      beacon.edgeMat.opacity = Math.max(
-        0.24,
-        (0.86 + beacon.activeBoost * 0.14) * nonTargetDim
+      beacon.edgeMat.opacity = Math.min(
+        1.0,
+        Math.max(0.24, (0.86 + beacon.activeBoost * 0.14) * nonTargetDim)
       );
-      beacon.innerPipMat.opacity = Math.max(
-        0.24,
-        (0.72 + beacon.activeBoost * 0.28) * nonTargetDim
+      beacon.innerPipMat.opacity = Math.min(
+        1.0,
+        Math.max(0.24, (0.74 + beacon.activeBoost * 0.26) * nonTargetDim)
       );
       beacon.gimbalInnerMat.color.copy(beaconColor);
-      beacon.gimbalInnerMat.opacity = Math.max(
-        0.16,
-        (0.44 + beacon.activeBoost * 0.42 + beacon.arrivalFlash * 0.28) * nonTargetDim
+      beacon.gimbalInnerMat.opacity = Math.min(
+        0.96,
+        Math.max(
+          0.16,
+          (0.44 + beacon.activeBoost * 0.48 + beacon.arrivalFlash * 0.28) * nonTargetDim
+        )
       );
       beacon.gimbalOuterMat.color.copy(beaconColor);
-      beacon.gimbalOuterMat.opacity = Math.max(
-        0.12,
-        (0.30 + beacon.activeBoost * 0.42 + beacon.arrivalFlash * 0.25) * nonTargetDim
+      beacon.gimbalOuterMat.opacity = Math.min(
+        0.86,
+        Math.max(
+          0.12,
+          (0.30 + beacon.activeBoost * 0.46 + beacon.arrivalFlash * 0.25) * nonTargetDim
+        )
       );
       beacon.reticleMat.color.copy(beaconColor);
-      beacon.reticleMat.opacity = Math.max(
-        0.20,
-        (0.48 + beacon.activeBoost * 0.46 + beacon.arrivalFlash * 0.3) * nonTargetDim
+      beacon.reticleMat.opacity = Math.min(
+        0.98,
+        Math.max(
+          0.20,
+          (0.48 + beacon.activeBoost * 0.48 + beacon.arrivalFlash * 0.3) * nonTargetDim
+        )
       );
 
       let targetRailBase = 0.15;
