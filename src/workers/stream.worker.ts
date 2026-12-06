@@ -252,8 +252,10 @@ function emitWiretap(
     kind,
     rawJson
   });
-  if (pendingWireFlushTimer === null) {
-    pendingWireFlushTimer = setTimeout(flushWiretapPackets, 90);
+  if (dir === 'TX' || kind === 'ERR') {
+    flushWiretapPackets();
+  } else if (pendingWireFlushTimer === null) {
+    pendingWireFlushTimer = setTimeout(flushWiretapPackets, 18);
   }
   return deltaMs;
 }
@@ -430,8 +432,9 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
   let lastDeltaMs = 0;
 
   const updateThoughtTokenEstimate = (): void => {
-    if (!hasReportedThoughtsTokens && nativeThoughtTextLength > 0) {
-      thoughtsTokens = Math.max(1, Math.ceil(nativeThoughtTextLength / 4));
+    if (!hasReportedThoughtsTokens && (nativeThoughtTextLength > 0 || thoughtText.length > 0)) {
+      const len = Math.max(nativeThoughtTextLength, thoughtText.length);
+      thoughtsTokens = Math.max(1, Math.ceil(len / 4));
     }
   };
 
@@ -735,9 +738,10 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
           const reportedThoughtsTokens = parsed.usageMetadata.thoughtsTokenCount;
           if (
             typeof reportedThoughtsTokens === 'number' &&
-            Number.isFinite(reportedThoughtsTokens)
+            Number.isFinite(reportedThoughtsTokens) &&
+            reportedThoughtsTokens > 0
           ) {
-            thoughtsTokens = Math.max(0, Math.floor(reportedThoughtsTokens));
+            thoughtsTokens = Math.max(1, Math.floor(reportedThoughtsTokens));
             hasReportedThoughtsTokens = true;
           }
           outputTokens = parsed.usageMetadata.candidatesTokenCount ?? outputTokens;
@@ -1023,7 +1027,7 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
         : Math.ceil((thoughtText.length + answerText.length) / 4);
     const tokPerSec = Number(Math.min(999.9, finalTokens / genSec).toFixed(1));
 
-    const usedSyntheticThought = !sawNativeThoughtTokens && thoughtsTokens === 0;
+    const usedSyntheticThought = !sawNativeThoughtTokens && !hasReportedThoughtsTokens;
     if (usedSyntheticThought && !thoughtText.trim()) {
       thoughtText = [
         `[SYNTHETIC_TRACE // NO EXPLICIT THOUGHT TOKENS EMITTED]`,
