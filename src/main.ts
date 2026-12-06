@@ -405,9 +405,6 @@ class AegisApp {
       onPodTetherSync: (event, nodeId, glideOffsetPx) => {
         this.visorFx.syncTetherChoreography(event, nodeId, glideOffsetPx);
       },
-      onPodGlideOffset: (offsetPx) => {
-        this.visorFx.setPodGlideOffset(offsetPx);
-      },
       onTurnProjected: (turn) => {
         this.syncTelemetryFromTurn(turn);
       },
@@ -751,10 +748,7 @@ class AegisApp {
       const dt = Math.max(0.001, (ts - this.lastRafTime) / 1000);
       this.lastRafTime = ts;
 
-      // 1. READ PHASE (before any DOM writes to eliminate forced synchronous layout)
-      this.visorFx.beginFrameRead();
-
-      // 2. COMPUTE + GL PHASE
+      // 1. COMPUTE + GL PHASE
       kineticText.tick(dt);
       this.director.tick(dt);
 
@@ -869,23 +863,30 @@ class AegisApp {
         }
       }
 
-      // 3. WRITE PHASE (batched transforms, SVG, canvases & max 1 scrollTop flush per frame)
-      const magneticBrake = this.visorFx.updateFrame(dt, projection, {
-        state: this.state,
-        httpStatus: this.liveHttpStatus,
-        modelVersion: this.liveModelVersion,
-        promptTokens: this.livePromptTokens,
-        thoughtsTokens: this.liveThoughtsTokens,
-        outputTokens: this.liveOutputTokens,
-        sigBytes: this.liveSigBytes,
-        sigPreview: this.liveSigPreview,
-        ttfbMs: this.liveTtfbMs,
-        lastDeltaMs: this.liveLastDeltaMs,
-        tokPerSec: this.currentTokPerSec,
-        overchargeLevel: ocLevel,
-        zoomRatio: this.core3D.getZoomRatio()
-      });
+      // 2. WRITE PHASE (batched transforms, SVG, canvases & max 1 scrollTop flush per frame)
+      const podSnap = this.readout.updateSpatialPodFrame(dt, projection, this.state);
+      const magneticBrake = this.visorFx.updateFrame(
+        dt,
+        projection,
+        {
+          state: this.state,
+          httpStatus: this.liveHttpStatus,
+          modelVersion: this.liveModelVersion,
+          promptTokens: this.livePromptTokens,
+          thoughtsTokens: this.liveThoughtsTokens,
+          outputTokens: this.liveOutputTokens,
+          sigBytes: this.liveSigBytes,
+          sigPreview: this.liveSigPreview,
+          ttfbMs: this.liveTtfbMs,
+          lastDeltaMs: this.liveLastDeltaMs,
+          tokPerSec: this.currentTokPerSec,
+          overchargeLevel: ocLevel,
+          zoomRatio: this.core3D.getZoomRatio()
+        },
+        podSnap
+      );
       this.core3D.setOrbitalBrake(magneticBrake);
+      this.core3D.setPodReadingLock(podSnap.readingLocked);
 
       const lockedBrakeNode = this.visorFx.getLockedBrakeNodeId() ?? 'NONE';
       const kineticActive = String(kineticText.getActiveCount());
