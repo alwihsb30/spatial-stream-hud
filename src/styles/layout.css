@@ -525,11 +525,12 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   transform: perspective(1200px) rotateY(-8deg) scale(0.88) translate3d(24px, 0, 0);
   transform-origin: center center;
   transition:
-    opacity 0.22s var(--ease-expo),
-    transform 0.28s var(--ease-expo),
-    height 340ms var(--ease-snap),
-    border-color 0.22s ease,
-    visibility 0.22s linear;
+    height 310ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.22s ease;
+}
+
+.orbital-inspector-pod.is-height-snap {
+  transition: border-color 0.22s ease !important;
 }
 
 .orbital-inspector-pod[data-zone='right-upper'],
@@ -565,28 +566,8 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   transform: perspective(1200px) rotateY(4deg) scale(1) translate3d(0, 0, 0);
 }
 
-.orbital-inspector-pod.is-open.is-side-exit {
-  opacity: 0;
-  pointer-events: none;
-  transform: perspective(1200px) rotateY(-8deg) scale(0.92) translate3d(28px, 0, 0);
-  transition:
-    opacity 0.13s ease-in,
-    transform 0.13s ease-in;
-}
-
-.orbital-inspector-pod[data-dock='left'].is-open.is-side-exit {
-  transform: perspective(1200px) rotateY(8deg) scale(0.92) translate3d(-28px, 0, 0);
-}
-
-.orbital-inspector-pod.is-side-reposition {
-  transition: none !important;
-  opacity: 0 !important;
+.orbital-inspector-pod.is-shell-exiting {
   pointer-events: none !important;
-  transform: perspective(1200px) rotateY(-8deg) scale(0.92) translate3d(24px, 0, 0) !important;
-}
-
-.orbital-inspector-pod[data-dock='left'].is-side-reposition {
-  transform: perspective(1200px) rotateY(8deg) scale(0.92) translate3d(-24px, 0, 0) !important;
 }
 
 body.has-drawer-open .orbital-inspector-pod[data-dock='right'].is-open {
@@ -613,6 +594,21 @@ body.shock-pulse .orbital-inspector-pod::after {
   transition: opacity 0.04s linear;
 }
 
+@keyframes holoBracketLockPulse {
+  0% {
+    opacity: 0.72;
+    transform: scale3d(1, 1, 1);
+  }
+  42% {
+    opacity: 1;
+    transform: scale3d(1.25, 1.25, 1);
+  }
+  100% {
+    opacity: 0.94;
+    transform: scale3d(1, 1, 1);
+  }
+}
+
 .holo-bracket {
   position: absolute;
   width: 11px;
@@ -620,6 +616,11 @@ body.shock-pulse .orbital-inspector-pod::after {
   border-color: var(--accent-primary);
   border-style: solid;
   pointer-events: none;
+  will-change: transform, opacity;
+}
+
+.orbital-inspector-pod.is-bracket-pulse .holo-bracket {
+  animation: holoBracketLockPulse 230ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .holo-bracket--tl {

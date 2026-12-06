@@ -269,7 +269,7 @@ class AegisApp {
 
         if (target !== 'IDLE' && target !== 'CORE_SPEAK') {
           const activeZone: PodZone = zone ?? 'right-upper';
-          this.core3D.triggerEnergyShockwaveRing(0.52, false, 0.72);
+          this.core3D.triggerEnergyShockwaveRing(0.48, false, 0.54);
           this.core3D.triggerCameraSnapFx(ndc.x, ndc.y, 0.36, 4.5, 165);
           audioEngine.playCameraSnap(panX, 1.05, false);
 
@@ -327,13 +327,8 @@ class AegisApp {
         if (nodeId) {
           this.visorFx.setAutoBloomNode(null);
           this.core3D.setManualPodFocus(nodeId, dockSide, zone);
-          const ndc = this.core3D.getNodeWorldNdc(nodeId);
-          this.core3D.triggerEnergyShockwaveRing(0.46, false, 0.68);
-          this.core3D.triggerCameraSnapFx(ndc.x, ndc.y, 0.34, 4.2, 160);
-          audioEngine.playCameraSnap(this.visorFx.getNodePanX(nodeId), 0.95, false);
         } else {
           this.core3D.resetCameraToDefault();
-          audioEngine.playCameraSnap(0, 0.8, true);
         }
         this.syncPodTelemetryUI();
       }
@@ -407,6 +402,12 @@ class AegisApp {
         }
         this.core3D.setProjectionActive(Boolean(openNodeId));
       },
+      onPodTetherSync: (event, nodeId, glideOffsetPx) => {
+        this.visorFx.syncTetherChoreography(event, nodeId, glideOffsetPx);
+      },
+      onPodGlideOffset: (offsetPx) => {
+        this.visorFx.setPodGlideOffset(offsetPx);
+      },
       onTurnProjected: (turn) => {
         this.syncTelemetryFromTurn(turn);
       },
@@ -419,7 +420,7 @@ class AegisApp {
         });
         this.visorFx.spawnOrbitalPulse('COGNITION', 'CORE', 'cognition');
         this.core3D.launchSignalPulse('COGNITION', 'CORE', 'cognition');
-        this.core3D.triggerEnergyShockwaveRing(0.42, false, 0.65);
+        this.core3D.triggerEnergyShockwaveRing(0.40, false, 0.54);
         if (!this.activeThoughtAccum.trim()) {
           this.director.enqueueSatellite(
             'COGNITION',
@@ -700,6 +701,10 @@ class AegisApp {
     kineticText.morphLabel(this.stateLabel, next);
     document.body.dataset.visorState = next;
     this.core3D.setState(next);
+
+    if (next === 'UPLINK_INIT') {
+      this.clearStickyCommandStatusError();
+    }
 
     if (next === 'STANDBY' || next === 'FAULT_RECOVERY' || next === 'VAULT_LOCKED') {
       this.exitUplinkInit(false);
@@ -1040,7 +1045,10 @@ class AegisApp {
             this.core3D.setOverchargeTarget(1);
           }
         }, 250);
-      } else if (target?.closest('[data-tactile]')) {
+      } else if (
+        target?.closest('[data-tactile]') &&
+        !target.closest('.orbital-node, .orbital-quick-btn, [data-pod-switch], #btn-close-orbital-pod')
+      ) {
         this.core3D.triggerShockwave(e.clientX, e.clientY);
         this.tactileHud.triggerShockwave(e.clientX, e.clientY);
       }
@@ -1307,10 +1315,14 @@ class AegisApp {
       }
     });
 
+    this.commandInput.addEventListener('focus', () => {
+      if (!audioEngine.isVoiceActive()) {
+        this.clearStickyCommandStatusError();
+      }
+    });
+
     this.commandInput.addEventListener('input', (e) => {
-      this.hideVoiceToast();
-      this.cmdStatusLeft.classList.remove('is-error');
-      micBtn.classList.remove('is-voice-error');
+      this.clearStickyCommandStatusError();
       if (this.suppressLineBreak) {
         this.suppressLineBreak = false;
         if (this.commandInput.value === '\n') {
@@ -2199,14 +2211,27 @@ class AegisApp {
     this.voiceToast.hidden = true;
   }
 
+  private clearStickyCommandStatusError(): void {
+    this.hideVoiceToast();
+    const txt = (this.cmdStatusLeft.textContent || '').trim();
+    const hadError =
+      this.cmdStatusLeft.classList.contains('is-error') || txt.startsWith('VOICE ERR //');
+    const isStaleVoiceText = !audioEngine.isVoiceActive() && txt.startsWith('VOICE //');
+    this.cmdStatusLeft.classList.remove('is-error');
+    document.getElementById('btn-voice-in')?.classList.remove('is-voice-error');
+    if (hadError || isStaleVoiceText) {
+      this.cmdStatusLeft.textContent = this.demoActive
+        ? `DEMO // ${DEMO_DIRECTIVE}`
+        : DEFAULT_CMD_STATUS_HINT;
+    }
+  }
+
   private async handleTransmit(): Promise<void> {
     if (this.activeRequestId) return;
     if (audioEngine.isVoiceActive()) {
       audioEngine.stopVoiceInput({ reason: 'manual' });
     }
-    this.hideVoiceToast();
-    this.cmdStatusLeft.classList.remove('is-error');
-    document.getElementById('btn-voice-in')?.classList.remove('is-voice-error');
+    this.clearStickyCommandStatusError();
 
     const rawText = this.commandInput.value.trim();
     const hasPayload = Boolean(rawText || this.stagedMedia.length > 0);
@@ -2654,15 +2679,43 @@ class AegisApp {
         );
         this.activeRequestId = null;
         this.activeLiveTurn = null;
+        this.readout.markAmbientRailStreamComplete();
 
         if (finalMetrics.totalTokens > 0 && !this.speechGateOpen) {
+          const kernelCfg = this.wings.getKernelValues();
+          const liveTelemetryPayload = {
+            status: finalMetrics.status,
+            modelVersion: finalMetrics.modelVersion || this.liveModelVersion,
+            usageMetadata: {
+              promptTokenCount: finalMetrics.promptTokens,
+              thoughtsTokenCount: finalMetrics.thoughtsTokens,
+              candidatesTokenCount: finalMetrics.outputTokens,
+              totalTokenCount: finalMetrics.totalTokens
+            },
+            streamTiming: {
+              ttfbMs: finalMetrics.ttfbMs,
+              streamDurationMs: finalMetrics.durationMs,
+              lastChunkDeltaMs: this.liveLastDeltaMs,
+              measuredThroughputTokSec: Number(finalMetrics.tokPerSec.toFixed(1))
+            },
+            pipeline: {
+              thinkingProtocol:
+                kernelCfg.thinkingMode === 'LEVEL'
+                  ? `LVL:${kernelCfg.thinkingLevel}`
+                  : `BDG:${kernelCfg.thinkingBudget}`,
+              agentToolCalls: this.readout.getActiveTurnAgentSteps().length,
+              stagedArtifacts: this.readout.getActiveTurnArtifacts().length,
+              thoughtSignatureBytes: this.liveSigBytes,
+              drainGate:
+                this.director.getGearState() === 'STATE_B'
+                  ? 'STATE_B_OVERDRIVE_2.35X'
+                  : 'STATE_A_1.0X',
+              finishReason: finalMetrics.finishReason
+            }
+          };
           this.director.enqueueSatellite(
             'TELEMETRY',
-            [
-              `HTTP ${finalMetrics.status} // USAGE_LOCK (${finalMetrics.modelVersion || this.liveModelVersion})`,
-              `TOKENS: IN=${finalMetrics.promptTokens} | COG=${finalMetrics.thoughtsTokens} | OUT=${finalMetrics.outputTokens} | TOT=${finalMetrics.totalTokens}`,
-              `TTFB=${finalMetrics.ttfbMs}ms · DUR=${finalMetrics.durationMs}ms · FIN=${finalMetrics.finishReason}`
-            ].join('\n'),
+            `// RX // FINAL SSE usageMetadata & STREAM TIMING LOCK\n${JSON.stringify(liveTelemetryPayload, null, 2)}`,
             () => {
               this.visorFx.spawnOrbitalPulse('CORE', 'TELEMETRY', 'accent');
             },
@@ -2924,12 +2977,20 @@ class AegisApp {
           this.visorFx.spawnOrbitalPulse('AGENT_OPS', 'TELEMETRY', 'accent');
           this.core3D.launchSignalPulse('AGENT_OPS', 'TELEMETRY', 'accent');
           const diag = this.core3D.getDiagnostics();
-          const sysRaw = JSON.stringify({
-            http: this.liveHttpStatus,
-            ttfbMs: this.liveTtfbMs,
-            tok: { in: this.livePromptTokens, cog: this.liveThoughtsTokens, out: this.liveOutputTokens },
-            gl: { exp: diag.exposure, thr: diag.bloomThreshold }
-          });
+          const sysRaw = JSON.stringify(
+            {
+              http: this.liveHttpStatus,
+              ttfbMs: this.liveTtfbMs,
+              tok: {
+                in: this.livePromptTokens,
+                cog: this.liveThoughtsTokens,
+                out: this.liveOutputTokens
+              },
+              gl: { exp: diag.exposure, thr: diag.bloomThreshold }
+            },
+            null,
+            2
+          );
           this.director.enqueueSatellite(
             'TELEMETRY',
             `WIRE_DIAG // ${this.liveModelVersion}\n${sysRaw}`,
@@ -3134,7 +3195,7 @@ class AegisApp {
     this.stopDemo({ returnDirector: false });
     this.readout.closePod();
     this.wings.clearWiretap();
-    this.cmdStatusLeft.classList.remove('is-error');
+    this.clearStickyCommandStatusError();
     this.resetTurnAndSatelliteFaults();
     this.readout.enterDemoSandbox();
     if (this.state === 'FAULT_RECOVERY') {
@@ -3664,7 +3725,7 @@ class AegisApp {
       { select: true }
     );
     if (!(await this.waitDemoPaneDrain(runId, turnGen, 'ARTIFACT_BAY', 4200))) return;
-    if (!(await this.sleepDemo(420, runId))) return;
+    if (!(await this.sleepDemo(1080, runId))) return;
 
     // ACT 5A — 04 // MEMORY_VAULT (isolated sandbox recap + reading pause)
     this.switchDemoPod('MEMORY', 'left-lower', 'ARTIFACT_BAY', 'accent');
@@ -3763,6 +3824,7 @@ class AegisApp {
       11
     );
     pushPacket(finalPkt);
+    this.readout.markAmbientRailStreamComplete();
 
     this.readout.beginTelemetryJsonStream(
       `// RX#${String(finalPkt.id).padStart(2, '0')} FINAL SSE usageMetadata LOCK\n`
@@ -3776,6 +3838,10 @@ class AegisApp {
 
     this.readout.finishTelemetryJsonStream();
     if (!(await this.waitDemoPaneDrain(runId, turnGen, 'TELEMETRY', 3000))) return;
+    const railDrainStart = performance.now();
+    while (!this.readout.isAmbientRailDrained() && performance.now() - railDrainStart < 650) {
+      if (!(await this.sleepDemo(40, runId))) return;
+    }
     if (!(await this.sleepDemo(280, runId))) return;
 
     // ACT 6 — CORE_SPEAK (English TTS + Core Pulse Word Sync)

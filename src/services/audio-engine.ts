@@ -280,6 +280,7 @@ class AudioEngine {
   private lastDataBusPerf = 0;
   private lastStageBusPerf = 0;
   private dataBusStepIdx = 0;
+  private nextDataTickJitterMs = 0;
 
   constructor() {
     this.initVoiceCatalog();
@@ -762,9 +763,10 @@ class AudioEngine {
       this.lastStageBusPerf = nowPerf;
       this.lastDataBusPerf = nowPerf;
     } else {
-      const minIntervalMs = stateB ? 72 : 96;
+      const minIntervalMs = (stateB ? 72 : 96) + this.nextDataTickJitterMs;
       if (nowPerf - this.lastDataBusPerf < minIntervalMs) return;
       this.lastDataBusPerf = nowPerf;
+      this.nextDataTickJitterMs = Math.round((Math.random() * 2 - 1) * 8);
     }
 
     this.dataBusImpulse = Math.min(1, this.dataBusImpulse + (variant === 'stage' ? 0.35 : 0.16));
@@ -772,6 +774,8 @@ class AudioEngine {
     if (!this.canPlaySfx() || !this.ctx || !this.preCompressorBus) return;
     const now = this.ctx.currentTime;
     const driftedPan = Math.max(-0.8, Math.min(0.8, panX + (Math.random() - 0.5) * 0.16));
+    const pitchJitter = 1 + (Math.random() * 2 - 1) * 0.05;
+    const sweepJitter = 1 + (Math.random() * 2 - 1) * 0.015;
 
     const fireMainframePulse = (
       timeOffset: number,
@@ -824,21 +828,24 @@ class AudioEngine {
     };
 
     if (variant === 'stage') {
-      const gearMult = stateB ? 1.25 : 1.0;
-      fireMainframePulse(0.0, 220 * gearMult, 330 * gearMult, 0.055, 0.062);
-      fireMainframePulse(0.036, 330 * gearMult, 493.88 * gearMult, 0.058, 0.070);
-      fireMainframePulse(0.072, 440 * gearMult, 659.25 * gearMult, 0.075, 0.074);
+      const gearMult = (stateB ? 1.25 : 1.0) * pitchJitter;
+      fireMainframePulse(0.0, 220 * gearMult, 330 * gearMult * sweepJitter, 0.055, 0.048);
+      fireMainframePulse(0.036, 330 * gearMult, 493.88 * gearMult * sweepJitter, 0.058, 0.054);
+      fireMainframePulse(0.072, 440 * gearMult, 659.25 * gearMult * sweepJitter, 0.075, 0.057);
       return;
     }
 
-    this.dataBusStepIdx = (this.dataBusStepIdx + 1) % MAINFRAME_BUS_FREQS.length;
-    const nextIdx = (this.dataBusStepIdx + (variant === 'telemetry' ? 3 : 2)) % MAINFRAME_BUS_FREQS.length;
+    this.dataBusStepIdx =
+      (this.dataBusStepIdx + (Math.random() < 0.28 ? 2 : 1)) % MAINFRAME_BUS_FREQS.length;
+    const nextIdx =
+      (this.dataBusStepIdx + (variant === 'telemetry' ? 3 : 2)) % MAINFRAME_BUS_FREQS.length;
     const gearScale = (stateB ? 1.26 : 1.0) * (variant === 'telemetry' ? 1.12 : 0.94);
 
-    const f0 = MAINFRAME_BUS_FREQS[this.dataBusStepIdx] * gearScale;
-    const f1 = MAINFRAME_BUS_FREQS[nextIdx] * gearScale;
+    const f0 = MAINFRAME_BUS_FREQS[this.dataBusStepIdx] * gearScale * pitchJitter;
+    const f1 = MAINFRAME_BUS_FREQS[nextIdx] * gearScale * pitchJitter * sweepJitter;
     const dur = stateB ? 0.034 : 0.044;
-    const peak = stateB ? 0.046 : 0.036;
+    const basePeak = stateB ? 0.035 : 0.0275;
+    const peak = basePeak * (0.94 + Math.random() * 0.12);
 
     fireMainframePulse(0, f0, f1, dur, peak);
   }

@@ -48,6 +48,7 @@ interface PendingTransit {
 
 const STATE_A_POST_HOLD_SEC = 0.38;
 const STATE_B_POST_HOLD_SEC = 0.18;
+const ARTIFACT_POST_HOLD_SEC = 1.12;
 const ACTIVE_PHASE_MIN_DWELL_SEC = 3.0;
 const STATE_B_MULTIPLIER = 2.35;
 const STATE_A_TRANSIT_LEAD_SEC = 0.14;
@@ -185,9 +186,17 @@ export class CinematicDirector {
     this.recomputeGear();
   }
 
+  private resolveNodeZone(nodeId: OrbitalNodeId, requested?: PodZone): PodZone {
+    if (nodeId === 'TELEMETRY') return 'right-upper';
+    if (nodeId === 'ARTIFACT_BAY') {
+      return requested && requested.startsWith('right') ? requested : 'right-lower';
+    }
+    return requested ?? this.pickNextSafeZone();
+  }
+
   public promoteImmediateSatellite(nodeId: OrbitalNodeId, zone: PodZone = 'left-upper'): void {
     if (this.manualOverride || this.manualFocusNode) return;
-    const resolvedZone: PodZone = nodeId === 'TELEMETRY' ? 'right-upper' : zone;
+    const resolvedZone = this.resolveNodeZone(nodeId, zone);
     this.pendingTransit = null;
     this.satelliteQueue = this.satelliteQueue.filter((item) => item.nodeId !== nodeId);
     this.currentTarget = nodeId;
@@ -430,10 +439,11 @@ export class CinematicDirector {
     dockSide: 'left' | 'right',
     zone?: PodZone
   ): void {
-    if (nodeId === 'TELEMETRY') {
-      dockSide = 'right';
-      zone = 'right-upper';
-    }
+    const resolvedZone = this.resolveNodeZone(
+      nodeId,
+      zone ?? (dockSide === 'left' ? 'left-upper' : 'right-upper')
+    );
+    const resolvedDockSide: 'left' | 'right' = resolvedZone.startsWith('left') ? 'left' : 'right';
     const transitCbs =
       this.pendingTransit?.target === 'CORE_SPEAK' && this.pendingTransit.coreSpeakCbs
         ? this.pendingTransit.coreSpeakCbs
@@ -447,12 +457,13 @@ export class CinematicDirector {
     this.manualOrbitOrWheelUsed = false;
     this.manualFocusNode = nodeId;
     this.currentTarget = nodeId;
-    this.currentZone = zone ?? (dockSide === 'left' ? 'left-upper' : 'right-upper');
-    this.lastSide = dockSide;
+    this.currentZone = resolvedZone;
+    this.lastSide = resolvedDockSide;
+    this.lastBand = resolvedZone.endsWith('upper') ? 'upper' : 'lower';
     this.dwellElapsedSec = 0;
     this.postTextHoldElapsedSec = 0;
     this.recomputeGear();
-    this.callbacks.onManualSatelliteFocus(nodeId, dockSide, this.currentZone);
+    this.callbacks.onManualSatelliteFocus(nodeId, resolvedDockSide, this.currentZone);
     for (const cb of cbs) {
       cb();
     }
@@ -589,7 +600,12 @@ export class CinematicDirector {
         this.answerStaged && this.satelliteQueue.length > 0
           ? ACTIVE_PHASE_MIN_DWELL_SEC
           : clampedMinDwell;
-      const reqPostHold = this.answerStaged ? STATE_B_POST_HOLD_SEC : STATE_A_POST_HOLD_SEC;
+      const reqPostHold =
+        this.currentTarget === 'ARTIFACT_BAY'
+          ? ARTIFACT_POST_HOLD_SEC
+          : this.answerStaged
+            ? STATE_B_POST_HOLD_SEC
+            : STATE_A_POST_HOLD_SEC;
       const textDone = this.callbacks.isTargetTextDone(this.currentTarget as OrbitalNodeId);
       if (
         !textDone ||
@@ -602,12 +618,9 @@ export class CinematicDirector {
 
     if (this.satelliteQueue.length > 0) {
       const next = this.satelliteQueue.shift()!;
-      const nextZone =
-        next.nodeId === 'TELEMETRY' ? 'right-upper' : this.pickNextSafeZone();
-      if (next.nodeId === 'TELEMETRY') {
-        this.lastSide = 'right';
-        this.lastBand = 'upper';
-      }
+      const nextZone = this.resolveNodeZone(next.nodeId);
+      this.lastSide = nextZone.startsWith('left') ? 'left' : 'right';
+      this.lastBand = nextZone.endsWith('upper') ? 'upper' : 'lower';
       this.callbacks.onSignalDispatch?.(this.currentTarget, next.nodeId);
       this.pendingTransit = {
         target: next.nodeId,
