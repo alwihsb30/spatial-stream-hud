@@ -99,12 +99,29 @@ export interface CoreProjectionSnapshot {
   coreDepthScale: number;
   coreRotX: number;
   coreRotY: number;
+  dockTargetActive: boolean;
+  dockTargetX: number;
+  dockTargetY: number;
+  dockTargetInFrontArc: boolean;
   callouts: ProjectedCallout[];
 }
 
-const EQUATORIAL_RIG_TILT_X = 0.24;
+const EQUATORIAL_RIG_TILT_X = 0.34;
 const EQUATORIAL_RIG_TILT_Z = -0.075;
 const ORBITAL_SLOT_STEP = (Math.PI * 2) / 5;
+const FRONT_ARC_MIN_ALPHA = -0.38;
+const FRONT_ARC_MAX_ALPHA = 0.82;
+const DOCK_CRUISE_AMP = 0.11;
+const DOCK_PRESERVE_MIN_ALPHA = -0.27;
+const DOCK_PRESERVE_MAX_ALPHA = 0.71;
+
+const NODE_DOCK_ALPHA: Record<OrbitalNodeId, number> = {
+  TELEMETRY: -0.26,
+  COGNITION: -0.22,
+  AGENT_OPS: 0.22,
+  MEMORY: 0.64,
+  ARTIFACT_BAY: 0.69
+};
 
 interface OrbitalDef {
   id: OrbitalNodeId;
@@ -629,10 +646,17 @@ export class NeuralCoreScene {
   // Unified Shared Equatorial Rig State
   private equatorialAzimuth = 0;
   private equatorialAzimuthVel = { value: 0.2 };
-  private dockTarget: { nodeId: OrbitalNodeId; side: 'left' | 'right'; zone?: PodZone } | null = null;
-  private dockCruisePhase = -0.55;
-  private podReadingLocked = false;
-  private currentReadingLockBlend = 0;
+  private dockTarget: {
+    nodeId: OrbitalNodeId;
+    side: 'left' | 'right';
+    zone?: PodZone;
+    dockAlpha: number;
+  } | null = null;
+  private dockCruisePhase = 0;
+  private podHovered = false;
+  private podInteractionPaused = false;
+  private currentPodHoverBlend = 0;
+  private currentPodPauseBlend = 0;
 
   private orbitalBeacons: OrbitalBeacon[] = [];
   private sigSeedOffsets = [0, 0, 0];
@@ -1434,19 +1458,73 @@ export class NeuralCoreScene {
     return sign * Math.min(3.2, Math.max(1.15, halfW * ndcMag));
   }
 
+  public setPodMotionState(hovered: boolean, interactionPaused: boolean): void {
+    this.podHovered = hovered;
+    this.podInteractionPaused = interactionPaused;
+  }
+
   public setPodReadingLock(locked: boolean): void {
-    this.podReadingLocked = locked;
+    this.podInteractionPaused = locked;
+  }
+
+  private getBeaconLiveAlpha(
+    beacon: OrbitalBeacon,
+    side: 'left' | 'right'
+  ): { liveAlpha: number; behindCore: boolean } {
+    const liveLocalTheta = this.equatorialAzimuth + beacon.def.slotAngle;
+    const yawRef = this.orbitYaw - this.coreGroup.position.x * 0.16;
+    const liveWorldTheta = liveLocalTheta - yawRef;
+    const liveAlpha =
+      side === 'right'
+        ? this.shortestAngleDelta(0, liveWorldTheta)
+        : this.shortestAngleDelta(liveWorldTheta, Math.PI);
+    const behindCore =
+      Math.sin(liveWorldTheta) < -0.45 &&
+      Math.abs(Math.cos(liveWorldTheta)) * beacon.def.radius < 1.38;
+    return { liveAlpha, behindCore };
+  }
+
+  public syncActiveDockStageOffset(): void {
+    if (!this.dockTarget) return;
+    this.targetCoreX = this.computeOppositeEdgeOffsetX(this.dockTarget.side, 0.24);
+    this.targetCoreY = 0.10;
   }
 
   private setBeaconDockTarget(
     nodeId: OrbitalNodeId,
     side: 'left' | 'right',
-    zone?: PodZone
+    zone?: PodZone,
+    preserveInArc = false
   ): void {
-    if (this.dockTarget?.nodeId !== nodeId) {
-      this.dockCruisePhase = -0.55;
+    const beacon = this.orbitalBeacons.find((b) => b.def.id === nodeId);
+
+    if (preserveInArc && beacon) {
+      const { liveAlpha, behindCore } = this.getBeaconLiveAlpha(beacon, side);
+      if (!behindCore && liveAlpha >= FRONT_ARC_MIN_ALPHA && liveAlpha <= FRONT_ARC_MAX_ALPHA) {
+        if (this.dockTarget?.nodeId === nodeId && this.dockTarget?.side === side) {
+          this.dockTarget.zone = zone;
+          this.syncActiveDockStageOffset();
+          return;
+        }
+        const dockAlpha = THREE.MathUtils.clamp(
+          liveAlpha,
+          DOCK_PRESERVE_MIN_ALPHA,
+          DOCK_PRESERVE_MAX_ALPHA
+        );
+        const ratio = THREE.MathUtils.clamp((liveAlpha - dockAlpha) / DOCK_CRUISE_AMP, -1, 1);
+        this.dockCruisePhase = Math.asin(ratio);
+        this.dockTarget = { nodeId, side, zone, dockAlpha };
+        this.syncActiveDockStageOffset();
+        return;
+      }
     }
-    this.dockTarget = { nodeId, side, zone };
+
+    const dockAlpha = NODE_DOCK_ALPHA[nodeId];
+    if (this.dockTarget?.nodeId !== nodeId || this.dockTarget?.side !== side) {
+      this.dockCruisePhase = 0;
+    }
+    this.dockTarget = { nodeId, side, zone, dockAlpha };
+    this.syncActiveDockStageOffset();
   }
 
   private clearBeaconDockTarget(): void {
@@ -1468,10 +1546,7 @@ export class NeuralCoreScene {
       if (target !== 'CORE_SPEAK' && target !== 'IDLE' && podZone) {
         const podOnLeft = podZone.startsWith('left');
         const side: 'left' | 'right' = podOnLeft ? 'left' : 'right';
-        this.setBeaconDockTarget(target, side, podZone);
-        const podUpper = podZone.endsWith('upper');
-        this.targetCoreX = this.computeOppositeEdgeOffsetX(side, 0.24);
-        this.targetCoreY = podUpper ? 0.04 : 0.16;
+        this.setBeaconDockTarget(target, side, podZone, false);
       } else {
         this.clearBeaconDockTarget();
         this.targetCoreX = 0;
@@ -1540,14 +1615,14 @@ export class NeuralCoreScene {
   public setManualPodFocus(
     nodeId: OrbitalNodeId,
     dockSide: 'left' | 'right',
-    zone?: PodZone
+    zone?: PodZone,
+    preserveInArc = true
   ): void {
     this.manualPodFocus = { nodeId, dockSide, zone };
-    this.setBeaconDockTarget(nodeId, dockSide, zone);
     this.directorActive = false;
     this.directorTarget = 'IDLE';
-    this.targetCoreX = this.computeOppositeEdgeOffsetX(dockSide, 0.24);
-    this.targetCoreY = zone ? (zone.endsWith('upper') ? 0.04 : 0.16) : 0.08;
+    this.setBeaconDockTarget(nodeId, dockSide, zone, preserveInArc);
+    this.syncActiveDockStageOffset();
   }
 
   public resetCameraToDefault(): void {
@@ -1840,6 +1915,48 @@ export class NeuralCoreScene {
       };
     });
 
+    let dockTargetActive = false;
+    let dockTargetX = coreX;
+    let dockTargetY = coreY;
+    let dockTargetInFrontArc = false;
+
+    if (this.dockTarget) {
+      const dockedBeacon = this.orbitalBeacons.find((b) => b.def.id === this.dockTarget!.nodeId);
+      const dockedCallout = callouts.find((c) => c.id === this.dockTarget!.nodeId);
+      if (dockedBeacon) {
+        const currentAlpha =
+          this.dockTarget.dockAlpha + Math.sin(this.dockCruisePhase) * DOCK_CRUISE_AMP;
+        const desiredWorldTheta =
+          this.dockTarget.side === 'right' ? currentAlpha : Math.PI - currentAlpha;
+        const yawComp = this.orbitYaw - this.coreGroup.position.x * 0.16;
+        const desiredSatTheta = desiredWorldTheta + yawComp;
+        this.tempVecA
+          .set(
+            Math.cos(desiredSatTheta) * dockedBeacon.def.radius,
+            0,
+            Math.sin(desiredSatTheta) * dockedBeacon.def.radius
+          )
+          .applyQuaternion(dockedBeacon.orbitQuat)
+          .applyMatrix4(this.coreGroup.matrixWorld)
+          .project(this.camera);
+        dockTargetActive = true;
+        dockTargetX = (this.tempVecA.x * 0.5 + 0.5) * width;
+        dockTargetY = (-this.tempVecA.y * 0.5 + 0.5) * height;
+
+        const { liveAlpha } = this.getBeaconLiveAlpha(dockedBeacon, this.dockTarget.side);
+        dockTargetInFrontArc = Boolean(
+          dockedCallout &&
+            !dockedCallout.behind &&
+            !dockedCallout.behindCore &&
+            liveAlpha >= FRONT_ARC_MIN_ALPHA - 0.04 &&
+            liveAlpha <= FRONT_ARC_MAX_ALPHA + 0.04 &&
+            (this.dockTarget.side === 'right'
+              ? dockedCallout.x > coreX + 14
+              : dockedCallout.x < coreX - 14)
+        );
+      }
+    }
+
     return {
       coreX,
       coreY,
@@ -1848,6 +1965,10 @@ export class NeuralCoreScene {
       coreDepthScale,
       coreRotX: this.coreGroup.rotation.x,
       coreRotY: this.coreGroup.rotation.y,
+      dockTargetActive,
+      dockTargetX,
+      dockTargetY,
+      dockTargetInFrontArc,
       callouts
     };
   }
@@ -1947,10 +2068,15 @@ export class NeuralCoreScene {
     this.currentMoodTurbulence += (this.targetMoodTurbulence - this.currentMoodTurbulence) * colorRate;
     this.currentMoodSpinFactor += (this.targetMoodSpinFactor - this.currentMoodSpinFactor) * colorRate;
     this.currentOrbitalBrake += (this.targetOrbitalBrake - this.currentOrbitalBrake) * lerpRate;
-    this.currentReadingLockBlend +=
-      ((this.podReadingLocked ? 1 : 0) - this.currentReadingLockBlend) *
-      (1 - Math.exp(-16.5 * clampedDt));
-    const parallaxGate = 1 - this.currentReadingLockBlend;
+    this.currentPodHoverBlend +=
+      ((this.podHovered ? 1 : 0) - this.currentPodHoverBlend) * (1 - Math.exp(-10 * clampedDt));
+    const pauseRate = this.podInteractionPaused
+      ? 1 - Math.exp(-14 * clampedDt)
+      : 1 - Math.exp(-6.5 * clampedDt);
+    this.currentPodPauseBlend +=
+      ((this.podInteractionPaused ? 1 : 0) - this.currentPodPauseBlend) * pauseRate;
+    const parallaxGate =
+      (1 - 0.55 * this.currentPodHoverBlend) * (1 - this.currentPodPauseBlend);
     const effectivePtrX = this.smoothPointerNDC.x * parallaxGate;
     const effectivePtrY = this.smoothPointerNDC.y * parallaxGate;
 
@@ -1971,16 +2097,22 @@ export class NeuralCoreScene {
       : null;
 
     if (this.dockTarget && dockedBeacon) {
-      const cruiseRate = 0.28 * (1 - this.currentReadingLockBlend) * this.currentOrbitalBrake;
+      const hoverSpeedMult = 1 - 0.55 * this.currentPodHoverBlend;
+      const pauseSpeedMult = 1 - this.currentPodPauseBlend;
+      const cruiseRate = 0.42 * hoverSpeedMult * pauseSpeedMult * this.currentOrbitalBrake;
       this.dockCruisePhase += clampedDt * cruiseRate;
-      const cruiseArcOffset = Math.sin(this.dockCruisePhase) * 0.17;
-      const baseDockTheta = this.dockTarget.side === 'right' ? 0.72 : Math.PI - 0.72;
-      const yawComp = this.orbitYaw - this.targetCoreX * 0.16;
-      const desiredSatTheta = baseDockTheta + cruiseArcOffset + yawComp;
+      const currentAlpha =
+        this.dockTarget.dockAlpha + Math.sin(this.dockCruisePhase) * DOCK_CRUISE_AMP;
+      const desiredWorldTheta =
+        this.dockTarget.side === 'right' ? currentAlpha : Math.PI - currentAlpha;
+      const yawComp = this.orbitYaw - this.coreGroup.position.x * 0.16;
+      const desiredSatTheta = desiredWorldTheta + yawComp;
       const rawTargetAz = desiredSatTheta - dockedBeacon.def.slotAngle;
-      const continuousTargetAz =
-        this.equatorialAzimuth + this.shortestAngleDelta(this.equatorialAzimuth, rawTargetAz);
-      const rigSmoothTime = this.fastGearActive ? 0.16 : 0.205;
+      const angleErr = this.shortestAngleDelta(this.equatorialAzimuth, rawTargetAz);
+      const continuousTargetAz = this.equatorialAzimuth + angleErr;
+      const sweepBlend = THREE.MathUtils.clamp((Math.abs(angleErr) - 0.08) / 0.28, 0, 1);
+      const sweepTime = this.fastGearActive ? 0.24 : 0.31;
+      const rigSmoothTime = THREE.MathUtils.lerp(0.17, sweepTime, sweepBlend);
       this.equatorialAzimuth = smoothDampScalar(
         this.equatorialAzimuth,
         continuousTargetAz,
@@ -1988,6 +2120,9 @@ export class NeuralCoreScene {
         rigSmoothTime,
         clampedDt
       );
+      if (this.currentPodPauseBlend > 0.85 && Math.abs(angleErr) < 0.08) {
+        this.equatorialAzimuthVel.value *= Math.exp(-14 * clampedDt);
+      }
     } else {
       const freeSpeed =
         0.20 *
@@ -2053,14 +2188,13 @@ export class NeuralCoreScene {
           beacon.group.getWorldPosition(this.tempVecA);
           const relBeacon = this.tempVecB.copy(this.tempVecA).sub(this.coreGroup.position);
           const sideSign = (this.dockTarget?.side ?? (relBeacon.x >= 0 ? 'right' : 'left')) === 'right' ? 1 : -1;
-          const podUpper = this.dockTarget?.zone ? this.dockTarget.zone.endsWith('upper') : this.targetCoreY <= 0.10;
           desiredAzimuth =
             sideSign * 0.085 +
             THREE.MathUtils.clamp(relBeacon.x * 0.032, -0.055, 0.055) +
             effectivePtrX * 0.014;
           desiredElev =
-            (podUpper ? 0.045 : -0.025) +
-            THREE.MathUtils.clamp(relBeacon.y * 0.04, -0.045, 0.045) -
+            0.01 +
+            THREE.MathUtils.clamp(-relBeacon.y * 0.025, -0.025, 0.025) -
             effectivePtrY * 0.011;
           desiredRadius = (isCog > 0.3 ? 4.72 : 4.82) * zoomScale;
           this.desiredLookAt.set(
@@ -2081,16 +2215,13 @@ export class NeuralCoreScene {
         beacon.group.getWorldPosition(this.tempVecA);
         const relBeacon = this.tempVecB.copy(this.tempVecA).sub(this.coreGroup.position);
         const sideSign = this.manualPodFocus.dockSide === 'right' ? 1 : -1;
-        const podUpper = this.manualPodFocus.zone
-          ? this.manualPodFocus.zone.endsWith('upper')
-          : this.targetCoreY <= 0.10;
         desiredAzimuth =
           sideSign * 0.085 +
           THREE.MathUtils.clamp(relBeacon.x * 0.032, -0.055, 0.055) +
           effectivePtrX * 0.014;
         desiredElev =
-          (podUpper ? 0.045 : -0.025) +
-          THREE.MathUtils.clamp(relBeacon.y * 0.04, -0.045, 0.045) -
+          0.01 +
+          THREE.MathUtils.clamp(-relBeacon.y * 0.025, -0.025, 0.025) -
           effectivePtrY * 0.011;
         desiredRadius = (isCog > 0.3 ? 4.72 : 4.82) * zoomScale;
         this.desiredLookAt.set(

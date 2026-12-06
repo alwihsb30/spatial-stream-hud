@@ -544,6 +544,10 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   pointer-events: none !important;
 }
 
+.orbital-inspector-pod.is-sweeping {
+  pointer-events: none !important;
+}
+
 body.has-drawer-open .orbital-inspector-pod[data-dock='right'].is-open {
   opacity: 0.22;
   pointer-events: none;

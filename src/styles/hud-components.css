@@ -227,6 +227,12 @@
   z-index: 25;
 }
 
+.orbital-node-anchor.is-merged,
+.orbital-node-anchor.is-merged .orbital-node,
+.orbital-node-anchor.is-merged .orbital-quick-btn {
+  pointer-events: none !important;
+}
+
 .orbital-node {
   pointer-events: auto;
   width: 100%;

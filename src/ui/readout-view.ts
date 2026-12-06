@@ -63,7 +63,9 @@ export interface ReadoutCallbacks {
 export interface PodSpatialSnapshot {
   open: boolean;
   visible: boolean;
+  tetherActive: boolean;
   nodeId: OrbitalNodeId | null;
+  mergedNodeId: OrbitalNodeId | null;
   dockSide: 'left' | 'right';
   rect: {
     left: number;
@@ -75,6 +77,9 @@ export interface PodSpatialSnapshot {
   };
   tetherEdgeX: number;
   tetherEdgeY: number;
+  hovered: boolean;
+  hoverBlend: number;
+  interactionPaused: boolean;
   readingLocked: boolean;
   readingLockBlend: number;
   paneStreaming: boolean;
@@ -328,18 +333,22 @@ export class ReadoutView {
     | 'CLOSING' = 'CLOSED';
   private shellAnimElapsedSec = 0;
   private sweepWaitElapsedSec = 0;
+  private sweepMode: 'CROSS_SIDE' | 'FROM_STANDBY' = 'CROSS_SIDE';
+  private sweepStartedBehind = false;
   private shellCurrentAlpha = 0;
-  private podUnfoldScale = 0.88;
+  private podUnfoldScale = 0.58;
   private podCurrentTiltDeg = 0;
   private podSpringX = 0;
   private podSpringY = 84;
   private podVelX = { value: 0 };
   private podVelY = { value: 0 };
   private podSpringInitialized = false;
+  private sameSideGlideTimerSec = 0;
   private podPointerInside = false;
-  private podHasFocusInside = false;
-  private podScrollHoldSec = 0;
-  private readingLockBlend = 0;
+  private podPointerDragging = false;
+  private podInteractionHoldSec = 0;
+  private podHoverBlend = 0;
+  private interactionPauseBlend = 0;
   private bodyAnimState: 'IDLE' | 'FADE_OUT' | 'FADE_IN' = 'IDLE';
   private bodyAnimElapsedSec = 0;
   private bodyCurrentAlpha = 1;
@@ -662,7 +671,7 @@ export class ReadoutView {
     this.shellAnimState = 'OPEN_STEADY';
     this.shellCurrentAlpha = 1;
     this.podUnfoldScale = 1;
-    this.podEl.classList.remove('is-height-snap', 'is-shell-exiting');
+    this.podEl.classList.remove('is-height-snap', 'is-shell-exiting', 'is-sweeping');
     this.callbacks.onPodGlideOffset?.(0);
   }
 
@@ -710,6 +719,11 @@ export class ReadoutView {
     }
   }
 
+  private triggerPodInteractionHold(durationSec = 1.5): void {
+    if (!this.openNodeId && this.shellAnimState === 'CLOSED') return;
+    this.podInteractionHoldSec = Math.max(this.podInteractionHoldSec, durationSec);
+  }
+
   private bindEvents(): void {
     this.podEl.addEventListener(
       'pointerenter',
@@ -728,25 +742,72 @@ export class ReadoutView {
     this.podEl.addEventListener(
       'wheel',
       () => {
-        this.podScrollHoldSec = 0.55;
+        this.triggerPodInteractionHold(1.5);
       },
       { passive: true }
     );
     this.podEl.addEventListener(
       'pointerdown',
-      () => {
+      (e) => {
         this.podPointerInside = true;
-        this.podScrollHoldSec = Math.max(this.podScrollHoldSec, 0.35);
+        const target = e.target as HTMLElement | null;
+        if (!target?.closest('[data-pod-switch], #btn-close-orbital-pod')) {
+          this.podPointerDragging = true;
+          this.triggerPodInteractionHold(1.5);
+        }
       },
       { passive: true }
     );
-    this.podEl.addEventListener('focusin', () => {
-      this.podHasFocusInside = true;
-    });
-    this.podEl.addEventListener('focusout', (e) => {
-      const related = e.relatedTarget as Node | null;
-      if (!related || !this.podEl.contains(related)) {
-        this.podHasFocusInside = false;
+    window.addEventListener(
+      'pointermove',
+      () => {
+        if (this.podPointerDragging) {
+          this.triggerPodInteractionHold(1.5);
+        }
+      },
+      { passive: true }
+    );
+    window.addEventListener(
+      'pointerup',
+      () => {
+        if (this.podPointerDragging) {
+          this.podPointerDragging = false;
+          this.triggerPodInteractionHold(1.5);
+        }
+      },
+      { passive: true }
+    );
+    this.podEl.addEventListener(
+      'click',
+      (e) => {
+        const target = e.target as HTMLElement | null;
+        if (
+          target?.closest('button, select, input, a, .wiretap-row, .pod-turn-item, .artifact-tab') &&
+          !target.closest('[data-pod-switch], #btn-close-orbital-pod')
+        ) {
+          this.triggerPodInteractionHold(1.5);
+        }
+      },
+      { passive: true }
+    );
+    this.podEl.addEventListener(
+      'keydown',
+      () => {
+        this.triggerPodInteractionHold(1.5);
+      },
+      { passive: true }
+    );
+    this.podEl.addEventListener(
+      'input',
+      () => {
+        this.triggerPodInteractionHold(1.5);
+      },
+      { passive: true }
+    );
+    document.addEventListener('selectionchange', () => {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.anchorNode && this.podEl.contains(sel.anchorNode)) {
+        this.triggerPodInteractionHold(1.5);
       }
     });
 
@@ -1303,6 +1364,8 @@ export class ReadoutView {
     const curDock = (this.podEl.dataset.dock as 'left' | 'right' | undefined) ?? dockSide;
     const isDesktop = window.innerWidth > 820;
 
+    this.podInteractionHoldSec = 0;
+
     if (this.shellAnimState === 'CROSS_OUT' || this.shellAnimState === 'SWEEP_WAIT') {
       if (curDock !== dockSide && isDesktop) {
         this.openNodeId = nodeId;
@@ -1311,26 +1374,37 @@ export class ReadoutView {
         this.renderTimelineNodes();
         this.callbacks.onPodStateChange(nodeId, dockSide, zone, source);
         if (this.shellAnimState === 'SWEEP_WAIT') {
-          this.podEl.classList.add('is-height-snap');
+          this.podEl.classList.add('is-height-snap', 'is-sweeping');
           this.mountPodStageDomAndContent(nodeId, zone, dockSide, source);
           this.updatePodHeightDeterministically({ allowShrink: true, forceWhileTransit: true });
+          this.sweepMode = 'CROSS_SIDE';
+          this.sweepStartedBehind = true;
           this.sweepWaitElapsedSec = 0;
         } else {
           this.callbacks.onPodTetherSync?.('retract-only', nodeId);
         }
         return;
       }
-      this.podEl.classList.remove('is-shell-exiting');
       if (this.shellAnimState === 'SWEEP_WAIT') {
-        this.podEl.classList.add('is-height-snap');
+        this.openNodeId = nodeId;
+        this.activePodZone = zone;
+        this.pendingStageMount = { nodeId, zone, dockSide, source };
+        this.podEl.classList.add('is-height-snap', 'is-sweeping');
         this.mountPodStageDomAndContent(nodeId, zone, dockSide, source);
         this.updatePodHeightDeterministically({ allowShrink: true, forceWhileTransit: true });
-        this.pendingStageMount = null;
-        this.callbacks.onPodTetherSync?.('lock-now', nodeId, 0);
-        this.triggerBracketLockPulse();
+        this.callbacks.onPodStateChange(nodeId, dockSide, zone, source);
+        return;
       }
+      this.podEl.classList.remove('is-shell-exiting', 'is-sweeping');
+      this.mountPodStageDomAndContent(nodeId, zone, dockSide, source);
+      this.updatePodHeightDeterministically({ allowShrink: true, forceWhileTransit: true });
+      this.pendingStageMount = null;
+      this.callbacks.onPodStateChange(nodeId, dockSide, zone, source);
+      this.callbacks.onPodTetherSync?.('lock-now', nodeId, 0);
+      this.triggerBracketLockPulse();
       this.shellAnimState = 'ENTERING';
-      this.shellAnimElapsedSec = Math.max(0, this.shellCurrentAlpha * 0.22);
+      this.shellAnimElapsedSec = Math.max(0.035, this.shellCurrentAlpha * 0.26);
+      return;
     }
 
     const shellIsVisible =
@@ -1364,6 +1438,8 @@ export class ReadoutView {
       if (this.shellAnimState !== 'ENTERING') {
         this.settleShellToSteady();
       }
+      this.podEl.style.opacity = '1';
+      this.sameSideGlideTimerSec = 0.48;
       this.podHeightFloorForStage = 0;
       this.pendingStageMount = { nodeId, zone, dockSide, source };
       kineticText.setActivePhase('__POD_TRANSIT__');
@@ -1379,13 +1455,16 @@ export class ReadoutView {
       return;
     }
 
-    // Case B: Cross-Side Switch (160ms anchor fold-out -> wait equatorial rig sweep -> 220ms anchor unfold)
+    // Case B: Cross-Side Switch (Beat 1: 200ms pull-in -> Beat 2: visible sweep wait -> Beat 3: 260ms anchor unfold)
     if (shellIsVisible && curDock !== dockSide && isDesktop) {
       this.resetBodyAnimationImmediate();
+      this.sameSideGlideTimerSec = 0;
       this.lastClosingNodeId = this.displayedPaneId ?? this.openNodeId;
       this.openNodeId = nodeId;
       this.activePodZone = zone;
       this.pendingStageMount = { nodeId, zone, dockSide, source };
+      this.sweepMode = 'CROSS_SIDE';
+      this.sweepStartedBehind = true;
       kineticText.setActivePhase('__POD_TRANSIT__');
       document.querySelectorAll<HTMLButtonElement>('[data-pod-switch]').forEach((btn) => {
         btn.classList.toggle('is-active', btn.dataset.podSwitch === nodeId);
@@ -1395,7 +1474,7 @@ export class ReadoutView {
       this.callbacks.onPodTetherSync?.('retract-only', nodeId);
 
       this.podEl.classList.add('is-shell-exiting');
-      this.podEl.classList.remove('is-height-snap');
+      this.podEl.classList.remove('is-height-snap', 'is-sweeping');
       this.shellAnimState = 'CROSS_OUT';
       this.shellAnimElapsedSec = 0;
       this.sweepWaitElapsedSec = 0;
@@ -1404,29 +1483,33 @@ export class ReadoutView {
       return;
     }
 
-    // Case C: Opening from CLOSED or CLOSING (mount & snap height while hidden, then 220ms anchor-origin unfold)
+    // Case C: Opening from CLOSED or CLOSING (Beat 2 sweep if behind Core -> Beat 3 tether shoot + 260ms anchor-origin unfold)
     this.resetBodyAnimationImmediate();
     this.pendingStageMount = null;
     this.lastClosingNodeId = null;
     this.podHeightFloorForStage = 0;
     this.podSpringInitialized = false;
+    this.sameSideGlideTimerSec = 0;
     this.podEl.classList.remove('is-shell-exiting');
-    this.podEl.classList.add('is-height-snap', 'is-open');
+    this.podEl.classList.add('is-height-snap', 'is-open', 'is-sweeping');
     document.body.classList.add('has-projection');
     this.standbyBtn.classList.remove('is-active');
 
     this.mountPodStageDomAndContent(nodeId, zone, dockSide, source);
+    this.updatePodHeightDeterministically({ allowShrink: true, forceWhileTransit: true });
+    kineticText.setActivePhase('__POD_TRANSIT__');
 
-    this.shellAnimState = 'ENTERING';
+    this.sweepMode = 'FROM_STANDBY';
+    this.sweepStartedBehind = false;
+    this.shellAnimState = 'SWEEP_WAIT';
+    this.sweepWaitElapsedSec = 0;
     this.shellAnimElapsedSec = 0;
     this.shellCurrentAlpha = 0;
-    this.podUnfoldScale = 0.88;
+    this.podUnfoldScale = 0.58;
     this.podEl.style.opacity = '0';
 
-    this.updatePodHeightDeterministically({ allowShrink: true, forceWhileTransit: true });
     this.callbacks.onPodStateChange(nodeId, dockSide, zone, source);
-    this.callbacks.onPodTetherSync?.('lock-now', nodeId, 0);
-    this.triggerBracketLockPulse();
+    this.callbacks.onPodTetherSync?.('retract-only', nodeId);
   }
 
   private mountPodStageDomAndContent(
@@ -1534,18 +1617,20 @@ export class ReadoutView {
     if (!wasOpen) {
       this.shellAnimState = 'CLOSED';
       this.podSpringInitialized = false;
+      this.sameSideGlideTimerSec = 0;
       this.podPointerInside = false;
-      this.podHasFocusInside = false;
-      this.podScrollHoldSec = 0;
+      this.podPointerDragging = false;
+      this.podInteractionHoldSec = 0;
       return;
     }
 
     this.lastClosingNodeId = this.displayedPaneId ?? this.openNodeId;
     this.openNodeId = null;
     this.podHeightFloorForStage = 0;
+    this.sameSideGlideTimerSec = 0;
     this.podPointerInside = false;
-    this.podHasFocusInside = false;
-    this.podScrollHoldSec = 0;
+    this.podPointerDragging = false;
+    this.podInteractionHoldSec = 0;
     this.standbyBtn.classList.add('is-active');
     this.renderTimelineNodes();
     this.callbacks.onPodStateChange(null, 'right', this.activePodZone, source);
@@ -1556,20 +1641,20 @@ export class ReadoutView {
       this.lastClosingNodeId = null;
       this.shellAnimState = 'CLOSED';
       this.shellCurrentAlpha = 0;
-      this.podUnfoldScale = 0.88;
+      this.podUnfoldScale = 0.58;
       this.podSpringInitialized = false;
       this.podVelX.value = 0;
       this.podVelY.value = 0;
       this.podEl.style.opacity = '';
       this.podEl.style.transform = '';
-      this.podEl.classList.remove('is-open', 'is-height-snap', 'is-shell-exiting');
+      this.podEl.classList.remove('is-open', 'is-height-snap', 'is-shell-exiting', 'is-sweeping');
       document.body.classList.remove('has-projection');
       this.callbacks.onPodGlideOffset?.(0);
       return;
     }
 
     this.podEl.classList.add('is-shell-exiting');
-    this.podEl.classList.remove('is-height-snap');
+    this.podEl.classList.remove('is-height-snap', 'is-sweeping');
     this.shellAnimState = 'CLOSING';
     this.shellAnimElapsedSec = 0;
   }
@@ -3920,12 +4005,24 @@ export class ReadoutView {
   private resolvePodAnchorCoords(
     nodeId: OrbitalNodeId | null,
     projection: CoreProjectionSnapshot,
-    dockSide: 'left' | 'right'
+    dockSide: 'left' | 'right',
+    isExiting = false
   ): { x: number; y: number } {
+    const w = Math.max(1, window.innerWidth);
     if (nodeId) {
       const callout = projection.callouts.find((c) => c.id === nodeId);
-      if (callout && !callout.behind) {
+      const onDockSide =
+        w <= 820 ||
+        (callout
+          ? dockSide === 'right'
+            ? callout.x > projection.coreX + 14
+            : callout.x < projection.coreX - 14
+          : false);
+      if (callout && !callout.behind && (isExiting || (!callout.behindCore && onDockSide))) {
         return { x: callout.x, y: callout.y };
+      }
+      if (!isExiting && nodeId === this.openNodeId && projection.dockTargetActive) {
+        return { x: projection.dockTargetX, y: projection.dockTargetY };
       }
     }
     return {
@@ -3962,7 +4059,7 @@ export class ReadoutView {
         dockSide === 'right'
           ? Math.max(anchorX + tetherGap, w * 0.44)
           : Math.min(anchorX - tetherGap - podW, w * 0.56 - podW);
-      rawY = anchorY - podH * 0.42;
+      rawY = anchorY - podH * 0.46;
     }
     return {
       x: softClamp(rawX, minX, maxX, 24),
@@ -3979,8 +4076,11 @@ export class ReadoutView {
     const w = Math.max(1, window.innerWidth);
     const h = Math.max(1, window.innerHeight);
 
-    if (this.podScrollHoldSec > 0) {
-      this.podScrollHoldSec = Math.max(0, this.podScrollHoldSec - clampedDt);
+    if (this.podInteractionHoldSec > 0 && !this.podPointerDragging) {
+      this.podInteractionHoldSec = Math.max(0, this.podInteractionHoldSec - clampedDt);
+    }
+    if (this.sameSideGlideTimerSec > 0) {
+      this.sameSideGlideTimerSec = Math.max(0, this.sameSideGlideTimerSec - clampedDt);
     }
 
     if (this.pendingBracketPulse) {
@@ -3996,7 +4096,7 @@ export class ReadoutView {
 
     if (this.bodyAnimState === 'FADE_OUT') {
       this.bodyAnimElapsedSec += clampedDt;
-      const u = Math.min(1, this.bodyAnimElapsedSec / 0.11);
+      const u = Math.min(1, this.bodyAnimElapsedSec / 0.14);
       this.bodyCurrentAlpha = 1 - u;
       const offsetY = -5 * u;
       this.podBodyEl.style.opacity = this.bodyCurrentAlpha.toFixed(3);
@@ -4018,7 +4118,7 @@ export class ReadoutView {
       }
     } else if (this.bodyAnimState === 'FADE_IN') {
       this.bodyAnimElapsedSec += clampedDt;
-      const u = Math.min(1, this.bodyAnimElapsedSec / 0.17);
+      const u = Math.min(1, this.bodyAnimElapsedSec / 0.20);
       const easeOut = 1 - Math.pow(1 - u, 3);
       this.bodyCurrentAlpha = easeOut;
       const offsetY = 5 * (1 - easeOut);
@@ -4031,17 +4131,23 @@ export class ReadoutView {
     }
 
     if (this.shellAnimState === 'CLOSED') {
-      this.readingLockBlend += (0 - this.readingLockBlend) * (1 - Math.exp(-16.5 * clampedDt));
+      this.podHoverBlend += (0 - this.podHoverBlend) * (1 - Math.exp(-12 * clampedDt));
+      this.interactionPauseBlend += (0 - this.interactionPauseBlend) * (1 - Math.exp(-7 * clampedDt));
       return {
         open: false,
         visible: false,
+        tetherActive: false,
         nodeId: null,
+        mergedNodeId: null,
         dockSide: 'right',
         rect: { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 },
         tetherEdgeX: 0,
         tetherEdgeY: 0,
+        hovered: false,
+        hoverBlend: this.podHoverBlend,
+        interactionPaused: false,
         readingLocked: false,
-        readingLockBlend: this.readingLockBlend,
+        readingLockBlend: this.interactionPauseBlend,
         paneStreaming: false
       };
     }
@@ -4052,25 +4158,32 @@ export class ReadoutView {
     const dockSide: 'left' | 'right' =
       (this.podEl.dataset.dock as 'left' | 'right' | undefined) ?? 'right';
 
+    let pullInFactor = 0;
+    let unfoldPushFactor = 0;
+
     if (this.shellAnimState === 'CROSS_OUT') {
       this.shellAnimElapsedSec += clampedDt;
-      const u = Math.min(1, this.shellAnimElapsedSec / 0.16);
-      const easeIn = u * u;
-      this.shellCurrentAlpha = 1 - u;
-      this.podUnfoldScale = 1 - 0.12 * easeIn;
+      const u = Math.min(1, this.shellAnimElapsedSec / 0.20);
+      const easeIn = Math.pow(u, 1.85);
+      pullInFactor = easeIn;
+      this.shellCurrentAlpha = Math.max(0, 1 - Math.pow(u, 1.35));
+      this.podUnfoldScale = 1 - 0.42 * easeIn;
 
       if (u >= 1) {
         const next = this.pendingStageMount;
         if (next) {
-          this.podEl.classList.add('is-height-snap');
+          this.podEl.classList.add('is-height-snap', 'is-sweeping');
           this.podEl.classList.remove('is-shell-exiting');
           this.mountPodStageDomAndContent(next.nodeId, next.zone, next.dockSide, next.source);
           this.updatePodHeightDeterministically({ allowShrink: true, forceWhileTransit: true });
           kineticText.setActivePhase('__POD_TRANSIT__');
+          this.sweepMode = 'CROSS_SIDE';
+          this.sweepStartedBehind = true;
           this.shellAnimState = 'SWEEP_WAIT';
           this.sweepWaitElapsedSec = 0;
           this.shellCurrentAlpha = 0;
-          this.podUnfoldScale = 0.88;
+          this.podUnfoldScale = 0.58;
+          pullInFactor = 0;
         } else {
           this.settleShellToSteady();
         }
@@ -4081,23 +4194,34 @@ export class ReadoutView {
       (this.podEl.dataset.dock as 'left' | 'right' | undefined) ?? dockSide;
 
     if (this.shellAnimState === 'SWEEP_WAIT') {
+      const prevElapsed = this.sweepWaitElapsedSec;
       this.sweepWaitElapsedSec += clampedDt;
       const nextId = this.pendingStageMount?.nodeId ?? this.openNodeId;
       const nextAnchor = nextId ? projection.callouts.find((c) => c.id === nextId) : null;
       const sweptIntoArc =
-        Boolean(nextAnchor && !nextAnchor.behind) &&
-        (updatedDockSide === 'left'
-          ? nextAnchor!.x < projection.coreX - 18
-          : nextAnchor!.x > projection.coreX + 18);
+        w <= 820 ||
+        (projection.dockTargetInFrontArc &&
+          Boolean(nextAnchor && !nextAnchor.behind && !nextAnchor.behindCore));
 
-      if (sweptIntoArc || this.sweepWaitElapsedSec >= 0.13) {
+      if (this.sweepMode === 'FROM_STANDBY' && prevElapsed === 0) {
+        this.sweepStartedBehind = !sweptIntoArc;
+      }
+
+      const minBeatSec =
+        this.sweepMode === 'CROSS_SIDE' ? 0.24 : this.sweepStartedBehind ? 0.24 : 0;
+      const readyToUnfold =
+        (sweptIntoArc && this.sweepWaitElapsedSec >= minBeatSec) ||
+        this.sweepWaitElapsedSec >= 0.85;
+
+      if (readyToUnfold) {
         this.pendingStageMount = null;
         this.lastClosingNodeId = null;
+        this.podEl.classList.remove('is-sweeping');
         const freshPodH = Math.max(
           minPodH,
           Math.min(maxPodH, this.cachedPodLayoutH > 120 ? this.cachedPodLayoutH : this.targetPodHeightPx)
         );
-        const anchorPt = this.resolvePodAnchorCoords(nextId, projection, updatedDockSide);
+        const anchorPt = this.resolvePodAnchorCoords(nextId, projection, updatedDockSide, false);
         const snapOrigin = this.computeTargetPodOrigin(
           anchorPt.x,
           anchorPt.y,
@@ -4117,35 +4241,43 @@ export class ReadoutView {
         this.shellAnimState = 'ENTERING';
         this.shellAnimElapsedSec = 0;
         this.shellCurrentAlpha = 0;
-        this.podUnfoldScale = 0.88;
+        this.podUnfoldScale = 0.58;
+        unfoldPushFactor = 1;
         this.callbacks.onPodTetherSync?.('lock-now', nextId ?? null, 0);
         this.triggerBracketLockPulse();
       } else {
         this.podEl.style.opacity = '0';
+        this.podHoverBlend += (0 - this.podHoverBlend) * (1 - Math.exp(-12 * clampedDt));
+        this.interactionPauseBlend += (0 - this.interactionPauseBlend) * (1 - Math.exp(-7 * clampedDt));
         return {
           open: Boolean(this.openNodeId),
           visible: false,
+          tetherActive: false,
           nodeId: this.openNodeId,
+          mergedNodeId: null,
           dockSide: updatedDockSide,
           rect: { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 },
           tetherEdgeX: 0,
           tetherEdgeY: 0,
+          hovered: false,
+          hoverBlend: this.podHoverBlend,
+          interactionPaused: false,
           readingLocked: false,
-          readingLockBlend: this.readingLockBlend,
+          readingLockBlend: this.interactionPauseBlend,
           paneStreaming: false
         };
       }
     }
 
-    const activeTrackId =
-      this.shellAnimState === 'CROSS_OUT' || this.shellAnimState === 'CLOSING'
-        ? (this.lastClosingNodeId ?? this.displayedPaneId ?? this.openNodeId)
-        : (this.openNodeId ?? this.displayedPaneId);
+    const isExitingState = this.shellAnimState === 'CROSS_OUT' || this.shellAnimState === 'CLOSING';
+    const activeTrackId = isExitingState
+      ? (this.lastClosingNodeId ?? this.displayedPaneId ?? this.openNodeId)
+      : (this.openNodeId ?? this.displayedPaneId);
     const activePodH = Math.max(
       minPodH,
       Math.min(maxPodH, this.cachedPodLayoutH > 120 ? this.cachedPodLayoutH : this.targetPodHeightPx)
     );
-    const anchor = this.resolvePodAnchorCoords(activeTrackId, projection, updatedDockSide);
+    const anchor = this.resolvePodAnchorCoords(activeTrackId, projection, updatedDockSide, isExitingState);
     const targetOrigin = this.computeTargetPodOrigin(
       anchor.x,
       anchor.y,
@@ -4164,7 +4296,12 @@ export class ReadoutView {
       this.podSpringInitialized = true;
       this.podCurrentTiltDeg = w <= 820 ? 0 : updatedDockSide === 'left' ? 2.6 : -2.6;
     } else {
-      const springSmoothTime = this.shellAnimState === 'ENTERING' ? 0.088 : 0.095;
+      const springSmoothTime =
+        this.sameSideGlideTimerSec > 0
+          ? 0.18
+          : this.shellAnimState === 'ENTERING'
+            ? 0.105
+            : 0.115;
       this.podSpringX = smoothDamp1D(
         this.podSpringX,
         targetOrigin.x,
@@ -4186,43 +4323,54 @@ export class ReadoutView {
         this.podEl.classList.remove('is-height-snap');
       }
       this.shellAnimElapsedSec += clampedDt;
-      const u = Math.min(1, this.shellAnimElapsedSec / 0.22);
-      const easeOut = 1 - Math.pow(1 - u, 3);
-      this.shellCurrentAlpha = easeOut;
-      this.podUnfoldScale = 0.88 + 0.12 * easeOut;
+      const leadSec = 0.035;
+      const unfoldU = Math.max(0, Math.min(1, (this.shellAnimElapsedSec - leadSec) / 0.26));
+      const easeOut = 1 - Math.pow(1 - unfoldU, 3);
+      unfoldPushFactor = 1 - easeOut;
+      this.shellCurrentAlpha = unfoldU <= 0 ? 0 : Math.min(1, Math.pow(unfoldU, 0.78));
+      this.podUnfoldScale = 0.58 + 0.42 * easeOut;
 
-      if (u >= 1) {
+      if (unfoldU >= 1) {
+        unfoldPushFactor = 0;
         this.settleShellToSteady();
       }
     } else if (this.shellAnimState === 'CLOSING') {
       this.shellAnimElapsedSec += clampedDt;
-      const u = Math.min(1, this.shellAnimElapsedSec / 0.16);
-      const easeIn = u * u;
-      this.shellCurrentAlpha = 1 - u;
-      this.podUnfoldScale = 1 - 0.12 * easeIn;
+      const u = Math.min(1, this.shellAnimElapsedSec / 0.20);
+      const easeIn = Math.pow(u, 1.85);
+      pullInFactor = easeIn;
+      this.shellCurrentAlpha = Math.max(0, 1 - Math.pow(u, 1.35));
+      this.podUnfoldScale = 1 - 0.42 * easeIn;
 
       if (u >= 1) {
         this.displayedPaneId = null;
         this.lastClosingNodeId = null;
         this.shellAnimState = 'CLOSED';
         this.shellCurrentAlpha = 0;
-        this.podUnfoldScale = 0.88;
+        this.podUnfoldScale = 0.58;
         this.podSpringInitialized = false;
         this.podVelX.value = 0;
         this.podVelY.value = 0;
         this.podEl.style.opacity = '';
         this.podEl.style.transform = '';
-        this.podEl.classList.remove('is-open', 'is-height-snap', 'is-shell-exiting');
+        this.podEl.classList.remove('is-open', 'is-height-snap', 'is-shell-exiting', 'is-sweeping');
         document.body.classList.remove('has-projection');
         this.callbacks.onPodGlideOffset?.(0);
+        this.podHoverBlend = 0;
+        this.interactionPauseBlend = 0;
         return {
           open: false,
           visible: false,
+          tetherActive: false,
           nodeId: null,
+          mergedNodeId: null,
           dockSide: updatedDockSide,
           rect: { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 },
           tetherEdgeX: 0,
           tetherEdgeY: 0,
+          hovered: false,
+          hoverBlend: 0,
+          interactionPaused: false,
           readingLocked: false,
           readingLockBlend: 0,
           paneStreaming: false
@@ -4233,26 +4381,44 @@ export class ReadoutView {
       this.podUnfoldScale = 1;
     }
 
-    const isReadingLocked =
-      (this.shellAnimState === 'OPEN_STEADY' || this.shellAnimState === 'ENTERING') &&
-      (this.podPointerInside || this.podScrollHoldSec > 0 || this.podHasFocusInside);
-    this.readingLockBlend +=
-      ((isReadingLocked ? 1 : 0) - this.readingLockBlend) * (1 - Math.exp(-16.5 * clampedDt));
+    const canInteract = this.shellAnimState === 'OPEN_STEADY' || this.shellAnimState === 'ENTERING';
+    const isHovered = canInteract && (this.podPointerInside || this.podInteractionHoldSec > 0);
+    const isPaused = canInteract && this.podInteractionHoldSec > 0;
+    this.podHoverBlend += ((isHovered ? 1 : 0) - this.podHoverBlend) * (1 - Math.exp(-12 * clampedDt));
+    const pauseDamp = isPaused ? 1 - Math.exp(-14 * clampedDt) : 1 - Math.exp(-7 * clampedDt);
+    this.interactionPauseBlend += ((isPaused ? 1 : 0) - this.interactionPauseBlend) * pauseDamp;
 
     const baseTiltDeg = w <= 820 ? 0 : updatedDockSide === 'left' ? 2.6 : -2.6;
-    const targetTiltDeg = baseTiltDeg * (1 - this.readingLockBlend);
+    const targetTiltDeg = baseTiltDeg * (1 - this.podHoverBlend);
     this.podCurrentTiltDeg +=
-      (targetTiltDeg - this.podCurrentTiltDeg) * (1 - Math.exp(-16.5 * clampedDt));
+      (targetTiltDeg - this.podCurrentTiltDeg) * (1 - Math.exp(-14 * clampedDt));
 
     const originX = w <= 820 ? podW * 0.5 : updatedDockSide === 'left' ? podW : 0;
     const originY = Math.max(38, Math.min(activePodH - 38, anchor.y - this.podSpringY));
 
-    const settledLocked =
-      this.readingLockBlend > 0.96 &&
+    let pullShiftX = 0;
+    let pullShiftY = 0;
+    if (pullInFactor > 0.001) {
+      const dotOffsetX = anchor.x - (this.podSpringX + originX);
+      const dotOffsetY = anchor.y - (this.podSpringY + originY);
+      pullShiftX = dotOffsetX * pullInFactor;
+      pullShiftY = dotOffsetY * pullInFactor;
+    } else if (unfoldPushFactor > 0.001) {
+      const tipGap = w <= 820 ? 0 : updatedDockSide === 'right' ? 8 : -8;
+      const startOffsetX = anchor.x + tipGap - (this.podSpringX + originX);
+      const startOffsetY = (anchor.y - (this.podSpringY + originY)) * 0.75;
+      pullShiftX = startOffsetX * unfoldPushFactor;
+      pullShiftY = startOffsetY * unfoldPushFactor;
+    }
+
+    const settledPaused =
+      this.interactionPauseBlend > 0.96 &&
       Math.abs(this.podVelX.value) < 0.35 &&
       Math.abs(this.podVelY.value) < 0.35;
-    const renderX = settledLocked ? Math.round(this.podSpringX) : this.podSpringX;
-    const renderY = settledLocked ? Math.round(this.podSpringY) : this.podSpringY;
+    const baseRenderX = settledPaused ? Math.round(this.podSpringX) : this.podSpringX;
+    const baseRenderY = settledPaused ? Math.round(this.podSpringY) : this.podSpringY;
+    const renderX = baseRenderX + pullShiftX;
+    const renderY = baseRenderY + pullShiftY;
 
     const tiltStr =
       Math.abs(this.podCurrentTiltDeg) < 0.02
@@ -4270,10 +4436,19 @@ export class ReadoutView {
     const effLeft = renderX + originX * (1 - this.podUnfoldScale);
     const effTop = renderY + originY * (1 - this.podUnfoldScale);
 
+    const tetherActive = this.shellAnimState === 'ENTERING' || this.shellAnimState === 'OPEN_STEADY';
+    const mergedNodeId: OrbitalNodeId | null = tetherActive
+      ? this.openNodeId
+      : isExitingState
+        ? this.lastClosingNodeId
+        : null;
+
     return {
       open: Boolean(this.openNodeId) && this.shellAnimState !== 'CLOSING',
       visible: this.shellCurrentAlpha > 0.01,
+      tetherActive,
       nodeId: this.openNodeId,
+      mergedNodeId,
       dockSide: updatedDockSide,
       rect: {
         left: effLeft,
@@ -4285,8 +4460,11 @@ export class ReadoutView {
       },
       tetherEdgeX: renderX + originX,
       tetherEdgeY: renderY + originY,
-      readingLocked: isReadingLocked,
-      readingLockBlend: this.readingLockBlend,
+      hovered: isHovered,
+      hoverBlend: this.podHoverBlend,
+      interactionPaused: isPaused,
+      readingLocked: isPaused,
+      readingLockBlend: this.interactionPauseBlend,
       paneStreaming: this.isActivePaneStreaming(this.openNodeId)
     };
   }

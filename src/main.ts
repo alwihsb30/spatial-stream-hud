@@ -394,9 +394,7 @@ class AegisApp {
           }
         }
         if (openNodeId) {
-          const sidestepX = this.core3D.computeOppositeEdgeOffsetX(dockSide, 0.24);
-          const sidestepY = zone.endsWith('upper') ? 0.04 : 0.16;
-          this.core3D.setTargetCoreOffset(sidestepX, sidestepY);
+          this.core3D.syncActiveDockStageOffset();
         } else {
           this.core3D.setTargetCoreOffset(0, 0.14);
         }
@@ -886,7 +884,7 @@ class AegisApp {
         podSnap
       );
       this.core3D.setOrbitalBrake(magneticBrake);
-      this.core3D.setPodReadingLock(podSnap.readingLocked);
+      this.core3D.setPodMotionState(podSnap.hovered, podSnap.interactionPaused);
 
       const lockedBrakeNode = this.visorFx.getLockedBrakeNodeId() ?? 'NONE';
       const kineticActive = String(kineticText.getActiveCount());
@@ -977,12 +975,7 @@ class AegisApp {
       this.core3D.resize(this.viewportW, this.viewportH);
       const openNode = this.readout.getOpenNodeId();
       if (openNode) {
-        const zone = this.readout.getOpenZone();
-        const dockSide: 'left' | 'right' = zone.startsWith('left') ? 'left' : 'right';
-        this.core3D.setTargetCoreOffset(
-          this.core3D.computeOppositeEdgeOffsetX(dockSide, 0.24),
-          zone.endsWith('upper') ? 0.04 : 0.16
-        );
+        this.core3D.syncActiveDockStageOffset();
       }
     });
 
