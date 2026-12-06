@@ -3,6 +3,7 @@
   --bg-void: #04070c;
   --bg-holo: #060b13;
   --bg-holo-strong: #070d16;
+  --bg-pod: rgba(4, 8, 14, 0.96);
   --bg-drawer: #070c14;
   --bg-input: #050a12;
   --border-hairline: rgba(148, 184, 208, 0.22);
@@ -29,6 +30,7 @@
   --bg-void: #090705;
   --bg-holo: #110d08;
   --bg-holo-strong: #130e09;
+  --bg-pod: rgba(11, 8, 5, 0.96);
   --bg-drawer: #120d09;
   --bg-input: #0d0a06;
   --border-hairline: rgba(232, 202, 156, 0.22);
@@ -55,6 +57,7 @@
   --bg-void: #060504;
   --bg-holo: #0e0a06;
   --bg-holo-strong: #100b07;
+  --bg-pod: rgba(8, 6, 4, 0.96);
   --bg-drawer: #0f0a06;
   --bg-input: #0b0805;
   --border-hairline: rgba(235, 178, 132, 0.22);

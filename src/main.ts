@@ -261,17 +261,10 @@ class AegisApp {
       },
       onTargetChange: (target, zone, microText, profile, presentationWindowSec) => {
         this.core3D.setDirectorTarget(target, zone);
-        const ndc = this.core3D.getNodeWorldNdc(target);
-        const panX =
-          target === 'IDLE'
-            ? 0
-            : this.visorFx.getNodePanX(target === 'CORE_SPEAK' ? 'CORE' : target);
 
         if (target !== 'IDLE' && target !== 'CORE_SPEAK') {
           const activeZone: PodZone = zone ?? 'right-upper';
-          this.core3D.triggerEnergyShockwaveRing(0.48, false, 0.54);
-          this.core3D.triggerCameraSnapFx(ndc.x, ndc.y, 0.36, 4.5, 165);
-          audioEngine.playCameraSnap(panX, 1.05, false);
+          this.core3D.triggerEnergyShockwaveRing(0.32, false, 0.48);
 
           this.visorFx.setAutoBloomNode(target);
           this.readout.openPod(target, { source: 'director', zone: activeZone });
@@ -285,8 +278,7 @@ class AegisApp {
         } else if (target === 'CORE_SPEAK') {
           this.visorFx.setAutoBloomNode(null);
           this.readout.closePod({ source: 'director' });
-          this.core3D.triggerCameraSnapFx(0, 0, 0.34, 4.2, 160);
-          audioEngine.playCameraSnap(0, 1.15, true);
+          this.core3D.triggerEnergyShockwaveRing(0.32, false, 0.48);
           this.directorTargetLabel.textContent = 'CORE_SPEAK';
         } else {
           this.visorFx.setAutoBloomNode(null);
@@ -318,8 +310,7 @@ class AegisApp {
       },
       onManualOverride: () => {
         this.visorFx.setAutoBloomNode(null);
-        const openId = this.readout?.getOpenNodeId();
-        this.core3D.releaseDirectorControl(Boolean(openId));
+        this.core3D.releaseDirectorControl();
         this.syncDirectorStatusBar('IDLE', 1.0);
         this.syncPodTelemetryUI();
       },
@@ -392,11 +383,6 @@ class AegisApp {
           } else {
             this.director.releaseManualSatelliteFocus();
           }
-        }
-        if (openNodeId) {
-          this.core3D.syncActiveDockStageOffset();
-        } else {
-          this.core3D.setTargetCoreOffset(0, 0.14);
         }
         this.core3D.setProjectionActive(Boolean(openNodeId));
       },
@@ -973,10 +959,6 @@ class AegisApp {
       this.viewportW = Math.max(1, window.innerWidth);
       this.viewportH = Math.max(1, window.innerHeight);
       this.core3D.resize(this.viewportW, this.viewportH);
-      const openNode = this.readout.getOpenNodeId();
-      if (openNode) {
-        this.core3D.syncActiveDockStageOffset();
-      }
     });
 
     const unlockOnce = () => {
@@ -3257,9 +3239,6 @@ class AegisApp {
     this.setState('UPLINK_WAIT');
     this.syncDemoMetrics(0);
 
-    // Gently revolve 3D Core so satellites sweep smoothly across depth planes
-    this.core3D.nudgeOrbit(0.68, 0.14);
-
     void this.runDemoSequence(runId, turnGen);
   }
 
@@ -3650,7 +3629,7 @@ class AegisApp {
     // ACT 4 — 03 // ARTIFACT_BAY ([1] patch.ts + paced [2] manifest.json)
     this.setMoodState('RESOLUTE', 'CONTAINMENT_PATCH');
     this.readout.setArtifactRawMode(true);
-    this.switchDemoPod('ARTIFACT_BAY', 'right-lower', 'AGENT_OPS', 'compile');
+    this.switchDemoPod('ARTIFACT_BAY', 'left-lower', 'AGENT_OPS', 'compile');
 
     this.readout.beginIncrementalArtifact({
       id: `art_demo_patch_${runId}`,
@@ -3722,7 +3701,7 @@ class AegisApp {
     if (!(await this.sleepDemo(1080, runId))) return;
 
     // ACT 5A — 04 // MEMORY_VAULT (isolated sandbox recap + reading pause)
-    this.switchDemoPod('MEMORY', 'left-lower', 'ARTIFACT_BAY', 'accent');
+    this.switchDemoPod('MEMORY', 'right-lower', 'ARTIFACT_BAY', 'accent');
     const memoryStageStartedAt = performance.now();
 
     this.visorFx.setNodeStatus('MEMORY', {
@@ -3782,7 +3761,7 @@ class AegisApp {
     if (memoryDwellRemainingMs > 0 && !(await this.sleepDemo(memoryDwellRemainingMs, runId))) return;
 
     // ACT 5B — 05 // TELEMETRY Final Usage Lock
-    this.switchDemoPod('TELEMETRY', 'right-upper', 'MEMORY', 'accent');
+    this.switchDemoPod('TELEMETRY', 'left-upper', 'MEMORY', 'accent');
     this.setMoodState('RESOLUTE', 'WIRE_LOCKED');
     this.readout.finalizeCognition(this.activeThoughtAccum, false);
 

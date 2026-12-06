@@ -334,7 +334,7 @@ export class VisorFxController {
 
   private buildCompassAndLadders(): void {
     const azFrag = document.createDocumentFragment();
-    for (let deg = -90; deg <= 450; deg += 15) {
+    for (let deg = -135; deg <= 495; deg += 15) {
       const norm = ((deg % 360) + 360) % 360;
       const tick = document.createElement('span');
       const card =
@@ -988,7 +988,8 @@ export class VisorFxController {
       this.visorPerimeterEl.style.transform = `translate3d(${(this.parallaxX * 0.72).toFixed(2)}px, ${(this.parallaxY * 0.65).toFixed(2)}px, 0)`;
     }
 
-    const heading = (((nx * 35) % 360) + 360) % 360;
+    const heading =
+      ((((projection.camAzimuthRad * 180) / Math.PI + nx * 3.5) % 360) + 360) % 360;
     const dirTag =
       heading < 22.5 || heading >= 337.5
         ? 'N'
@@ -996,16 +997,23 @@ export class VisorFxController {
           ? 'NE'
           : heading < 112.5
             ? 'E'
-            : heading < 247.5
-              ? 'S'
-              : heading < 292.5
-                ? 'W'
-                : 'NW';
+            : heading < 157.5
+              ? 'SE'
+              : heading < 202.5
+                ? 'S'
+                : heading < 247.5
+                  ? 'SW'
+                  : heading < 292.5
+                    ? 'W'
+                    : 'NW';
     this.azimuthReadout.textContent = `HDG ${String(Math.round(heading)).padStart(3, '0')}° ${dirTag}`;
-    const compassOffsetPx = -195 - nx * 70 + Math.min(220, w * 0.28);
+    const compassOffsetPx = Math.min(220, w * 0.28) - (285 + heading * 2.0);
     this.azimuthTrack.style.transform = `translate3d(${compassOffsetPx.toFixed(1)}px, 0, 0)`;
 
-    const pitchShift = -ny * 42;
+    const pitchShift = Math.max(
+      -72,
+      Math.min(72, ((projection.camElevRad * 180) / Math.PI) * 3.2 - ny * 4.5)
+    );
     const pitchTx = `translate3d(0, ${pitchShift.toFixed(1)}px, 0)`;
     this.pitchTrackLeft.style.transform = pitchTx;
     this.pitchTrackRight.style.transform = pitchTx;
@@ -1124,11 +1132,9 @@ export class VisorFxController {
 
     const coreX = projection.coreX;
     const coreY = projection.coreY;
-    const coreKeepOutR =
-      Math.max(
-        88,
-        projection.coreRadiusPx * (telemetry.state === 'SYNTHESIS_STREAM' ? 0.66 : 0.58)
-      ) + 14;
+    const coreKeepOutR = podOpen
+      ? Math.min(projection.heartRadiusPx + 14, h * 0.25)
+      : Math.max(88, projection.heartRadiusPx * 1.38) + 14;
 
     const getCardBounds = (c: (typeof coords)[number]) => {
       const activeMinX = Math.max(16, c.halfW + 14);
@@ -1634,8 +1640,8 @@ export class VisorFxController {
       c.dom.y += (c.y - c.dom.y) * lerpSmooth;
       c.dom.btn.classList.toggle('is-magnetic-near', isBrakedNode);
 
-      const emph = isBrakedNode ? 1.03 : isFocused ? 1.01 : 1.0;
-      const finalScale = Math.min(1.05, c.dom.depthScale * emph);
+      const emph = isBrakedNode ? (podOpen ? 0.98 : 1.03) : isFocused ? 1.01 : podOpen ? 0.86 : 1.0;
+      const finalScale = Math.min(1.08, c.dom.depthScale * emph);
       c.dom.finalScale = finalScale;
 
       if (isMerged) {
@@ -1646,19 +1652,20 @@ export class VisorFxController {
         const depthAlpha =
           c.dom.depthNorm >= 0
             ? 0.84 + c.dom.depthNorm * 0.16
-            : Math.max(0.32, 0.44 + (c.dom.depthNorm + 0.15) * 0.12);
-        const behindCoreAlpha = c.dom.behindCore ? Math.min(depthAlpha, 0.34) : depthAlpha;
+            : Math.max(0.24, 0.44 + (c.dom.depthNorm + 0.15) * 0.12);
+        const behindCoreAlpha = c.dom.behindCore ? Math.min(depthAlpha, 0.30) : depthAlpha;
         const openSiblingMult =
-          podOpen && c.id !== this.activePodNodeId && !isBrakedNode ? 0.78 : 1.0;
+          podOpen && c.id !== this.activePodNodeId && !isBrakedNode ? 0.58 : 1.0;
+        const minAlphaFloor = isFocused || isBrakedNode ? 0.32 : podOpen ? 0.18 : 0.28;
         const targetAlpha =
           isFocused || isBrakedNode
             ? 1.0
-            : Math.max(0.32, behindCoreAlpha * openSiblingMult);
+            : Math.max(minAlphaFloor, behindCoreAlpha * openSiblingMult);
         const alphaRate =
           c.dom.displayAlpha < 0.30
             ? 1 - Math.exp(-16 * clampedDt)
             : 1 - Math.exp(-10 * clampedDt);
-        c.dom.displayAlpha += (Math.max(0.32, targetAlpha) - c.dom.displayAlpha) * alphaRate;
+        c.dom.displayAlpha += (targetAlpha - c.dom.displayAlpha) * alphaRate;
       }
       const alpha = isMerged ? c.dom.displayAlpha : Math.max(0, c.dom.displayAlpha);
 
@@ -1737,14 +1744,8 @@ export class VisorFxController {
     if (podSnap.tetherActive && podSnap.nodeId) {
       const node = this.nodeMap.get(podSnap.nodeId);
       const anchor3D = projMap.get(podSnap.nodeId);
-      const anchorReadyOnSide = Boolean(
-        anchor3D &&
-          !anchor3D.behind &&
-          (w <= 820 ||
-            (!anchor3D.behindCore &&
-              (podSnap.dockSide === 'right' ? anchor3D.x > coreX + 12 : anchor3D.x < coreX - 12)))
-      );
-      if (node && anchorReadyOnSide && anchor3D) {
+      const anchorReady = Boolean(anchor3D && !anchor3D.behind && !anchor3D.behindCore);
+      if (node && anchorReady && anchor3D) {
         const srcX = anchor3D.x;
         const srcY = anchor3D.y;
         const podEdgeX = podSnap.tetherEdgeX;
