@@ -261,9 +261,12 @@ void main() {
 
 const SHOCK_RING_VERT = /* glsl */ `
 varying vec2 vUv;
+varying float vViewDistance;
 void main() {
   vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+  vViewDistance = -mvPos.z;
+  gl_Position = projectionMatrix * mvPos;
 }
 `;
 
@@ -272,7 +275,9 @@ uniform vec3 uColor;
 uniform float uProgress;
 uniform float uOpacity;
 uniform float uThicknessScale;
+uniform float uNearPlane;
 varying vec2 vUv;
+varying float vViewDistance;
 void main() {
   vec2 centered = (vUv - vec2(0.5)) * 2.0;
   float r = length(centered);
@@ -283,8 +288,12 @@ void main() {
   float plasmaWake = exp(-max(0.0, 0.88 - r) * (6.5 / thicknessScale)) * step(r, 0.90) * (0.45 * thicknessScale);
   float azim = 0.78 + 0.22 * sin(atan(centered.y, centered.x) * 6.0 + uProgress * 12.0);
   float intensity = (frontEdge + plasmaWake) * azim;
-  vec3 col = mix(uColor, vec3(1.0), frontEdge * 0.72);
-  float alpha = intensity * uOpacity * (1.0 - smoothstep(0.55, 1.0, uProgress));
+  vec3 col = mix(uColor, vec3(1.0), frontEdge * 0.28);
+  float nearFade = smoothstep(uNearPlane + 0.35, uNearPlane + 1.85, vViewDistance);
+  float alpha = min(
+    0.36,
+    intensity * min(0.42, uOpacity) * (1.0 - smoothstep(0.55, 1.0, uProgress)) * nearFade
+  );
   if (alpha < 0.004) discard;
   gl_FragColor = vec4(col, alpha);
 }
@@ -464,6 +473,7 @@ export class NeuralCoreScene {
   private signalPool: SignalPulseSlot[] = [];
   private shockRingPool: ShockwaveRingSlot[] = [];
   private shockRingCursor = 0;
+  private lastShockRingPerf = 0;
   private lastSignalKey = '';
   private lastSignalPerf = 0;
   private targetCoreX = 0;
@@ -857,7 +867,8 @@ export class NeuralCoreScene {
           uColor: { value: this.primaryColor.clone() },
           uProgress: { value: 0 },
           uOpacity: { value: 0 },
-          uThicknessScale: { value: 1 }
+          uThicknessScale: { value: 1 },
+          uNearPlane: { value: this.camera.near }
         },
         vertexShader: SHOCK_RING_VERT,
         fragmentShader: SHOCK_RING_FRAG,
@@ -888,6 +899,13 @@ export class NeuralCoreScene {
     dual = false,
     thicknessScale = 1.0
   ): void {
+    const nowPerf = performance.now();
+    const hasActiveRing = this.shockRingPool.some((entry) => entry.active);
+    if (hasActiveRing && nowPerf - this.lastShockRingPerf < 220) {
+      return;
+    }
+    this.lastShockRingPerf = nowPerf;
+
     const count = dual ? 2 : 1;
     for (let k = 0; k < count; k++) {
       const slot = this.shockRingPool[this.shockRingCursor % SHOCK_RING_POOL_SIZE];
@@ -895,8 +913,8 @@ export class NeuralCoreScene {
       slot.active = true;
       slot.elapsed = k * -0.055;
       slot.duration = this.fastGearActive ? 0.50 : 0.64;
-      slot.maxScale = dual ? (k === 0 ? 5.2 : 4.2) : 4.65;
-      slot.intensity = Math.max(0.5, Math.min(1.6, intensity));
+      slot.maxScale = dual ? (k === 0 ? 3.15 : 2.65) : 2.85;
+      slot.intensity = Math.max(0.18, Math.min(0.42, intensity * 0.52));
 
       // Orient in dramatic 3D perspective around Core
       const tiltX = k === 1 ? -0.62 : 0.52 + (Math.random() - 0.5) * 0.35;
@@ -1360,7 +1378,10 @@ export class NeuralCoreScene {
         .applyQuaternion(this.coreGroup.quaternion);
       const frontness = this.dockSamplePoint.dot(this.dockCameraDirection) / beacon.def.radius;
       const screenSide = this.dockSamplePoint.dot(this.dockCameraRight) / beacon.def.radius;
-      const score = frontness + sideSign * screenSide * 0.42;
+      const score =
+        Math.abs(screenSide) * 0.58 +
+        (frontness > 0.15 ? frontness * 0.55 : frontness * 1.4) +
+        sideSign * screenSide * 0.45;
       if (score > bestScore) {
         bestScore = score;
         bestPhase = phase;
@@ -1408,8 +1429,8 @@ export class NeuralCoreScene {
     this.fastGearActive = fast;
     this.targetStateBOverdrive = fast ? 1 : 0;
     if (fast && !wasFast) {
-      this.bloomSurge = Math.max(this.bloomSurge, 0.36);
-      this.triggerEnergyShockwaveRing(1.25, true);
+      this.bloomSurge = Math.min(0.14, Math.max(this.bloomSurge, 0.14));
+      this.triggerEnergyShockwaveRing(0.55, true, 0.72);
     }
   }
 
@@ -1420,9 +1441,9 @@ export class NeuralCoreScene {
     fovKickDeg = 11.0,
     shakeMs = 185
   ): void {
-    this.snapFovKickDeg = Math.max(this.snapFovKickDeg, fovKickDeg);
-    this.impactBurst = Math.max(this.impactBurst, strength * 1.15);
-    this.bloomSurge = Math.max(this.bloomSurge, strength * 0.62);
+    this.snapFovKickDeg = Math.min(4.5, Math.max(this.snapFovKickDeg, fovKickDeg * 0.48));
+    this.impactBurst = Math.min(0.38, Math.max(this.impactBurst, strength * 0.62));
+    this.bloomSurge = Math.min(0.14, Math.max(this.bloomSurge, strength * 0.24));
 
     this.shakeDurationSec = THREE.MathUtils.clamp(shakeMs / 1000, 0.14, 0.22);
     this.shakeRemainingSec = this.shakeDurationSec;
@@ -1434,7 +1455,7 @@ export class NeuralCoreScene {
       THREE.MathUtils.clamp(ndcY * 0.5 + 0.5, 0.1, 0.9)
     );
     this.waveProgress = 0.02;
-    this.waveStrength = Math.max(this.waveStrength, strength);
+    this.waveStrength = Math.min(0.36, Math.max(this.waveStrength, strength * 0.58));
   }
 
   public nudgeOrbit(dYaw: number, dPitch: number): void {
@@ -1600,8 +1621,8 @@ export class NeuralCoreScene {
     this.targetImplosion = 0;
     this.currentImplosion = 0;
     this.speakTransitionFx = 0.9;
-    this.triggerEnergyShockwaveRing(0.95, true, 0.72);
-    this.triggerCameraSnapFx(0, 0, 0.62, 9.0, 180);
+    this.triggerEnergyShockwaveRing(0.48, true, 0.65);
+    this.triggerCameraSnapFx(0, 0, 0.36, 4.2, 160);
   }
 
   public setTokenVelocity(tokPerSec: number): void {
@@ -1647,16 +1668,16 @@ export class NeuralCoreScene {
   public triggerOverchargeBurst(clientX: number, clientY: number): void {
     this.targetOvercharge = 0;
     this.phaseLockImpulse = 1.35;
-    this.triggerEnergyShockwaveRing(1.5, true);
+    this.triggerEnergyShockwaveRing(0.58, true, 0.75);
     this.triggerShockwave(clientX, clientY);
-    this.waveStrength = 1.45;
-    this.impactBurst = 1.1;
-    this.bloomSurge = 0.65;
+    this.waveStrength = 0.52;
+    this.impactBurst = 0.42;
+    this.bloomSurge = 0.22;
   }
 
   public triggerBootIgnition(): void {
     this.bootProgress = 0;
-    this.triggerEnergyShockwaveRing(1.15, true);
+    this.triggerEnergyShockwaveRing(0.56, true, 0.72);
   }
 
   public feedVocalDynamics(pulse: number, formant: number, breath = 0): void {
@@ -2123,6 +2144,7 @@ export class NeuralCoreScene {
       ringSlot.mesh.scale.setScalar(scale);
       (ringSlot.mat.uniforms.uProgress.value as number) = u;
       (ringSlot.mat.uniforms.uOpacity.value as number) = ringSlot.intensity;
+      (ringSlot.mat.uniforms.uNearPlane.value as number) = this.camera.near;
     }
 
     // Gyro containment rings physics + STATE_B Overdrive spin + Pre-Speak Implosion + subtle ~28% rack-focus
@@ -2253,8 +2275,8 @@ export class NeuralCoreScene {
         this.bloomSurge * 0.55 +
         this.vocalPulse * 0.06 +
         this.currentOvercharge * 0.42;
-      const speakBloomLimit = 0.64 - this.speakTransitionFx * 0.14;
-      const bloomStrength = Math.min(0.64, rawBloom, speakBloomLimit);
+      const speakBloomLimit = 0.42 - this.speakTransitionFx * 0.10;
+      const bloomStrength = Math.min(0.42, rawBloom, speakBloomLimit);
       this.post.update({
         time: this.elapsedTime,
         bloomStrength,
