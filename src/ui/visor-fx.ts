@@ -170,6 +170,7 @@ export class VisorFxController {
   private pendingWireFlushTimer: number | null = null;
   private lastTelNodeUpdatePerf = 0;
   private lastNodeStatusPerf = new Map<OrbitalNodeId, number>();
+  private directNodeTextEls = new WeakSet<HTMLElement>();
   private lastTelStatus = '';
   private lastTelDetail = '';
   private sparks: SparkParticle[] = [];
@@ -566,6 +567,20 @@ export class VisorFxController {
     return { zOrder, occludedNodes, positions };
   }
 
+  private writeNodeTextDirect(el: HTMLElement, text: string): void {
+    const first = el.firstChild;
+    if (!this.directNodeTextEls.has(el) || el.childNodes.length !== 1 || first?.nodeType !== Node.TEXT_NODE) {
+      kineticText.clearElement(el);
+      el.appendChild(document.createTextNode(text));
+      this.directNodeTextEls.add(el);
+      return;
+    }
+    const textNode = first as Text;
+    if (textNode.data !== text) {
+      textNode.data = text;
+    }
+  }
+
   public setNodeStatus(id: OrbitalNodeId, patch: OrbitalNodeStatusPatch): void {
     const dom = this.nodeMap.get(id);
     if (!dom) return;
@@ -582,22 +597,18 @@ export class VisorFxController {
     if (patch.status !== undefined) {
       this.lastNodeStatusPerf.set(id, nowPerf);
       if (useInstant) {
-        kineticText.clearElement(dom.statusEl);
-        if (dom.statusEl.textContent !== patch.status) {
-          dom.statusEl.textContent = patch.status;
-        }
+        this.writeNodeTextDirect(dom.statusEl, patch.status);
       } else {
+        this.directNodeTextEls.delete(dom.statusEl);
         kineticText.morphLabel(dom.statusEl, patch.status);
       }
     }
     if (patch.detail !== undefined) {
       this.lastNodeStatusPerf.set(id, nowPerf);
       if (useInstant) {
-        kineticText.clearElement(dom.detailEl);
-        if (dom.detailEl.textContent !== patch.detail) {
-          dom.detailEl.textContent = patch.detail;
-        }
+        this.writeNodeTextDirect(dom.detailEl, patch.detail);
       } else {
+        this.directNodeTextEls.delete(dom.detailEl);
         kineticText.morphLabel(dom.detailEl, patch.detail);
       }
     }

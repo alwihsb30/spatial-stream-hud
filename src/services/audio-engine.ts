@@ -652,20 +652,20 @@ class AudioEngine {
         lfo.type = 'sine';
 
         filter.type = 'lowpass';
-        filter.Q.value = 2.2;
+        filter.Q.value = 1.35;
         gain.gain.setValueAtTime(0.0001, now);
 
         const subMix = this.ctx.createGain();
-        subMix.gain.value = 0.72;
+        subMix.gain.value = 0.48;
         const octMix = this.ctx.createGain();
-        octMix.gain.value = 0.24;
+        octMix.gain.value = 0.09;
         const detMix = this.ctx.createGain();
-        detMix.gain.value = 0.14;
+        detMix.gain.value = 0.05;
         const fifthMix = this.ctx.createGain();
-        fifthMix.gain.value = 0.16;
+        fifthMix.gain.value = 0.06;
 
         lfo.frequency.setValueAtTime(3.2, now);
-        lfoGain.gain.setValueAtTime(65, now);
+        lfoGain.gain.setValueAtTime(24, now);
         lfo.connect(lfoGain);
         lfoGain.connect(filter.frequency);
 
@@ -712,21 +712,21 @@ class AudioEngine {
       this.cogOscFifth.frequency.setTargetAtTime(126.0 * pitchMult, now, 0.09);
 
       const lfoHz = 3.1 + this.cogRevSmooth * 5.2 + this.cognitionEntropy * 1.4;
-      const lfoDepth = 60 + this.cogRevSmooth * 155;
+      const lfoDepth = 24 + this.cogRevSmooth * 58;
       this.cogLfo.frequency.setTargetAtTime(lfoHz, now, 0.08);
       this.cogLfoGain.gain.setTargetAtTime(lfoDepth, now, 0.08);
 
       const cutoff =
-        210 +
-        Math.min(280, params.tokPerSec * 0.78) +
-        this.cognitionEntropy * 110 +
-        this.cogRevSmooth * 420;
+        165 +
+        Math.min(150, params.tokPerSec * 0.45) +
+        this.cognitionEntropy * 60 +
+        this.cogRevSmooth * 210;
       this.cogFilter.frequency.setTargetAtTime(cutoff, now, 0.07);
 
       const targetVol =
-        0.068 +
-        Math.min(0.032, params.tokPerSec * 0.0001) +
-        this.cogRevSmooth * 0.045;
+        0.027 +
+        Math.min(0.013, params.tokPerSec * 0.00004) +
+        this.cogRevSmooth * 0.018;
       const standbyScale = params.standby ? 0.18 : 1;
       const speechDuckScale = params.speaking ? 0.2 : 1;
       this.cogGain.gain.setTargetAtTime(

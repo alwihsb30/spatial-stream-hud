@@ -85,12 +85,16 @@ interface LiveAgentStepDom {
   fullText: string;
 }
 
-interface LiveWireQueuedLine {
-  kind: 'header' | 'body';
+type AmbientRailTone = 'header-tx' | 'header-rx' | 'header-sys' | 'key' | 'body';
+
+interface AmbientRailQueuedLine {
   text: string;
-  lineClass?: 'key' | 'string' | 'number';
-  dir?: WiretapPacket['dir'];
+  tone: AmbientRailTone;
+  isPacketStart?: boolean;
 }
+
+const MAX_RAIL_COLS = 76;
+const MIN_RAIL_TURN_FLOOR_SEC = 15.0;
 
 const POD_HEADERS: Record<OrbitalNodeId, string> = {
   COGNITION: 'NODE 01 // COGNITION',
@@ -190,18 +194,22 @@ export class ReadoutView {
   private podSystemCardEl: HTMLElement;
   private podWiretapPreviewEl: HTMLElement;
   private podInlineWiretapJsonEl: HTMLElement;
-  private podLiveWireEl: HTMLElement;
-  private podLiveWireBodyEl: HTMLElement;
-  private podLiveWireLinesEl: HTMLElement;
-  private podLiveWireCountEl: HTMLElement;
-  private podLiveWireLedEl: HTMLElement;
-  private podLiveWireToggleBtn: HTMLButtonElement;
+  private ambientRailEl: HTMLElement;
+  private ambientRailLinesEl: HTMLElement;
+  private ambientCaretEl: HTMLSpanElement;
+  private commandCrosshairEl: HTMLElement | null;
+  private crosshairResizeObserver: ResizeObserver | null = null;
   private podWiretapPackets: WiretapPacket[] = [];
-  private liveWireLineQueue: LiveWireQueuedLine[] = [];
-  private liveWireLineAccum = 0;
-  private podLiveWirePacketCount = 0;
-  private podLiveWireCollapsed = false;
-  private podLiveWireLedTimer: number | null = null;
+  private railQueue: AmbientRailQueuedLine[] = [];
+  private railActiveLine: { textNode: Text; target: string; cursor: number } | null = null;
+  private railCharAccum = 0;
+  private railHoldSec = 0;
+  private railCurrentCps = 26;
+  private railTurnElapsedSec = 0;
+  private railPacketCounter = 0;
+  private railFadedOut = true;
+  private railHandshakeSeeded = false;
+  private railTurnGenId = 0;
   private podSelectedWireId: number | null = null;
   private podGfxBtn: HTMLButtonElement;
   private podVocalBtn: HTMLButtonElement;
@@ -240,7 +248,6 @@ export class ReadoutView {
   private memoryScrollAutoScroll!: SmartAutoFollow;
   private wirePreviewAutoScroll!: SmartAutoFollow;
   private wireJsonAutoScroll!: SmartAutoFollow;
-  private podLiveWireAutoScroll!: SmartAutoFollow;
   private podHeightFloorForStage = 0;
   private podHeightTransitionSec = 0;
   private sideSwitchState: 'IDLE' | 'EXITING' | 'REPOSITIONED' = 'IDLE';
@@ -345,14 +352,14 @@ export class ReadoutView {
     this.podSystemCardEl = document.getElementById('pod-system-card')!;
     this.podWiretapPreviewEl = document.getElementById('pod-wiretap-preview')!;
     this.podInlineWiretapJsonEl = document.getElementById('pod-inline-wiretap-json')!;
-    this.podLiveWireEl = document.getElementById('pod-live-wire')!;
-    this.podLiveWireBodyEl = document.getElementById('pod-live-wire-body')!;
-    this.podLiveWireLinesEl = document.getElementById('pod-live-wire-lines')!;
-    this.podLiveWireCountEl = document.getElementById('pod-live-wire-count')!;
-    this.podLiveWireLedEl = document.getElementById('pod-live-wire-led')!;
-    this.podLiveWireToggleBtn = document.getElementById(
-      'btn-pod-live-wire-toggle'
-    ) as HTMLButtonElement;
+    this.ambientRailEl = document.getElementById('ambient-protocol-rail')!;
+    this.ambientRailLinesEl = document.getElementById('ambient-protocol-lines')!;
+    this.ambientCaretEl = document.createElement('span');
+    this.ambientCaretEl.className = 'ambient-protocol-rail__caret';
+    this.ambientCaretEl.textContent = '▌';
+    this.ambientCaretEl.setAttribute('aria-hidden', 'true');
+    this.ambientCaretEl.hidden = true;
+    this.commandCrosshairEl = document.getElementById('command-crosshair');
     this.podGfxBtn = document.getElementById('btn-pod-gfx') as HTMLButtonElement;
     this.podVocalBtn = document.getElementById('btn-pod-vocal') as HTMLButtonElement;
     this.podSfxBtn = document.getElementById('btn-pod-sfx') as HTMLButtonElement;
@@ -369,7 +376,6 @@ export class ReadoutView {
     this.memoryScrollAutoScroll = new SmartAutoFollow(this.podScrollEl, 28);
     this.wirePreviewAutoScroll = new SmartAutoFollow(this.podWiretapPreviewEl, 28);
     this.wireJsonAutoScroll = new SmartAutoFollow(this.podInlineWiretapJsonEl, 28);
-    this.podLiveWireAutoScroll = new SmartAutoFollow(this.podLiveWireBodyEl, 28);
 
     this.initSynapseNetwork();
     this.bindEvents();
@@ -382,6 +388,26 @@ export class ReadoutView {
       () => this.updatePodHeightDeterministically({ allowShrink: true }),
       { passive: true }
     );
+
+    if (this.commandCrosshairEl) {
+      const initialH = Math.round(this.commandCrosshairEl.getBoundingClientRect().height);
+      if (initialH > 0) {
+        document.documentElement.style.setProperty('--cmd-crosshair-h', `${initialH}px`);
+      }
+      if (typeof ResizeObserver !== 'undefined') {
+        this.crosshairResizeObserver = new ResizeObserver((entries) => {
+          for (const entry of entries) {
+            const boxH = Math.round(
+              entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height + 18
+            );
+            if (boxH > 0) {
+              document.documentElement.style.setProperty('--cmd-crosshair-h', `${boxH}px`);
+            }
+          }
+        });
+        this.crosshairResizeObserver.observe(this.commandCrosshairEl);
+      }
+    }
   }
 
   private estimatePrimaryContentPx(nodeId: OrbitalNodeId): number {
@@ -434,14 +460,6 @@ export class ReadoutView {
   }
 
   private updatePodHeightDeterministically(opts: { allowShrink?: boolean } = {}): void {
-    const liveWireVisible =
-      this.openNodeId === 'COGNITION' ||
-      this.openNodeId === 'AGENT_OPS' ||
-      this.openNodeId === 'ARTIFACT_BAY' ||
-      this.openNodeId === 'MEMORY';
-    const liveWireExpanded = liveWireVisible && !this.podLiveWireCollapsed;
-    this.podEl.classList.toggle('has-live-wire-expanded', liveWireExpanded);
-
     if (!this.podEl.classList.contains('is-open') || !this.openNodeId) return;
 
     const chromeHeight = 64;
@@ -453,12 +471,9 @@ export class ReadoutView {
       TELEMETRY: 108
     };
     const headerHeight = headerHeights[this.openNodeId];
-    const wireHeight = liveWireVisible
-      ? 32 + (this.podLiveWireCollapsed ? 0 : Math.max(184, Math.min(224, window.innerHeight * 0.28)))
-      : 0;
     const maxHeight = Math.max(300, window.innerHeight - 176);
-    const fixedHeight = chromeHeight + headerHeight + wireHeight + 28;
-    const minPrimaryPx = liveWireExpanded ? (this.openNodeId === 'MEMORY' ? 236 : 220) : 124;
+    const fixedHeight = chromeHeight + headerHeight + 28;
+    const minPrimaryPx = 124;
     const availablePrimary = Math.max(minPrimaryPx, maxHeight - fixedHeight);
     const estimatedPrimary = this.estimatePrimaryContentPx(this.openNodeId);
     const contentHeight = Math.max(minPrimaryPx, Math.min(estimatedPrimary, availablePrimary));
@@ -474,23 +489,6 @@ export class ReadoutView {
       this.podEl.style.height = nextStyle;
       this.podHeightTransitionSec = 0.36;
     }
-  }
-
-  private syncLiveWireVisibility(allowShrink = false): void {
-    const visible =
-      this.openNodeId === 'COGNITION' ||
-      this.openNodeId === 'AGENT_OPS' ||
-      this.openNodeId === 'ARTIFACT_BAY' ||
-      this.openNodeId === 'MEMORY';
-    this.podLiveWireEl.classList.toggle('is-visible', visible);
-    this.podLiveWireEl.classList.toggle('is-collapsed', this.podLiveWireCollapsed);
-    this.podLiveWireEl.setAttribute('aria-hidden', String(!visible));
-    this.podLiveWireToggleBtn.setAttribute(
-      'aria-expanded',
-      String(visible && !this.podLiveWireCollapsed)
-    );
-    this.podLiveWireToggleBtn.textContent = this.podLiveWireCollapsed ? 'EXPAND' : 'COLLAPSE';
-    this.updatePodHeightDeterministically({ allowShrink });
   }
 
   public setPaletteColors(primaryHex: string, cognitionHex: string, faultHex: string): void {
@@ -825,12 +823,6 @@ export class ReadoutView {
       this.wirePreviewAutoScroll.resume(false);
     });
 
-    this.podLiveWireToggleBtn.addEventListener('click', () => {
-      audioEngine.playClickPulse();
-      this.podLiveWireCollapsed = !this.podLiveWireCollapsed;
-      this.syncLiveWireVisibility(true);
-    });
-
     this.podWiretapPreviewEl.addEventListener('click', (e) => {
       const row = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-pod-pkt-id]');
       if (!row?.dataset.podPktId) return;
@@ -1131,7 +1123,6 @@ export class ReadoutView {
     this.podEl.classList.add('is-open');
     document.body.classList.add('has-projection');
     this.standbyBtn.classList.remove('is-active');
-    this.syncLiveWireVisibility(true);
     this.renderTimelineNodes();
     if (nodeId === 'TELEMETRY') {
       this.selectLatestPodWiretapPacket();
@@ -1193,7 +1184,6 @@ export class ReadoutView {
     this.openNodeId = null;
     this.podHeightFloorForStage = 0;
     this.podEl.classList.remove('is-open');
-    this.syncLiveWireVisibility(true);
     document.body.classList.remove('has-projection');
     this.standbyBtn.classList.add('is-active');
     this.renderTimelineNodes();
@@ -2602,6 +2592,7 @@ export class ReadoutView {
     this.podHeightFloorForStage = 0;
     this.revokeUrls();
     kineticText.resetAllPhases();
+    this.resetAmbientProtocolRail(turnGenId);
     this.clearWiretapHistory();
     this.clearTransientFault();
     this.resetTurnAgentAndArtifacts();
@@ -2956,12 +2947,183 @@ export class ReadoutView {
     );
   }
 
-  private queuePodLiveWirePacket(pkt: WiretapPacket): void {
-    this.liveWireLineQueue.push({
-      kind: 'header',
-      dir: pkt.dir,
-      text: `${pkt.dir}#${String(pkt.id).padStart(3, '0')} ${pkt.kind} Δ${pkt.deltaMs}ms · ${pkt.bytes}B · ${(pkt.summary || pkt.rawLine).slice(0, 180)}`
+  private normalizeRailSegments(raw: string): string[] {
+    const clean = raw.replace(/[\r\t]+/g, ' ').replace(/\s+$/, '');
+    if (!clean.trim()) return [];
+    if (clean.length <= MAX_RAIL_COLS) return [clean];
+
+    const out: string[] = [];
+    let rest = clean;
+    while (rest.length > MAX_RAIL_COLS && out.length < 2) {
+      let cut = rest.lastIndexOf(' ', MAX_RAIL_COLS);
+      if (cut < Math.floor(MAX_RAIL_COLS * 0.45)) {
+        cut = MAX_RAIL_COLS;
+      }
+      out.push(rest.slice(0, cut).trimEnd());
+      rest = `  ${rest.slice(cut).trimStart()}`;
+    }
+    if (rest.trim()) {
+      out.push(
+        rest.length > MAX_RAIL_COLS ? `${rest.slice(0, MAX_RAIL_COLS - 1)}…` : rest
+      );
+    }
+    return out;
+  }
+
+  private enqueueAmbientLine(
+    rawText: string,
+    tone: AmbientRailTone,
+    isPacketStart = false
+  ): void {
+    const segments = this.normalizeRailSegments(rawText);
+    segments.forEach((seg, idx) => {
+      if (this.railQueue.length >= 160) {
+        this.railQueue.shift();
+      }
+      this.railQueue.push({
+        text: seg,
+        tone,
+        isPacketStart: isPacketStart && idx === 0
+      });
     });
+  }
+
+  private mountNextAmbientRailLine(): boolean {
+    const next = this.railQueue.shift();
+    if (!next) {
+      this.railActiveLine = null;
+      this.ambientCaretEl.hidden = true;
+      return false;
+    }
+
+    while (this.ambientRailLinesEl.childElementCount >= 4) {
+      this.ambientRailLinesEl.firstElementChild?.remove();
+    }
+
+    const row = document.createElement('div');
+    row.className = `ambient-protocol-rail__line ambient-protocol-rail__line--${next.tone}`;
+    const textNode = document.createTextNode('');
+    this.ambientCaretEl.hidden = false;
+    row.append(textNode, this.ambientCaretEl);
+    this.ambientRailLinesEl.appendChild(row);
+
+    this.railActiveLine = {
+      textNode,
+      target: next.text,
+      cursor: 0
+    };
+
+    if (next.isPacketStart) {
+      this.railPacketCounter += 1;
+      const queuedChars =
+        next.text.length +
+        this.railQueue.reduce((acc, item) => acc + item.text.length, 0);
+      const basePause = 0.045 + ((this.railPacketCounter * 19) % 41) * 0.001;
+      const pauseScale =
+        queuedChars > 700 ? Math.max(0.3, 700 / queuedChars) : 1.0;
+      this.railHoldSec = basePause * pauseScale;
+      this.railCharAccum = Math.min(this.railCharAccum, 1);
+    }
+    return true;
+  }
+
+  public resetAmbientProtocolRail(turnGenId: number): void {
+    this.railTurnGenId = turnGenId;
+    this.railQueue = [];
+    this.railActiveLine = null;
+    this.railCharAccum = 0;
+    this.railHoldSec = 0;
+    this.railCurrentCps = 26;
+    this.railTurnElapsedSec = 0;
+    this.railPacketCounter = 0;
+    this.railFadedOut = false;
+    this.railHandshakeSeeded = false;
+    this.ambientCaretEl.hidden = true;
+    this.ambientRailEl.classList.remove('is-active');
+    this.ambientRailLinesEl.replaceChildren();
+  }
+
+  public igniteUplinkProtocolRail(params: {
+    turnGenId: number;
+    model: string;
+    protoLabel: string;
+    temperature: number;
+    toolCount: number;
+    contextTurns: number;
+    promptBytes: number;
+    mediaCount: number;
+  }): void {
+    if (params.turnGenId !== this.railTurnGenId) {
+      this.resetAmbientProtocolRail(params.turnGenId);
+    }
+    this.railHandshakeSeeded = true;
+    this.railFadedOut = false;
+    this.ambientRailEl.classList.add('is-active');
+
+    this.enqueueAmbientLine(
+      `TX#01 // UPLINK -> ${params.model} [SSE_STREAM]`,
+      'header-tx',
+      false
+    );
+    this.enqueueAmbientLine(
+      `MANIFEST // ${params.protoLabel} · TEMP:${params.temperature.toFixed(2)} · TOOLS:${params.toolCount}_ARMED · CTX:${params.contextTurns}T`,
+      'key',
+      false
+    );
+    this.enqueueAmbientLine(
+      `PAYLOAD // TX_BYTES:${params.promptBytes}B · MEDIA:${params.mediaCount} · AUTH:VAULT_OK`,
+      'body',
+      false
+    );
+    this.enqueueAmbientLine('STATUS: AWAITING_FIRST_TOKEN...', 'header-sys', false);
+
+    if (!this.railActiveLine && this.mountNextAmbientRailLine() && this.railActiveLine) {
+      const active = this.railActiveLine as { textNode: Text; target: string; cursor: number };
+      if (active.target.length > 0) {
+        active.textNode.appendData(active.target.slice(0, 1));
+        active.cursor = 1;
+      }
+    }
+  }
+
+  public pushAmbientProtocolLine(
+    text: string,
+    tone: AmbientRailTone = 'header-rx',
+    isPacketStart = true
+  ): void {
+    if (this.railFadedOut) return;
+    this.ambientRailEl.classList.add('is-active');
+    this.enqueueAmbientLine(text, tone, isPacketStart);
+  }
+
+  public fadeOutAmbientProtocolRail(stopTypingImmediately = false): void {
+    this.railFadedOut = true;
+    this.ambientRailEl.classList.remove('is-active');
+    this.ambientCaretEl.hidden = true;
+    if (stopTypingImmediately) {
+      this.railQueue = [];
+      this.railActiveLine = null;
+      this.railCharAccum = 0;
+      this.railHoldSec = 0;
+    }
+  }
+
+  private queueAmbientProtocolPacket(pkt: WiretapPacket): void {
+    if (this.railFadedOut) return;
+    this.ambientRailEl.classList.add('is-active');
+
+    const skipDuplicateTxHeader =
+      this.railHandshakeSeeded && pkt.id === 1 && pkt.dir === 'TX' && pkt.kind === 'REQ';
+    if (!skipDuplicateTxHeader) {
+      const dirTone: AmbientRailTone =
+        pkt.dir === 'TX' ? 'header-tx' : pkt.dir === 'RX' ? 'header-rx' : 'header-sys';
+      const summaryText = (pkt.summary || pkt.rawLine || '').replace(/\s+/g, ' ').trim();
+      this.enqueueAmbientLine(
+        `RAW#${String(pkt.id).padStart(2, '0')} [${pkt.dir}/${pkt.kind}] +${pkt.deltaMs}ms · ${pkt.bytes}B // ${summaryText}`,
+        dirTone,
+        true
+      );
+    }
 
     let raw = pkt.rawJson;
     try {
@@ -2973,104 +3135,115 @@ export class ReadoutView {
     } catch {
       // Keep non-JSON protocol text as received.
     }
-    if (raw.length > 16000) raw = `${raw.slice(0, 16000)}\n// FRAME VIEW TRUNCATED`;
+    if (raw.length > 6000) raw = `${raw.slice(0, 6000)}\n// FRAME VIEW TRUNCATED`;
 
-    for (const line of raw.split('\n')) {
-      let lineClass: LiveWireQueuedLine['lineClass'];
-      if (/^\s*"(?:\\.|[^"\\])*"\s*:/.test(line)) {
-        lineClass = 'key';
-      } else if (/^\s*"(?:\\.|[^"\\])*"\s*,?$/.test(line)) {
-        lineClass = 'string';
-      } else if (/^\s*(?:-?\d|true\b|false\b|null\b)/.test(line)) {
-        lineClass = 'number';
-      }
-      this.liveWireLineQueue.push({
-        kind: 'body',
-        text: line,
-        lineClass
-      });
+    let bodyCount = 0;
+    for (const rawLine of raw.split('\n')) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || /^[{}[\]],?$/.test(trimmed)) continue;
+      const isKey = /^\s*"(?:\\.|[^"\\])*"\s*:/.test(rawLine);
+      this.enqueueAmbientLine(rawLine.trimEnd(), isKey ? 'key' : 'body', false);
+      bodyCount += 1;
+      if (bodyCount >= 4) break;
     }
   }
 
-  private tickLiveWireStream(dt: number): void {
-    if (this.liveWireLineQueue.length === 0) return;
+  private tickAmbientProtocolRail(dt: number): void {
+    if (this.railFadedOut) {
+      if (!this.ambientCaretEl.hidden) {
+        this.ambientCaretEl.hidden = true;
+      }
+      return;
+    }
 
+    if (this.turnPresentationActive) {
+      this.railTurnElapsedSec += dt;
+    }
+
+    const activeRem = this.railActiveLine
+      ? Math.max(0, this.railActiveLine.target.length - this.railActiveLine.cursor)
+      : 0;
+    let queuedChars = activeRem;
+    for (const item of this.railQueue) {
+      queuedChars += item.text.length;
+    }
+
+    if (queuedChars === 0) {
+      this.railActiveLine = null;
+      if (!this.ambientCaretEl.hidden) {
+        this.ambientCaretEl.hidden = true;
+      }
+      return;
+    }
+
+    const remainingFloorSec = Math.max(
+      2.2,
+      MIN_RAIL_TURN_FLOOR_SEC - this.railTurnElapsedSec
+    );
     const gearMult = kineticText.getGearMultiplier();
-    const linesPerSec = 42 * gearMult + this.liveWireLineQueue.length * 0.95;
-    this.liveWireLineAccum = Math.min(24, this.liveWireLineAccum + dt * linesPerSec);
-    const count = Math.floor(this.liveWireLineAccum);
-    if (count <= 0) return;
-    this.liveWireLineAccum -= count;
+    const floorCps = queuedChars / remainingFloorSec;
+    let desiredCps: number;
+    if (queuedChars <= 480) {
+      desiredCps = Math.max(18, Math.min(68, floorCps));
+    } else {
+      const heavyRamp = 48 + (queuedChars - 480) * 0.11;
+      const gearBoost = gearMult > 1.2 ? 1.25 : 1.0;
+      desiredCps = Math.min(240, Math.max(floorCps, heavyRamp) * gearBoost);
+    }
 
-    const batch = this.liveWireLineQueue.splice(0, count);
-    const excess = this.podLiveWireLinesEl.childElementCount + batch.length - 220;
-    if (excess > 0) {
-      if (!this.podLiveWireAutoScroll.isFollowing() && this.podLiveWireLinesEl.childElementCount > 0) {
-        const beforeH = this.podLiveWireBodyEl.scrollHeight;
-        for (let i = 0; i < excess; i++) {
-          this.podLiveWireLinesEl.firstElementChild?.remove();
+    this.railCurrentCps +=
+      (desiredCps - this.railCurrentCps) * (1 - Math.exp(-4.8 * dt));
+
+    if (this.railHoldSec > 0) {
+      this.railHoldSec -= dt;
+      if (this.railHoldSec > 0) {
+        if (this.ambientCaretEl.hidden) {
+          this.ambientCaretEl.hidden = false;
         }
-        const afterH = this.podLiveWireBodyEl.scrollHeight;
-        this.podLiveWireAutoScroll.adjustForEvictedHeight(Math.max(0, beforeH - afterH));
-      } else {
-        for (let i = 0; i < excess; i++) {
-          this.podLiveWireLinesEl.firstElementChild?.remove();
+        return;
+      }
+      this.railCharAccum += -this.railHoldSec * this.railCurrentCps;
+      this.railHoldSec = 0;
+    } else {
+      this.railCharAccum += dt * this.railCurrentCps;
+    }
+
+    this.railCharAccum = Math.min(18, this.railCharAccum);
+
+    while (this.railCharAccum >= 1) {
+      if (
+        !this.railActiveLine ||
+        this.railActiveLine.cursor >= this.railActiveLine.target.length
+      ) {
+        if (!this.mountNextAmbientRailLine()) {
+          this.railCharAccum = 0;
+          break;
+        }
+        if (this.railHoldSec > 0) {
+          break;
         }
       }
-    }
 
-    const fragment = document.createDocumentFragment();
-    let headerDir: WiretapPacket['dir'] | undefined;
-    for (const item of batch) {
-      const row = document.createElement('div');
-      if (item.kind === 'header') {
-        row.className = 'pod-live-wire__line pod-live-wire__line--header';
-        if (item.dir) {
-          row.dataset.dir = item.dir;
-          headerDir = item.dir;
-        }
-        this.podLiveWirePacketCount += 1;
-        this.podLiveWireCountEl.textContent = `PACKETS: ${this.podLiveWirePacketCount}`;
-      } else {
-        row.className = item.lineClass
-          ? `pod-live-wire__line pod-live-wire__line--${item.lineClass}`
-          : 'pod-live-wire__line';
+      const active = this.railActiveLine!;
+      const remInLine = active.target.length - active.cursor;
+      const stepChars = Math.min(Math.floor(this.railCharAccum), remInLine);
+      if (stepChars <= 0) break;
+
+      const slice = active.target.slice(active.cursor, active.cursor + stepChars);
+      active.textNode.appendData(slice);
+      active.cursor += stepChars;
+      this.railCharAccum -= stepChars;
+
+      if (
+        active.cursor >= active.target.length &&
+        this.railQueue.length > 0 &&
+        !this.railQueue[0].isPacketStart &&
+        queuedChars < 360
+      ) {
+        this.railHoldSec = 0.018;
+        break;
       }
-      row.textContent = item.text;
-      fragment.appendChild(row);
     }
-
-    if (headerDir) {
-      this.podLiveWireLedEl.classList.remove('is-rx', 'is-tx', 'is-sys');
-      this.podLiveWireLedEl.classList.add(
-        headerDir === 'RX' ? 'is-rx' : headerDir === 'TX' ? 'is-tx' : 'is-sys'
-      );
-      if (this.podLiveWireLedTimer !== null) window.clearTimeout(this.podLiveWireLedTimer);
-      this.podLiveWireLedTimer = window.setTimeout(() => {
-        this.podLiveWireLedTimer = null;
-        this.podLiveWireLedEl.classList.remove('is-rx', 'is-tx', 'is-sys');
-      }, 180);
-    }
-
-    this.podLiveWireLinesEl.appendChild(fragment);
-    this.podLiveWireAutoScroll.scheduleScroll();
-  }
-
-  public resetLiveWirePane(): void {
-    this.liveWireLineQueue = [];
-    this.liveWireLineAccum = 0;
-    this.podLiveWirePacketCount = 0;
-    this.podLiveWireLinesEl.replaceChildren();
-    this.podLiveWireCountEl.textContent = 'PACKETS: 0';
-    this.podLiveWireLedEl.classList.remove('is-rx', 'is-tx', 'is-sys');
-    this.podLiveWireCollapsed = false;
-    this.podLiveWireEl.classList.remove('is-collapsed');
-    if (this.podLiveWireLedTimer !== null) {
-      window.clearTimeout(this.podLiveWireLedTimer);
-      this.podLiveWireLedTimer = null;
-    }
-    this.podLiveWireAutoScroll.resume(false);
-    this.syncLiveWireVisibility(true);
   }
 
   public clearWiretapHistory(): void {
@@ -3086,7 +3259,6 @@ export class ReadoutView {
     this.podInlineWiretapJsonEl.textContent =
       '// Click any packet row above to inspect full raw JSON payload.';
     this.wirePreviewAutoScroll.resume(false);
-    this.resetLiveWirePane();
   }
 
   public clearTransientFault(): void {
@@ -3103,7 +3275,7 @@ export class ReadoutView {
     pkt: WiretapPacket,
     opts: { skipJsonReplace?: boolean } = {}
   ): void {
-    this.queuePodLiveWirePacket(pkt);
+    this.queueAmbientProtocolPacket(pkt);
     if (this.podWiretapPreviewEl.querySelector('.cognition-empty')) {
       this.podWiretapPreviewEl.replaceChildren();
     }
@@ -3255,9 +3427,6 @@ export class ReadoutView {
   }
 
   private scheduleActivePaneFollow(): void {
-    if (this.podLiveWireEl.classList.contains('is-visible') && !this.podLiveWireCollapsed) {
-      this.podLiveWireAutoScroll.scheduleScroll();
-    }
     switch (this.openNodeId) {
       case 'COGNITION':
         this.cognitionAutoScroll.scheduleScroll();
@@ -3302,7 +3471,7 @@ export class ReadoutView {
       this.sideSwitchState = 'IDLE';
     }
 
-    this.tickLiveWireStream(clampedDt);
+    this.tickAmbientProtocolRail(clampedDt);
 
     if (this.podHeightTransitionSec > 0) {
       this.podHeightTransitionSec = Math.max(0, this.podHeightTransitionSec - clampedDt);
@@ -3323,7 +3492,8 @@ export class ReadoutView {
 
     if (this.openNodeId !== 'COGNITION') return;
 
-    const isCog = state === 'COGNITION_STREAM' || state === 'UPLINK_WAIT';
+    const isCog =
+      state === 'COGNITION_STREAM' || state === 'UPLINK_WAIT' || state === 'UPLINK_INIT';
     const isFault = state === 'FAULT_RECOVERY';
     if (
       this.cogLiveActive ||
@@ -3372,7 +3542,10 @@ export class ReadoutView {
       ctx.beginPath();
 
       const isStreaming =
-        state === 'COGNITION_STREAM' || state === 'SYNTHESIS_STREAM' || state === 'UPLINK_WAIT';
+        state === 'COGNITION_STREAM' ||
+        state === 'SYNTHESIS_STREAM' ||
+        state === 'UPLINK_WAIT' ||
+        state === 'UPLINK_INIT';
 
       for (let x = 0; x <= w; x += 3) {
         const nx = x / w;

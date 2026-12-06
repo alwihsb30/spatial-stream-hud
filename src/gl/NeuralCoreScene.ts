@@ -545,6 +545,8 @@ export class NeuralCoreScene {
   private currentStateBOverdrive = 0;
   private targetImplosion = 0;
   private currentImplosion = 0;
+  private targetUplinkHandshake = 0;
+  private currentUplinkHandshake = 0;
 
   // Critically Damped 3D Ballistic Camera Director + Full-Pod Sidestep Framing
   private directorActive = false;
@@ -1346,6 +1348,10 @@ export class NeuralCoreScene {
     this.targetImplosion = THREE.MathUtils.clamp(level, 0, 1);
   }
 
+  public setUplinkHandshake(active: boolean): void {
+    this.targetUplinkHandshake = active ? 1 : 0;
+  }
+
   public computeOppositeEdgeOffsetX(dockSide: 'left' | 'right', edgeFraction = 0.24): number {
     const w = Math.max(1, window.innerWidth);
     const h = Math.max(1, window.innerHeight);
@@ -1558,6 +1564,7 @@ export class NeuralCoreScene {
   }
 
   public setState(state: SystemState): void {
+    this.targetUplinkHandshake = state === 'UPLINK_INIT' ? 1 : 0;
     switch (state) {
       case 'COGNITION_STREAM':
         this.targetStateValue = 1;
@@ -1826,6 +1833,8 @@ export class NeuralCoreScene {
       (this.targetStateBOverdrive - this.currentStateBOverdrive) * (1 - Math.exp(-7.5 * clampedDt));
     this.currentImplosion +=
       (this.targetImplosion - this.currentImplosion) * (1 - Math.exp(-16 * clampedDt));
+    this.currentUplinkHandshake +=
+      (this.targetUplinkHandshake - this.currentUplinkHandshake) * (1 - Math.exp(-5.2 * clampedDt));
 
     const ocRate =
       this.targetOvercharge > this.currentOvercharge
@@ -1888,6 +1897,7 @@ export class NeuralCoreScene {
         : 1.0;
 
     const overdriveOrbitBoost = 1 + this.currentStateBOverdrive * 1.35;
+    const uplinkOrbitBoost = 1 + this.currentUplinkHandshake * 0.70;
 
     for (const beacon of this.orbitalBeacons) {
       beacon.phase +=
@@ -1896,7 +1906,8 @@ export class NeuralCoreScene {
         this.currentMoodSpinFactor *
         this.currentOrbitalBrake *
         focusSlowdown *
-        overdriveOrbitBoost;
+        overdriveOrbitBoost *
+        uplinkOrbitBoost;
       const dockRate = 1 - Math.exp(-4.4 * clampedDt);
       const targetDockOffset =
         beacon.targetDockPhase === null
@@ -2154,9 +2165,12 @@ export class NeuralCoreScene {
       isCog * 1.25 +
       this.currentStateBOverdrive * 2.65 +
       isSynth * (0.38 + this.tokenVelocity * 0.9) +
+      this.currentUplinkHandshake * 0.24 +
       this.currentOvercharge * 3.9;
     const spinSpeed = baseSpin * this.currentMoodSpinFactor * this.currentOrbitalBrake;
     const implosionScale = 1 - this.currentImplosion * 0.22;
+    const uplinkBreath =
+      this.currentUplinkHandshake * (0.018 + 0.026 * Math.sin(this.elapsedTime * 5.0));
 
     this.rings.forEach((ring, i) => {
       const sign = i % 2 === 0 ? spinDir : -spinDir;
@@ -2171,7 +2185,8 @@ export class NeuralCoreScene {
           this.phaseLockImpulse * 0.10 +
           this.audioLevel * 0.035 +
           this.vocalPulse * 0.018 +
-          this.vocalBreath * 0.01 -
+          this.vocalBreath * 0.01 +
+          uplinkBreath * 0.45 -
           this.currentOvercharge * 0.14) *
         implosionScale *
         bootScale;
@@ -2201,6 +2216,7 @@ export class NeuralCoreScene {
     const heartPulse =
       (1 +
         0.035 * Math.sin(this.elapsedTime * 2.5) +
+        uplinkBreath +
         this.phaseLockImpulse * 0.15 +
         this.audioLevel * 0.055 +
         this.vocalPulse * 0.048 +
@@ -2218,7 +2234,7 @@ export class NeuralCoreScene {
       isFault > 0.3 ? this.faultColor : this.cognitionColor
     );
     (hu.uTime.value as number) = this.elapsedTime;
-    (hu.uCognitionFactor.value as number) = isCog;
+    (hu.uCognitionFactor.value as number) = Math.max(isCog, this.currentUplinkHandshake * 0.28);
     (hu.uStateBOverdrive.value as number) = this.currentStateBOverdrive;
     (hu.uMoodTurbulence.value as number) = this.currentMoodTurbulence;
     (hu.uVocalPulse.value as number) = this.vocalPulse;

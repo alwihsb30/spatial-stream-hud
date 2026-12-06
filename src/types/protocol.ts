@@ -3,6 +3,7 @@ export type SystemState =
   | 'VAULT_LOCKED'
   | 'STANDBY'
   | 'ARMED_INPUT'
+  | 'UPLINK_INIT'
   | 'UPLINK_WAIT'
   | 'COGNITION_STREAM'
   | 'SYNTHESIS_STREAM'
