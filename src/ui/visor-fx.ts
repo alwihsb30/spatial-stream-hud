@@ -267,15 +267,9 @@ export class VisorFxController {
     valid: false
   };
 
-  // Unified 2D FX Canvas & 1-Line Live Wire Ticker
+  // Unified 2D FX Canvas
   private fxCanvas = document.getElementById('fx-overlay-canvas') as HTMLCanvasElement;
   private fxCtx: CanvasRenderingContext2D | null;
-  private wireTickerEl = document.getElementById('live-wire-ticker')!;
-  private wireBodyEl = document.getElementById('live-wire-body')!;
-  private wireFadeTimer: number | null = null;
-  private lastWireEmitPerf = 0;
-  private pendingWireText: string | null = null;
-  private pendingWireFlushTimer: number | null = null;
   private lastTelNodeUpdatePerf = 0;
   private lastNodeStatusPerf = new Map<OrbitalNodeId, number>();
   private directNodeTextEls = new WeakSet<HTMLElement>();
@@ -1001,44 +995,10 @@ export class VisorFxController {
   }
 
   /**
-   * 1-Line Compact Live Wire Ticker (throttled trailing emit, typed at 60 CPS, dims cleanly when idle)
+   * Data-coupled tether packet impulse (visual ticker superseded by bottom-left 4-line JSON Protocol Rail)
    */
-  public pushWireTickerFrame(compactText: string): void {
+  public pushWireTickerFrame(_compactText?: string): void {
     this.tetherPacketImpulse = Math.min(1.4, this.tetherPacketImpulse + 0.55);
-    const now = performance.now();
-    const applyWire = (text: string) => {
-      this.lastWireEmitPerf = performance.now();
-      this.wireTickerEl.classList.remove('is-idle');
-      kineticText.morphLabel(this.wireBodyEl, text, { showCaret: true });
-      if (this.wireFadeTimer !== null) {
-        window.clearTimeout(this.wireFadeTimer);
-      }
-      this.wireFadeTimer = window.setTimeout(() => {
-        this.wireTickerEl.classList.add('is-idle');
-      }, 1600);
-    };
-
-    const elapsed = now - this.lastWireEmitPerf;
-    if (elapsed >= 240) {
-      this.pendingWireText = null;
-      if (this.pendingWireFlushTimer !== null) {
-        window.clearTimeout(this.pendingWireFlushTimer);
-        this.pendingWireFlushTimer = null;
-      }
-      applyWire(compactText);
-    } else {
-      this.pendingWireText = compactText;
-      if (this.pendingWireFlushTimer === null) {
-        this.pendingWireFlushTimer = window.setTimeout(() => {
-          this.pendingWireFlushTimer = null;
-          if (this.pendingWireText) {
-            const next = this.pendingWireText;
-            this.pendingWireText = null;
-            applyWire(next);
-          }
-        }, Math.max(40, 240 - elapsed));
-      }
-    }
   }
 
   /**

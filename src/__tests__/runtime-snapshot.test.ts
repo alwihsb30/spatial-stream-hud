@@ -149,7 +149,46 @@ describe('sanitized runtime snapshot schema and secret redaction', () => {
     expect(liveSnap.pod.activeNodeId).toBe('COGNITION');
     expect(liveSnap.protocolRail.queuedLines).toBe(5);
     expect(liveSnap.protocolRail.renderedDomLines).toBe(4);
+    expect(liveSnap.protocolRail.anchor).toBe('bottom-left');
+    expect(liveSnap.protocolRail.responsiveHidden).toBe(false);
+    expect(liveSnap.protocolRail.commandBarClearancePx).toBeNull();
+    expect(liveSnap.protocolRail.visibleLines).toEqual([]);
     expect(liveSnap.telemetry.tokens).toEqual({ prompt: 512, thoughts: 386, output: 318 });
+
+    const railDiagSnap = buildSanitizedRuntimeSnapshot(
+      makeBaseSnapshotInput({
+        protocolRail: {
+          active: true,
+          fadedOut: false,
+          drained: false,
+          handshakeSeeded: true,
+          handshakePhase: false,
+          streamCompleted: false,
+          queuedLines: 12,
+          queuedChars: 420,
+          renderedDomLines: 4,
+          currentCps: 98.4,
+          packetCount: 8,
+          turnGenId: 4,
+          anchor: 'bottom-left',
+          responsiveHidden: false,
+          commandBarClearancePx: 142.4,
+          visibleLines: [
+            '{"line": 0}',
+            '{"candidates": [{"content": {"parts": [{"thought": true}]}}]}',
+            '{"endpoint": "https://example.invalid/v1?key=AIzaSySecretLeak1234567890"}',
+            '{"usageMetadata": {"promptTokenCount": 512, "totalTokenCount": 898}}',
+            '{"finishReason": "STOP"}'
+          ]
+        }
+      })
+    );
+    expect(railDiagSnap.protocolRail.anchor).toBe('bottom-left');
+    expect(railDiagSnap.protocolRail.commandBarClearancePx).toBe(142);
+    expect(railDiagSnap.protocolRail.visibleLines.length).toBe(4);
+    expect(railDiagSnap.protocolRail.visibleLines.join('\n')).not.toContain('AIzaSySecretLeak');
+    expect(railDiagSnap.protocolRail.visibleLines.join('\n')).toContain('key=[REDACTED]');
+    expect(railDiagSnap.protocolRail.visibleLines.join('\n')).toContain('"totalTokenCount": 898');
 
     const demoSnap = buildSanitizedRuntimeSnapshot(
       makeBaseSnapshotInput({ demoActive: true, demoSandboxActive: true })

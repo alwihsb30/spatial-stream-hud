@@ -62,8 +62,8 @@
     <!-- Unified 2D FX Overlay Canvas (Keystroke Sparks, Conduit Beams, Radar Sonar) -->
     <canvas id="fx-overlay-canvas" aria-hidden="true"></canvas>
 
-    <!-- Authentic Machine Telemetry: 1-Line Compact Live Wire Ticker -->
-    <div class="live-wire-ticker is-idle" id="live-wire-ticker" aria-hidden="true">
+    <!-- Legacy 1-Line Live Wire Ticker (Superseded by Bottom-Left 4-Line JSON Protocol Rail) -->
+    <div class="live-wire-ticker is-idle" id="live-wire-ticker" aria-hidden="true" hidden>
       <span class="live-wire-ticker__dot"></span>
       <span class="live-wire-ticker__tag">WIRE //</span>
       <span class="live-wire-ticker__body" id="live-wire-body">IDLE</span>
@@ -506,7 +506,7 @@
         </div>
       </div>
 
-      <!-- Layer 4A: Fixed 4-Line Persistent Ambient Protocol Rail (Frameless, Above Command Crosshair) -->
+      <!-- Layer 4A: Bottom-Left 4-Line Ambient Protocol Rail (Live JSON Wire Stream) -->
       <div
         class="ambient-protocol-rail"
         id="ambient-protocol-rail"

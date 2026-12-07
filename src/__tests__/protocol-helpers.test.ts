@@ -1,15 +1,22 @@
 import { describe, expect, it } from 'vitest';
-import { buildDemoChunks } from '../services/demo-script';
+import { buildDemoChunks, DEMO_THOUGHT_SIGNATURE } from '../services/demo-script';
 import { resolveUnifiedPalette } from '../types/protocol';
 import {
+  AmbientRailQueuedLine,
   budgetToLevel,
   buildCompactRawLine,
-  extractAmbientRailPacketBodyLines,
+  buildUplinkHandshakeRailLines,
+  formatAmbientRailPacketLines,
   maskUrlKey,
+  MAX_AMBIENT_RAIL_DOM_LINES,
+  MAX_AMBIENT_RAIL_QUEUE_LINES,
   MAX_RAIL_COLS,
   normalizeMood,
   normalizeRailSegments,
+  pushBoundedAmbientRailLines,
   sanitizePayloadForWiretap,
+  sanitizeWireValueForRail,
+  serializeWireJsonLines,
   smoothDamp1D,
   softClamp
 } from '../utils/protocol-helpers';
@@ -77,51 +84,203 @@ describe('wiretap and protocol rail payload sanitization', () => {
     expect(segments[2].endsWith('…')).toBe(true);
   });
 
-  it('collapses oversized TX tools declarations and enforces adaptive body line caps', () => {
-    const hugeTxPayload = JSON.stringify({
-      tools: [{ functionDeclarations: [{ name: 'tool_a', description: 'x'.repeat(5500) }] }],
-      generationConfig: { temperature: 0.7 }
-    });
+  it('streams authentic parseable JSON wire frames for SSE chunks, tool calls, and uplink handshakes without summary stubs', () => {
+    const thoughtChunk = {
+      modelVersion: 'gemini-3.1-flash-lite',
+      candidates: [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                thought: true,
+                text: 'Evaluating relay sector 04 phase drift (+14.8ms).',
+                thoughtSignature: DEMO_THOUGHT_SIGNATURE
+              }
+            ]
+          }
+        }
+      ],
+      usageMetadata: {
+        promptTokenCount: 512,
+        thoughtsTokenCount: 48,
+        totalTokenCount: 560
+      }
+    };
 
-    const normalLines = extractAmbientRailPacketBodyLines(
-      { dir: 'TX', summary: 'POST STEP_1', rawJson: hugeTxPayload },
-      2
-    );
-    expect(normalLines.length).toBe(3);
-    expect(normalLines[0]).toEqual({ text: '  "tools": [', tone: 'key' });
-    expect(normalLines[1]).toEqual({ text: '    "[5_AEGIS_TOOLS_DECLARED]"', tone: 'body' });
+    const sanitizedThought = sanitizeWireValueForRail(thoughtChunk, { dir: 'RX' });
+    const serializedThought = serializeWireJsonLines(sanitizedThought);
+    expect(() => JSON.parse(serializedThought.join('\n'))).not.toThrow();
+    for (const line of serializedThought) {
+      expect(/^[{}[\]],?$/.test(line.trim())).toBe(false);
+    }
 
-    const throttledMed = extractAmbientRailPacketBodyLines(
-      { dir: 'RX', summary: 'delta chunk', rawJson: JSON.stringify({ a: 1, b: 2, c: 3, d: 4 }) },
-      12
-    );
-    expect(throttledMed.length).toBe(2);
-
-    const throttledHigh = extractAmbientRailPacketBodyLines(
-      { dir: 'RX', summary: 'delta chunk', rawJson: JSON.stringify({ a: 1, b: 2, c: 3, d: 4 }) },
-      25
-    );
-    expect(throttledHigh.length).toBe(1);
-
-    const milestoneBypass = extractAmbientRailPacketBodyLines(
-      {
-        dir: 'RX',
-        summary: 'usageMetadata 1216T LOCKED',
-        rawJson: JSON.stringify({ a: 1, b: 2, c: 3, d: 4 })
-      },
-      30
-    );
-    expect(milestoneBypass.length).toBe(3);
-  });
-
-  it('truncates frames over 6000 chars and handles non-JSON text cleanly', () => {
-    const giantText = `line1\n${'z'.repeat(6500)}\nline3`;
-    const lines = extractAmbientRailPacketBodyLines(
-      { dir: 'SYS', summary: 'raw frame', rawJson: giantText },
+    const railLines = formatAmbientRailPacketLines(
+      { dir: 'RX', kind: 'THOUGHT', summary: 'STEP_1 // THOUGHT // TOT:560', rawJson: JSON.stringify(thoughtChunk) },
       0
     );
-    expect(lines.length).toBe(3);
-    expect(lines[2].text).toBe('// FRAME VIEW TRUNCATED');
+    const joined = railLines.map((l) => l.text).join('\n');
+    expect(railLines[0].isPacketStart).toBe(true);
+    expect(railLines[0].tone).toBe('header-rx');
+    expect(joined).toContain('"candidates":');
+    expect(joined).toContain('"thought": true');
+    expect(joined).toContain('Evaluating relay sector 04 phase drift');
+    expect(joined).toContain(`[SIG:${DEMO_THOUGHT_SIGNATURE.length}B]`);
+    expect(joined).toContain('"thoughtsTokenCount": 48');
+    expect(joined).not.toContain('RAW#');
+    expect(joined).not.toContain('STEP_1 // THOUGHT');
+    for (const line of railLines) {
+      expect(line.text.length).toBeLessThanOrEqual(MAX_RAIL_COLS);
+    }
+
+    const toolCallChunk = {
+      functionCall: {
+        id: 'call_1_probe',
+        name: 'probe_relay_telemetry',
+        args: { sector: 'relay-sector-04', sampleWindowMs: 250 }
+      }
+    };
+    const toolLines = formatAmbientRailPacketLines(
+      { dir: 'TX', kind: 'META', summary: 'CALL probe_relay_telemetry', rawJson: JSON.stringify(toolCallChunk) },
+      0
+    );
+    const toolJoined = toolLines.map((l) => l.text).join('\n');
+    expect(toolJoined).toContain('"functionCall":');
+    expect(toolJoined).toContain('"probe_relay_telemetry"');
+    expect(toolJoined).toContain('"sampleWindowMs": 250');
+
+    const uplinkLines = buildUplinkHandshakeRailLines({
+      model: 'gemini-3.1-flash-lite',
+      protoLabel: 'LVL:HIGH',
+      temperature: 0.7,
+      toolCount: 5,
+      contextTurns: 2,
+      promptBytes: 96,
+      mediaCount: 0
+    });
+    const uplinkJoined = uplinkLines.map((l) => l.text).join('\n');
+    expect(uplinkLines.length).toBeGreaterThanOrEqual(2);
+    expect(uplinkJoined).toContain('"uplink":');
+    expect(uplinkJoined).toContain('"UPLINK_INIT"');
+    expect(uplinkJoined).toContain('"toolsDeclared": 5');
+    expect(uplinkJoined).not.toContain('MANIFEST //');
+    expect(uplinkJoined).not.toContain('PAYLOAD //');
+  });
+
+  it('redacts secrets, compacts oversized TX tools/blobs, and preserves numeric token counts', () => {
+    const hugeTxPayload = JSON.stringify({
+      endpoint: 'https://generativelanguage.googleapis.com/v1beta/models?alt=sse&key=AIzaSySuperSecret1234567890',
+      apiKey: 'AIzaSySuperSecret1234567890',
+      headers: { Authorization: 'Bearer ya29.secretToken999' },
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { inlineData: { mimeType: 'image/webp', data: 'B'.repeat(4096) } },
+            { text: 'inspect sector' }
+          ]
+        }
+      ],
+      tools: [
+        {
+          functionDeclarations: [
+            { name: 'query_neural_vault', description: 'x'.repeat(5500) },
+            { name: 'inspect_system_telemetry', description: 'y'.repeat(200) }
+          ]
+        }
+      ],
+      generationConfig: { temperature: 0.7 },
+      usageMetadata: { promptTokenCount: 512, thoughtsTokenCount: 128, totalTokenCount: 640 }
+    });
+
+    const txLines = formatAmbientRailPacketLines(
+      { dir: 'TX', kind: 'REQ', summary: 'POST STEP_1', rawJson: hugeTxPayload },
+      0
+    );
+    const txJoined = txLines.map((l) => l.text).join('\n');
+    expect(txLines[0].tone).toBe('header-tx');
+    expect(txJoined).toContain('[IMAGE_BLOB:3KB]');
+    expect(txJoined).toContain('"query_neural_vault"');
+    expect(txJoined).toContain('"inspect_system_telemetry"');
+    expect(txJoined).toContain('"apiKey": "[REDACTED]"');
+    expect(txJoined).toContain('"Authorization": "[REDACTED]"');
+    expect(txJoined).not.toContain('AIzaSySuperSecret');
+    expect(txJoined).not.toContain('ya29.secretToken999');
+    expect(txJoined).not.toContain('B'.repeat(120));
+    expect(txJoined).toContain('"promptTokenCount": 512');
+    expect(txJoined).toContain('"totalTokenCount": 640');
+  });
+
+  it('handles non-JSON frames, adaptive high-rate backpressure, and bounded 220-line queue caps', () => {
+    const rawErrLines = formatAmbientRailPacketLines(
+      {
+        dir: 'SYS',
+        kind: 'ERR',
+        summary: 'TIMEOUT',
+        rawJson: 'Uplink timed out on ?key=AIzaSyLeakedSecret1234567890'
+      },
+      0
+    );
+    const rawErrJoined = rawErrLines.map((l) => l.text).join('\n');
+    expect(rawErrJoined).toContain('"wireFrame":');
+    expect(rawErrJoined).not.toContain('AIzaSyLeakedSecret');
+    expect(rawErrJoined).toContain('REDACTED');
+
+    const rapidDelta = JSON.stringify({
+      modelVersion: 'gemini-3.1-flash-lite',
+      candidates: [
+        { content: { parts: [{ thought: true, text: 'Rapid streaming token chunk delta payload text.' }] } }
+      ],
+      usageMetadata: { promptTokenCount: 512, thoughtsTokenCount: 92, totalTokenCount: 604 }
+    });
+    const medLines = formatAmbientRailPacketLines(
+      { dir: 'RX', kind: 'THOUGHT', summary: 'delta chunk', rawJson: rapidDelta },
+      30
+    );
+    const highLines = formatAmbientRailPacketLines(
+      { dir: 'RX', kind: 'THOUGHT', summary: 'delta chunk', rawJson: rapidDelta },
+      70
+    );
+    expect(medLines.length).toBeLessThanOrEqual(5);
+    expect(highLines.length).toBeLessThanOrEqual(3);
+    expect(highLines.map((l) => l.text).join('\n')).toContain('"candidates":');
+
+    const milestoneLines = formatAmbientRailPacketLines(
+      {
+        dir: 'RX',
+        kind: 'META',
+        summary: 'usageMetadata 1216T LOCKED',
+        rawJson: JSON.stringify({
+          status: 200,
+          modelVersion: 'gemini-3.1-flash-lite',
+          usageMetadata: {
+            promptTokenCount: 512,
+            thoughtsTokenCount: 386,
+            candidatesTokenCount: 318,
+            totalTokenCount: 1216
+          },
+          finishReason: 'STOP'
+        })
+      },
+      90
+    );
+    expect(milestoneLines.map((l) => l.text).join('\n')).toContain('"totalTokenCount": 1216');
+
+    expect(MAX_AMBIENT_RAIL_DOM_LINES).toBe(4);
+    expect(MAX_AMBIENT_RAIL_QUEUE_LINES).toBe(220);
+
+    const queue: AmbientRailQueuedLine[] = [];
+    for (let i = 0; i < 120; i++) {
+      pushBoundedAmbientRailLines(queue, [
+        { text: `{"seq": ${i}, "phase": "THOUGHT",`, tone: 'header-rx', isPacketStart: true },
+        { text: `  "delta": "chunk_${i}",`, tone: 'key', isPacketStart: false },
+        { text: `  "tokens": ${500 + i}}`, tone: 'key', isPacketStart: false }
+      ]);
+      expect(queue.length).toBeLessThanOrEqual(MAX_AMBIENT_RAIL_QUEUE_LINES);
+    }
+    expect(queue.length).toBeLessThanOrEqual(MAX_AMBIENT_RAIL_QUEUE_LINES);
+    expect(queue[0].isPacketStart).toBe(true);
+    expect(queue[queue.length - 1].text).toContain('"tokens": 619');
   });
 });
 
