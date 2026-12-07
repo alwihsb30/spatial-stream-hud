@@ -1,6 +1,5 @@
 import {
   AgentToolName,
-  CoreMood,
   GeminiContent,
   GeminiPart,
   StreamRequestConfig,
@@ -9,6 +8,13 @@ import {
   WorkerInMessage,
   WorkerOutMessage
 } from '../types/protocol';
+import {
+  budgetToLevel,
+  buildCompactRawLine,
+  maskUrlKey,
+  normalizeMood,
+  sanitizePayloadForWiretap
+} from '../utils/protocol-helpers';
 import { renderMarkdownSafe } from '../utils/safe-markdown';
 
 const ctx = self as unknown as {
@@ -23,15 +29,6 @@ const CONNECT_TIMEOUT_MS = 20000;
 const CHUNK_TIMEOUT_MS = 25000;
 const TOOL_EXEC_TIMEOUT_MS = 20000;
 const MAX_AGENT_STEPS = 3;
-
-const VALID_MOODS: ReadonlySet<CoreMood> = new Set([
-  'CALM',
-  'ANALYTICAL',
-  'EMPATHETIC',
-  'TACTICAL_ALERT',
-  'CREATIVE',
-  'RESOLUTE'
-]);
 
 const AGENT_FUNCTION_DECLARATIONS = [
   {
@@ -172,43 +169,6 @@ function clearPendingToolsForRequest(reason: string): void {
   }
 }
 
-function sanitizePayloadForWiretap(body: unknown): string {
-  try {
-    const clone = JSON.parse(
-      JSON.stringify(body, (key, value) => {
-        if (key === 'data' && typeof value === 'string' && value.length > 100) {
-          return `[IMAGE_BLOB: ${Math.max(1, Math.round((value.length * 0.75) / 1024))}KB]`;
-        }
-        return value;
-      })
-    );
-    return JSON.stringify(clone, null, 2);
-  } catch {
-    return String(body);
-  }
-}
-
-function buildCompactRawLine(rawObjOrStr: unknown): string {
-  try {
-    if (typeof rawObjOrStr === 'string') {
-      return rawObjOrStr.replace(/\s+/g, ' ').slice(0, 180);
-    }
-    const compact = JSON.stringify(rawObjOrStr, (key, value) => {
-      if (key === 'data' && typeof value === 'string' && value.length > 100) {
-        return `[IMAGE_BLOB:${Math.max(1, Math.round((value.length * 0.75) / 1024))}KB]`;
-      }
-      return value;
-    });
-    return compact.slice(0, 190);
-  } catch {
-    return String(rawObjOrStr).slice(0, 180);
-  }
-}
-
-function maskUrlKey(url: string): string {
-  return url.replace(/([?&]key=)[^&]+/gi, '$1***REDACTED***');
-}
-
 function flushWiretapPackets(): void {
   if (pendingWireFlushTimer !== null) {
     clearTimeout(pendingWireFlushTimer);
@@ -260,13 +220,6 @@ function emitWiretap(
   return deltaMs;
 }
 
-function budgetToLevel(budget: number): ThinkingLevel {
-  if (budget <= 128) return 'MINIMAL';
-  if (budget <= 768) return 'LOW';
-  if (budget < 2048) return 'MEDIUM';
-  return 'HIGH';
-}
-
 function buildRequestBody(
   cfg: StreamRequestConfig,
   contents: GeminiContent[],
@@ -304,21 +257,6 @@ function buildRequestBody(
 
   const protocolLabel = mode === 'LEVEL' ? `LVL:${level}` : `BDG:${cfg.thinkingBudget}`;
   return { body, protocolLabel };
-}
-
-function normalizeMood(rawMood: string): CoreMood {
-  const upper = rawMood.trim().toUpperCase();
-  if (VALID_MOODS.has(upper as CoreMood)) {
-    return upper as CoreMood;
-  }
-  if (upper.includes('ALERT') || upper.includes('WARN') || upper.includes('URGENT')) {
-    return 'TACTICAL_ALERT';
-  }
-  if (upper.includes('EMP')) return 'EMPATHETIC';
-  if (upper.includes('CREA')) return 'CREATIVE';
-  if (upper.includes('ANALY') || upper.includes('TECH')) return 'ANALYTICAL';
-  if (upper.includes('CALM')) return 'CALM';
-  return 'RESOLUTE';
 }
 
 interface ParsedGeminiCandidatePart {

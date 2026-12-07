@@ -1,0 +1,293 @@
+import { describe, expect, it } from 'vitest';
+import {
+  AegisRuntimeSnapshotInput,
+  buildSanitizedRuntimeSnapshot,
+  isSensitiveFieldKey,
+  MAX_RUNTIME_EVENTS,
+  pushBoundedRuntimeEvent,
+  RuntimeEventEntry,
+  sanitizeDiagnosticString,
+  sanitizeSnapshotData,
+  shouldTriggerSnapshotShortcut
+} from '../utils/runtime-snapshot';
+
+function makeBaseSnapshotInput(
+  overrides: Partial<AegisRuntimeSnapshotInput> = {}
+): AegisRuntimeSnapshotInput {
+  return {
+    capturedAtIso: '2026-12-07T08:00:00.000Z',
+    uptimeMs: 12345.6,
+    demoActive: false,
+    demoSandboxActive: false,
+    presentationActive: false,
+    vaultConfigured: true,
+    viewport: {
+      width: 1920,
+      height: 1080,
+      devicePixelRatio: 1.5,
+      documentHidden: false
+    },
+    system: {
+      state: 'STANDBY',
+      theme: 'OBSIDIAN_ARC',
+      gfxMode: 'OVERDRIVE',
+      mood: 'CALM',
+      focusTopic: 'STANDBY',
+      audio: {
+        sfxMuted: false,
+        vocalOutEnabled: true,
+        ttsSpeaking: false,
+        micActive: false
+      },
+      kernel: {
+        personaId: 'architect',
+        temperature: 0.7,
+        thinkingMode: 'LEVEL',
+        thinkingLevel: 'HIGH',
+        thinkingBudget: 4096
+      }
+    },
+    camera: {
+      focusedNodeId: 'COGNITION',
+      hasActiveSatelliteFocus: true,
+      hasManualFocusDisplacement: false,
+      cameraSettled: true,
+      flightProgress: 1,
+      zoomRatio: 2.1543,
+      fov: 42.5,
+      rackFocus: 0.85,
+      orbitalBrake: 0.9,
+      orbitYaw: 0.1234,
+      orbitPitch: -0.0512,
+      camPos: [1.234, 0.567, 3.891],
+      camLook: [0.1, 0.2, 0.3],
+      director: {
+        target: 'COGNITION',
+        zone: 'left-upper',
+        gear: 'STATE_A',
+        gearMultiplier: 1.0,
+        manualOverride: false,
+        queuedSatellites: 1,
+        answerStaged: false
+      }
+    },
+    pod: {
+      open: true,
+      activeNodeId: 'COGNITION',
+      displayedPaneId: 'COGNITION',
+      zone: 'left-upper',
+      dockSide: 'left',
+      shellAnimState: 'OPEN_STEADY',
+      pointerInside: false,
+      interactionPaused: false,
+      paneStreaming: true,
+      autoBloomNodeId: 'COGNITION',
+      lockedBrakeNodeId: 'COGNITION',
+      stagedArtifactsCount: 2,
+      agentStepsCount: 4,
+      storedTurnsCount: 3
+    },
+    protocolRail: {
+      active: true,
+      fadedOut: false,
+      drained: false,
+      handshakeSeeded: true,
+      handshakePhase: false,
+      streamCompleted: false,
+      queuedLines: 5,
+      queuedChars: 240,
+      renderedDomLines: 4,
+      currentCps: 74.24,
+      packetCount: 12,
+      turnGenId: 3
+    },
+    telemetry: {
+      httpStatus: 200,
+      modelVersion: 'gemini-3.1-flash-lite',
+      ttfbMs: 118,
+      lastDeltaMs: 14,
+      tokPerSec: 68.44,
+      tokens: {
+        prompt: 512,
+        thoughts: 386,
+        output: 318
+      },
+      signatureBytes: 164,
+      exposure: 0.96,
+      bloomThreshold: 0.64,
+      corePulseActive: false,
+      kineticActiveStreams: 2
+    },
+    recentEvents: [
+      {
+        seq: 1,
+        tsIso: '2026-12-07T07:59:58.000Z',
+        elapsedMs: 10000,
+        kind: 'STATE',
+        summary: 'BOOT_CHECK -> STANDBY'
+      }
+    ],
+    ...overrides
+  };
+}
+
+describe('sanitized runtime snapshot schema and secret redaction', () => {
+  it('captures complete structured runtime state for LIVE and DEMO_SANDBOX modes', () => {
+    const liveSnap = buildSanitizedRuntimeSnapshot(makeBaseSnapshotInput());
+    expect(liveSnap.schemaVersion).toBe('aegis-runtime-snapshot/v1');
+    expect(liveSnap.environment.mode).toBe('LIVE');
+    expect(liveSnap.environment.vaultConfigured).toBe(true);
+    expect(liveSnap.environment.viewport).toEqual({
+      width: 1920,
+      height: 1080,
+      devicePixelRatio: 1.5,
+      documentHidden: false
+    });
+    expect(liveSnap.camera.focusedNodeId).toBe('COGNITION');
+    expect(liveSnap.camera.cameraSettled).toBe(true);
+    expect(liveSnap.camera.zoomRatio).toBe(2.154);
+    expect(liveSnap.pod.activeNodeId).toBe('COGNITION');
+    expect(liveSnap.protocolRail.queuedLines).toBe(5);
+    expect(liveSnap.protocolRail.renderedDomLines).toBe(4);
+    expect(liveSnap.telemetry.tokens).toEqual({ prompt: 512, thoughts: 386, output: 318 });
+
+    const demoSnap = buildSanitizedRuntimeSnapshot(
+      makeBaseSnapshotInput({ demoActive: true, demoSandboxActive: true })
+    );
+    expect(demoSnap.environment.mode).toBe('DEMO_SANDBOX');
+    expect(demoSnap.environment.demoActive).toBe(true);
+    expect(demoSnap.environment.demoSandboxActive).toBe(true);
+  });
+
+  it('redacts API keys, auth headers, bearer tokens, and secret query strings at any depth', () => {
+    const dirty = {
+      apiKey: 'AIzaSyD1234567890abcdefghijk',
+      'x-goog-api-key': 'secret-header-val',
+      authorization: 'Bearer ya29.a0AfH6SMBxSecretTokenValue12345',
+      nested: {
+        authToken: 'tok_987654321',
+        password: 'hunter2',
+        cookie: 'sid=xyz',
+        clientSecret: 's3cr3t',
+        errorText:
+          'POST https://generativelanguage.googleapis.com/v1beta/models?alt=sse&key=AIzaSySecretKey1234567890 failed with Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig and sk-proj1234567890abcdef1234'
+      },
+      metrics: {
+        promptTokens: 512,
+        thoughtsTokens: 386,
+        outputTokens: 318,
+        totalTokens: 1216,
+        tokPerSec: 68.4
+      }
+    };
+
+    const clean = sanitizeSnapshotData(dirty);
+    expect(clean.apiKey).toBe('[REDACTED]');
+    expect(clean['x-goog-api-key']).toBe('[REDACTED]');
+    expect(clean.authorization).toBe('[REDACTED]');
+    expect(clean.nested.authToken).toBe('[REDACTED]');
+    expect(clean.nested.password).toBe('[REDACTED]');
+    expect(clean.nested.cookie).toBe('[REDACTED]');
+    expect(clean.nested.clientSecret).toBe('[REDACTED]');
+    expect(clean.nested.errorText).not.toContain('AIzaSy');
+    expect(clean.nested.errorText).not.toContain('eyJhbGci');
+    expect(clean.nested.errorText).not.toContain('sk-proj');
+    expect(clean.nested.errorText).toContain('key=[REDACTED]');
+    expect(clean.nested.errorText).toContain('Bearer [REDACTED]');
+
+    // Numeric telemetry token counters must remain untouched
+    expect(clean.metrics).toEqual({
+      promptTokens: 512,
+      thoughtsTokens: 386,
+      outputTokens: 318,
+      totalTokens: 1216,
+      tokPerSec: 68.4
+    });
+    expect(isSensitiveFieldKey('promptTokens')).toBe(false);
+    expect(isSensitiveFieldKey('thoughtsTokens')).toBe(false);
+    expect(isSensitiveFieldKey('apiKey')).toBe(true);
+    expect(isSensitiveFieldKey('Authorization')).toBe(true);
+  });
+
+  it('sanitizes standalone diagnostic strings containing inline credentials', () => {
+    const raw =
+      'ERR x-goog-api-key: AIzaSy0987654321abcdefghij | Basic dXNlcjpwYXNzMTIzNA== | ya29.abc123.def456';
+    const out = sanitizeDiagnosticString(raw);
+    expect(out).not.toContain('AIzaSy');
+    expect(out).not.toContain('dXNlcjpwYXNz');
+    expect(out).not.toContain('ya29.abc123');
+    expect(out).toContain('Basic [REDACTED]');
+    expect(out).toContain('[REDACTED_TOKEN]');
+  });
+
+  it('enforces bounded ring buffer size and redacts secrets in logged events', () => {
+    const buf: RuntimeEventEntry[] = [];
+    for (let i = 1; i <= MAX_RUNTIME_EVENTS + 10; i++) {
+      pushBoundedRuntimeEvent(buf, {
+        seq: i,
+        tsIso: `2026-12-07T08:00:${String(i).padStart(2, '0')}.000Z`,
+        elapsedMs: i * 100,
+        kind: 'ERROR',
+        summary: `req ${i} failed on ?key=AIzaSyLeakedKey1234567890`
+      });
+    }
+
+    expect(buf.length).toBe(MAX_RUNTIME_EVENTS);
+    expect(buf[0].seq).toBe(11);
+    expect(buf[buf.length - 1].seq).toBe(MAX_RUNTIME_EVENTS + 10);
+    expect(buf[buf.length - 1].summary).toContain('?key=[REDACTED]');
+    expect(buf[buf.length - 1].summary).not.toContain('AIzaSy');
+  });
+});
+
+describe('Alt+Shift+D shortcut guard', () => {
+  const validEv = {
+    altKey: true,
+    shiftKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    repeat: false,
+    isComposing: false,
+    code: 'KeyD',
+    key: 'D'
+  };
+
+  it('triggers on Alt+Shift+D when not typing in inputs or vault modal', () => {
+    expect(shouldTriggerSnapshotShortcut(validEv, { activeTagName: 'BODY' })).toBe(true);
+    // Allow when CMD:// textarea is focused but empty (e.g. immediately after submitting /demo)
+    expect(
+      shouldTriggerSnapshotShortcut(validEv, {
+        activeTagName: 'TEXTAREA',
+        activeInputValueLength: 0
+      })
+    ).toBe(true);
+    // macOS Option+Shift+D produces non-ASCII key while code remains KeyD
+    expect(shouldTriggerSnapshotShortcut({ ...validEv, key: 'Î', code: 'KeyD' })).toBe(true);
+  });
+
+  it('blocks AltGr/Ctrl/Meta, key repeat, IME composing, vault modal, and active typing in CMD:// or Pod inputs', () => {
+    expect(shouldTriggerSnapshotShortcut({ ...validEv, altKey: false })).toBe(false);
+    expect(shouldTriggerSnapshotShortcut({ ...validEv, shiftKey: false })).toBe(false);
+    expect(shouldTriggerSnapshotShortcut({ ...validEv, ctrlKey: true })).toBe(false);
+    expect(shouldTriggerSnapshotShortcut({ ...validEv, metaKey: true })).toBe(false);
+    expect(shouldTriggerSnapshotShortcut({ ...validEv, repeat: true })).toBe(false);
+    expect(shouldTriggerSnapshotShortcut({ ...validEv, isComposing: true })).toBe(false);
+    expect(shouldTriggerSnapshotShortcut({ ...validEv, code: 'KeyS', key: 'S' })).toBe(false);
+
+    expect(shouldTriggerSnapshotShortcut(validEv, { vaultModalOpen: true })).toBe(false);
+    expect(
+      shouldTriggerSnapshotShortcut(validEv, { activeTagName: 'INPUT', activeInputType: 'password' })
+    ).toBe(false);
+    expect(
+      shouldTriggerSnapshotShortcut(validEv, { activeTagName: 'INPUT', activeInputType: 'search' })
+    ).toBe(false);
+    expect(shouldTriggerSnapshotShortcut(validEv, { activeTagName: 'SELECT' })).toBe(false);
+    expect(
+      shouldTriggerSnapshotShortcut(validEv, {
+        activeTagName: 'TEXTAREA',
+        activeInputValueLength: 14
+      })
+    ).toBe(false);
+    expect(shouldTriggerSnapshotShortcut(validEv, { isContentEditable: true })).toBe(false);
+  });
+});

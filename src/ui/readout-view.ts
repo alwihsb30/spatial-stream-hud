@@ -15,6 +15,12 @@ import {
   TurnRecord,
   WiretapPacket
 } from '../types/protocol';
+import {
+  extractAmbientRailPacketBodyLines,
+  normalizeRailSegments,
+  smoothDamp1D,
+  softClamp
+} from '../utils/protocol-helpers';
 import { escapeHtml, renderArtifactSafe } from '../utils/safe-markdown';
 import { KineticProfile, kineticText } from './kinetic-text';
 import { SmartAutoFollow } from './smart-scroll';
@@ -134,8 +140,6 @@ interface AmbientRailQueuedLine {
   isPacketStart?: boolean;
 }
 
-const MAX_RAIL_COLS = 76;
-
 const POD_HEADERS: Record<OrbitalNodeId, string> = {
   COGNITION: 'NODE 01 // COGNITION',
   AGENT_OPS: 'NODE 02 // AGENT_OPS',
@@ -171,38 +175,6 @@ function computeShannonEntropy(str: string): number {
     entropy -= p * Math.log2(p);
   }
   return entropy;
-}
-
-function smoothDamp1D(
-  current: number,
-  target: number,
-  velRef: { value: number },
-  smoothTime: number,
-  dt: number
-): number {
-  const safeTime = Math.max(0.001, smoothTime);
-  const omega = 2 / safeTime;
-  const x = omega * dt;
-  const exp = 1 / (1 + x + 0.48 * x * x + 0.235 * x * x * x);
-  const change = current - target;
-  const temp = (velRef.value + omega * change) * dt;
-  velRef.value = (velRef.value - omega * temp) * exp;
-  return target + (change + temp) * exp;
-}
-
-function softClamp(val: number, min: number, max: number, knee = 26): number {
-  if (max <= min) return min;
-  const safeKnee = Math.min(knee, (max - min) * 0.45);
-  if (safeKnee < 1) return Math.max(min, Math.min(max, val));
-  if (val < min + safeKnee) {
-    const over = min + safeKnee - val;
-    return min + safeKnee - safeKnee * Math.tanh(over / safeKnee);
-  }
-  if (val > max - safeKnee) {
-    const over = val - (max - safeKnee);
-    return max - safeKnee + safeKnee * Math.tanh(over / safeKnee);
-  }
-  return val;
 }
 
 export class ReadoutView {
@@ -1344,6 +1316,85 @@ export class ReadoutView {
 
   public getStoredTurnCount(): number {
     return this.turns.length;
+  }
+
+  public getRuntimeDiagnostics(): {
+    demoSandboxActive: boolean;
+    pod: {
+      open: boolean;
+      activeNodeId: OrbitalNodeId | null;
+      displayedPaneId: OrbitalNodeId | null;
+      zone: PodZone | 'NONE';
+      dockSide: 'left' | 'right' | 'NONE';
+      shellAnimState: string;
+      pointerInside: boolean;
+      interactionPaused: boolean;
+      paneStreaming: boolean;
+      stagedArtifactsCount: number;
+      agentStepsCount: number;
+      storedTurnsCount: number;
+    };
+    protocolRail: {
+      active: boolean;
+      fadedOut: boolean;
+      drained: boolean;
+      handshakeSeeded: boolean;
+      handshakePhase: boolean;
+      streamCompleted: boolean;
+      queuedLines: number;
+      queuedChars: number;
+      renderedDomLines: number;
+      currentCps: number;
+      packetCount: number;
+      turnGenId: number;
+    };
+  } {
+    const open = Boolean(this.openNodeId) && this.shellAnimState !== 'CLOSING';
+    const dockSide: 'left' | 'right' | 'NONE' = this.openNodeId
+      ? this.activePodZone.startsWith('left')
+        ? 'left'
+        : 'right'
+      : 'NONE';
+    const activeRem = this.railActiveLine
+      ? Math.max(0, this.railActiveLine.target.length - this.railActiveLine.cursor)
+      : 0;
+    let queuedChars = activeRem;
+    for (const item of this.railQueue) {
+      queuedChars += item.text.length;
+    }
+    return {
+      demoSandboxActive: this.demoSandboxActive,
+      pod: {
+        open,
+        activeNodeId: this.openNodeId,
+        displayedPaneId: this.displayedPaneId,
+        zone: this.openNodeId ? this.activePodZone : 'NONE',
+        dockSide,
+        shellAnimState: this.shellAnimState,
+        pointerInside: this.podPointerInside,
+        interactionPaused:
+          (this.shellAnimState === 'OPEN_STEADY' || this.shellAnimState === 'ENTERING') &&
+          this.podInteractionHoldSec > 0,
+        paneStreaming: this.isActivePaneStreaming(this.openNodeId),
+        stagedArtifactsCount: this.currentArtifacts.length,
+        agentStepsCount: this.currentAgentSteps.length,
+        storedTurnsCount: this.turns.length
+      },
+      protocolRail: {
+        active: !this.railFadedOut,
+        fadedOut: this.railFadedOut,
+        drained: this.isAmbientRailDrained(),
+        handshakeSeeded: this.railHandshakeSeeded,
+        handshakePhase: this.railHandshakePhase,
+        streamCompleted: this.railStreamCompleted,
+        queuedLines: this.railQueue.length,
+        queuedChars,
+        renderedDomLines: this.ambientRailLinesEl.childElementCount,
+        currentCps: Number(this.railCurrentCps.toFixed(1)),
+        packetCount: this.railPacketCounter,
+        turnGenId: this.railTurnGenId
+      }
+    };
   }
 
   public togglePod(nodeId: OrbitalNodeId): void {
@@ -3478,35 +3529,12 @@ export class ReadoutView {
     );
   }
 
-  private normalizeRailSegments(raw: string): string[] {
-    const clean = raw.replace(/[\r\t]+/g, ' ').replace(/\s+$/, '');
-    if (!clean.trim()) return [];
-    if (clean.length <= MAX_RAIL_COLS) return [clean];
-
-    const out: string[] = [];
-    let rest = clean;
-    while (rest.length > MAX_RAIL_COLS && out.length < 2) {
-      let cut = rest.lastIndexOf(' ', MAX_RAIL_COLS);
-      if (cut < Math.floor(MAX_RAIL_COLS * 0.45)) {
-        cut = MAX_RAIL_COLS;
-      }
-      out.push(rest.slice(0, cut).trimEnd());
-      rest = `  ${rest.slice(cut).trimStart()}`;
-    }
-    if (rest.trim()) {
-      out.push(
-        rest.length > MAX_RAIL_COLS ? `${rest.slice(0, MAX_RAIL_COLS - 1)}…` : rest
-      );
-    }
-    return out;
-  }
-
   private enqueueAmbientLine(
     rawText: string,
     tone: AmbientRailTone,
     isPacketStart = false
   ): void {
-    const segments = this.normalizeRailSegments(rawText);
+    const segments = normalizeRailSegments(rawText);
     segments.forEach((seg, idx) => {
       if (this.railQueue.length >= 220) {
         this.railQueue.shift();
@@ -3686,35 +3714,9 @@ export class ReadoutView {
       );
     }
 
-    let raw = pkt.rawJson;
-    try {
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-      if (pkt.dir === 'TX' && raw.length > 5000 && Array.isArray(parsed.tools)) {
-        parsed.tools = ['[5_AEGIS_TOOLS_DECLARED]'];
-      }
-      raw = JSON.stringify(parsed, null, 2);
-    } catch {
-      // Keep non-JSON protocol text as received.
-    }
-    if (raw.length > 6000) raw = `${raw.slice(0, 6000)}\n// FRAME VIEW TRUNCATED`;
-
-    const isMilestone =
-      pkt.summary.includes('usageMetadata') || pkt.summary.includes('MEMORY_VAULT');
-    const maxBodyLines =
-      this.railQueue.length >= 22 && !isMilestone
-        ? 1
-        : this.railQueue.length >= 10 && !isMilestone
-          ? 2
-          : 3;
-
-    let bodyCount = 0;
-    for (const rawLine of raw.split('\n')) {
-      const trimmed = rawLine.trim();
-      if (!trimmed || /^[{}[\]],?$/.test(trimmed)) continue;
-      const isKey = /^\s*"(?:\\.|[^"\\])*"\s*:/.test(rawLine);
-      this.enqueueAmbientLine(rawLine.trimEnd(), isKey ? 'key' : 'body', false);
-      bodyCount += 1;
-      if (bodyCount >= maxBodyLines) break;
+    const bodyLines = extractAmbientRailPacketBodyLines(pkt, this.railQueue.length);
+    for (const entry of bodyLines) {
+      this.enqueueAmbientLine(entry.text, entry.tone, false);
     }
   }
 

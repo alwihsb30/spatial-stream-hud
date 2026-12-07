@@ -8,3 +8,12 @@ dist-ssr/
 *.log
 .DS_Store
 Thumbs.db
+
+# Local AI agent governance & instruction files
+.antigravity/
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.cursor/
+.cursorrules
+.windsurfrules
