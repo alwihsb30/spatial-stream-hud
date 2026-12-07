@@ -364,10 +364,13 @@ export class TactileHudController {
         this.smoothCursorX - this.coreScreenX,
         this.smoothCursorY - this.coreScreenY
       );
-      const overCore = distToCore <= Math.max(58, this.coreScreenRadius * 0.58);
-      const isLockedTarget = Boolean(this.activeTargetId) || overCore;
       const isPodReadable =
         this.overPodSurface && (this.podEl?.classList.contains('is-open') ?? false);
+      const overCore =
+        !isPodReadable &&
+        !this.overOtherTextSurface &&
+        distToCore <= Math.max(58, Math.min(this.coreScreenRadius * 0.45, window.innerHeight * 0.34));
+      const isLockedTarget = Boolean(this.activeTargetId) || overCore;
       const isTextDim = !isLockedTarget && (isPodReadable || this.overOtherTextSurface);
 
       this.cursorReticleHost.classList.toggle('is-target-lock', isLockedTarget);

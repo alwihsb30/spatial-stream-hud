@@ -505,7 +505,7 @@ export class ReadoutView {
     if (viewportW <= 820) {
       return Math.max(200, viewportW - 28);
     }
-    return Math.min(548, Math.max(336, Math.round(viewportW * 0.37)));
+    return Math.min(488, Math.max(332, Math.round(viewportW * 0.315)));
   }
 
   private computePodMaxHeightPx(): number {
@@ -513,7 +513,7 @@ export class ReadoutView {
     if (window.innerWidth <= 820) {
       return Math.max(240, Math.min(Math.round(vh * 0.54), vh - 196));
     }
-    return Math.max(260, Math.min(Math.round(vh * 0.56), vh - 220));
+    return Math.max(252, Math.min(Math.round(vh * 0.50), vh - 236));
   }
 
   private initPodSizingObserver(): void {
@@ -649,7 +649,7 @@ export class ReadoutView {
     const availablePrimary = Math.max(minPrimaryPx, maxHeight - fixedHeight);
     const estimatedPrimary = this.estimatePrimaryContentPx(this.openNodeId);
     const contentHeight = Math.max(minPrimaryPx, Math.min(estimatedPrimary, availablePrimary));
-    const minHeight = window.innerWidth <= 820 ? 220 : 244;
+    const minHeight = window.innerWidth <= 820 ? 220 : 236;
     let targetHeight = Math.round(
       Math.max(minHeight, Math.min(maxHeight, fixedHeight + contentHeight))
     );
@@ -1327,6 +1327,15 @@ export class ReadoutView {
 
   public getOpenNodeId(): OrbitalNodeId | null {
     return this.openNodeId;
+  }
+
+  public isPointerOverPod(): boolean {
+    return (
+      this.podEl.classList.contains('is-open') &&
+      this.shellAnimState !== 'CLOSED' &&
+      this.shellAnimState !== 'CLOSING' &&
+      (this.podPointerInside || this.podPointerDragging)
+    );
   }
 
   public getOpenZone(): PodZone {
@@ -4069,7 +4078,7 @@ export class ReadoutView {
     w: number,
     h: number
   ): { x: number; y: number } {
-    const marginX = w <= 820 ? 14 : 18;
+    const marginX = w <= 820 ? 14 : 56;
     const safeTop = Math.max(58, this.cachedTopBarBottom + 12);
     const safeBottom = Math.max(safeTop + podH + 16, h - (26 + this.cachedCrosshairH + 16));
     const minX = marginX;
@@ -4083,10 +4092,10 @@ export class ReadoutView {
       rawX = 14;
       rawY = anchorY + 24;
     } else {
-      const outerMargin = Math.max(20, Math.min(36, Math.round(w * 0.022)));
+      const outerMargin = Math.max(76, Math.min(176, Math.round(w * 0.082)));
       rawX = dockSide === 'left' ? outerMargin : w - outerMargin - podW;
-      const bandBias = this.activePodZone.endsWith('upper') ? -26 : 26;
-      rawY = anchorY - podH * 0.48 + bandBias;
+      const bandBias = this.activePodZone.endsWith('upper') ? -12 : 12;
+      rawY = anchorY - podH * 0.50 + bandBias;
     }
     return {
       x: softClamp(rawX, minX, maxX, 24),
@@ -4182,7 +4191,7 @@ export class ReadoutView {
 
     const podW = this.cachedPodLayoutW > 40 ? this.cachedPodLayoutW : this.resolvePodWidthPx(w);
     const maxPodH = this.computePodMaxHeightPx();
-    const minPodH = w <= 820 ? 220 : 244;
+    const minPodH = w <= 820 ? 220 : 236;
     const dockSide: 'left' | 'right' =
       (this.podEl.dataset.dock as 'left' | 'right' | undefined) ?? 'right';
 

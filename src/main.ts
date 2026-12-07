@@ -513,7 +513,14 @@ class AegisApp {
         if (this.director.isManualOverride()) {
           this.director.reengageAutoDirector();
         } else {
-          this.director.engageManualOverride();
+          const openId = this.readout.getOpenNodeId();
+          if (openId) {
+            const zone = this.readout.getOpenZone();
+            const dockSide: 'left' | 'right' = zone.startsWith('left') ? 'left' : 'right';
+            this.director.focusManualSatellite(openId, dockSide, zone);
+          } else {
+            this.director.engageManualOverride();
+          }
         }
         this.syncPodTelemetryUI();
       },
@@ -850,6 +857,26 @@ class AegisApp {
 
       // 2. WRITE PHASE (batched transforms, SVG, canvases & max 1 scrollTop flush per frame)
       const podSnap = this.readout.updateSpatialPodFrame(dt, projection, this.state);
+      if (
+        podSnap.open &&
+        podSnap.nodeId &&
+        projection.cameraSettled &&
+        projection.focusedNodeId === podSnap.nodeId &&
+        this.core3D.hasManualFocusDisplacement()
+      ) {
+        const focusedCallout = projection.callouts.find((c) => c.id === podSnap.nodeId);
+        const maxCorridorCamDist = this.viewportW <= 820 ? 1.85 : 1.02;
+        if (
+          focusedCallout &&
+          (focusedCallout.behind ||
+            focusedCallout.behindCore ||
+            focusedCallout.camDist > maxCorridorCamDist ||
+            Math.abs(focusedCallout.ndcX) > 0.92 ||
+            Math.abs(focusedCallout.ndcY) > 0.86)
+        ) {
+          this.dismissFocusedPodByCameraDeparture(0);
+        }
+      }
       const magneticBrake = this.visorFx.updateFrame(
         dt,
         projection,
@@ -987,7 +1014,9 @@ class AegisApp {
           );
           if (!this.coreGestureDragging && totalMoved >= 8) {
             this.coreGestureDragging = true;
-            this.director.engageManualOverride();
+            if (!this.core3D.hasActiveSatelliteFocus()) {
+              this.director.engageManualOverride();
+            }
             this.cancelHoldTimer();
             this.coreOverchargeArmed = false;
             this.core3D.setOverchargeTarget(0);
@@ -996,7 +1025,14 @@ class AegisApp {
             document.body.classList.add('is-orbiting');
           }
           if (this.coreGestureDragging) {
-            this.core3D.addOrbitDelta(dx, dy);
+            if (this.core3D.hasActiveSatelliteFocus() && this.readout.getOpenNodeId()) {
+              const { shouldDismiss } = this.core3D.addFocusedOrbitDelta(dx, dy);
+              if (shouldDismiss) {
+                this.dismissFocusedPodByCameraDeparture(0);
+              }
+            } else {
+              this.core3D.addOrbitDelta(dx, dy);
+            }
           }
         }
       },
@@ -1017,7 +1053,11 @@ class AegisApp {
         this.cancelHoldTimer();
         this.coreHoldTimer = window.setTimeout(() => {
           if (this.coreGestureActive && !this.coreGestureDragging) {
-            this.director.engageManualOverride();
+            if (this.readout.getOpenNodeId()) {
+              this.dismissFocusedPodByCameraDeparture(0);
+            } else {
+              this.director.engageManualOverride();
+            }
             this.coreOverchargeArmed = true;
             this.core3D.setOverchargeTarget(1);
           }
@@ -1040,6 +1080,13 @@ class AegisApp {
         this.coreGestureDragging = false;
         this.core3D.endOrbitDrag();
         document.body.classList.remove('is-orbiting');
+        if (
+          this.core3D.hasActiveSatelliteFocus() &&
+          this.readout.getOpenNodeId() &&
+          this.core3D.shouldReleaseOnOrbitEnd()
+        ) {
+          this.dismissFocusedPodByCameraDeparture(0);
+        }
       } else if (this.coreOverchargeArmed) {
         const level = Math.max(0.35, this.core3D.getOverchargeLevel());
         this.coreOverchargeArmed = false;
@@ -1061,19 +1108,41 @@ class AegisApp {
     window.addEventListener(
       'wheel',
       (e) => {
+        if (this.readout.isPointerOverPod()) {
+          return;
+        }
+        const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+        if (
+          path.some(
+            (node) =>
+              node instanceof HTMLElement &&
+              (node.id === 'orbital-inspector-pod' ||
+                node.id === 'command-crosshair' ||
+                node.id === 'deep-scan-pill')
+          )
+        ) {
+          return;
+        }
         const targetEl =
           e.target instanceof Element
             ? e.target
             : ((e.target as Node | null)?.parentElement ?? null);
         if (
           targetEl?.closest(
-            '#orbital-inspector-pod, .hud-drawer, #command-crosshair, #command-bar, .timeline-nodes, #timeline-rail, .proj-scroll, .cognition-stream, .artifact-viewer, .agent-steps-list, .pod-memory-turns, .pod-memory-live-log, .pod-system-card, .pod-wiretap-preview, .pod-inline-json, #command-input, .hud-drawer__body, .wiretap-list, .wiretap-inspector, .stack-list, .hud-modal, #slash-popover'
+            '#orbital-inspector-pod, #deep-scan-pill, .director-status-bar, .visor-perimeter, .hud-drawer, #command-crosshair, #command-bar, .timeline-nodes, #timeline-rail, .proj-scroll, .cognition-stream, .artifact-viewer, .agent-steps-list, .pod-memory-turns, .pod-memory-live-log, .pod-system-card, .pod-wiretap-preview, .pod-inline-json, #command-input, .hud-drawer__body, .wiretap-list, .wiretap-inspector, .stack-list, .hud-modal, #slash-popover'
           )
         ) {
           return;
         }
-        this.director.engageManualOverride();
-        this.core3D.adjustZoom(e.deltaY);
+        if (this.core3D.hasActiveSatelliteFocus() && this.readout.getOpenNodeId()) {
+          const { shouldDismiss } = this.core3D.adjustFocusedZoom(e.deltaY);
+          if (shouldDismiss) {
+            this.dismissFocusedPodByCameraDeparture(0.48);
+          }
+        } else {
+          this.director.engageManualOverride();
+          this.core3D.adjustZoom(e.deltaY);
+        }
       },
       { passive: true }
     );
@@ -1430,6 +1499,17 @@ class AegisApp {
       window.clearTimeout(this.coreHoldTimer);
       this.coreHoldTimer = null;
     }
+  }
+
+  private dismissFocusedPodByCameraDeparture(zoomOutImpulse = 0): void {
+    this.visorFx.setAutoBloomNode(null);
+    this.director.engageManualOverride();
+    this.core3D.releaseFocusToFreeCamera(zoomOutImpulse);
+    if (this.readout.getOpenNodeId()) {
+      this.readout.closePod({ source: 'manual' });
+    }
+    this.syncDirectorStatusBar('IDLE', 1.0);
+    this.syncPodTelemetryUI();
   }
 
   private handleRadialAction(action: RadialAction, clientX: number, clientY: number): void {
