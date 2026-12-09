@@ -573,6 +573,7 @@ export class NeuralCoreScene {
   private handViewLocked = false;
   private handMouseBusy = false;
   private currentHandExploreBlend = 0;
+  private spatialFlightHoldSec = 0;
   private targetHandOrbitTimeScale = 1.0;
   private currentHandOrbitTimeScale = 1.0;
   private standbyAzimuth = 0;
@@ -1982,6 +1983,7 @@ export class NeuralCoreScene {
     this.directorTarget = 'IDLE';
     this.directorZone = null;
     this.currentHandExploreBlend = 0;
+    this.spatialFlightHoldSec = 0;
     this.handSmoother.resetAll();
     this.freePivotTarget.set(0, this.targetCoreY, 0);
     this.lastHandPanX = 0;
@@ -2191,6 +2193,7 @@ export class NeuralCoreScene {
   public recenterHandStage(): void {
     this.handViewLocked = false;
     this.currentHandExploreBlend = 0;
+    this.spatialFlightHoldSec = 0;
     this.targetHandOrbitTimeScale = 1.0;
     this.handSmoother.resetAll();
     this.freePivotTarget.set(0, this.targetCoreY, 0);
@@ -2208,6 +2211,7 @@ export class NeuralCoreScene {
   public resetHandControls(): void {
     this.handViewLocked = false;
     this.currentHandExploreBlend = 0;
+    this.spatialFlightHoldSec = 0;
     this.targetHandOrbitTimeScale = 1.0;
     this.lastHandPanX = 0;
     this.lastHandPanY = 0;
@@ -2217,6 +2221,7 @@ export class NeuralCoreScene {
   public applyFreeFlyDelta(params: {
     yawDelta?: number;
     pitchDelta?: number;
+    logZoomDelta?: number;
     dollyDelta?: number;
     panRight?: number;
     panUp?: number;
@@ -2224,13 +2229,23 @@ export class NeuralCoreScene {
     if (this.resolveActiveFocus() || (this.directorActive && this.directorTarget === 'CORE_SPEAK')) {
       return;
     }
+    let applied = false;
     if (params.yawDelta && Number.isFinite(params.yawDelta)) {
       this.standbyAzimuth += params.yawDelta;
+      applied = true;
     }
     if (params.pitchDelta && Number.isFinite(params.pitchDelta)) {
       this.standbyElev = clampFreeFlyPitch(this.standbyElev + params.pitchDelta);
+      applied = true;
     }
-    if (params.dollyDelta && Number.isFinite(params.dollyDelta)) {
+    const logDollyDelta =
+      params.logZoomDelta && Number.isFinite(params.logZoomDelta)
+        ? computeLogDollyDistanceDelta(this.targetCameraZ, params.logZoomDelta)
+        : 0;
+    const linearDollyDelta =
+      params.dollyDelta && Number.isFinite(params.dollyDelta) ? params.dollyDelta : 0;
+    const totalDollyDelta = logDollyDelta + linearDollyDelta;
+    if (totalDollyDelta !== 0 && Number.isFinite(totalDollyDelta)) {
       const res = applyDollyThroughStep(
         {
           pivot: this.freePivotTarget,
@@ -2238,11 +2253,12 @@ export class NeuralCoreScene {
           azimuth: this.standbyAzimuth,
           elevation: this.standbyElev
         },
-        params.dollyDelta,
+        totalDollyDelta,
         this.coreGroup.position
       );
       this.freePivotTarget.set(res.pivot.x, res.pivot.y, res.pivot.z);
       this.targetCameraZ = res.radius;
+      applied = true;
     }
     if (
       (params.panRight && Number.isFinite(params.panRight)) ||
@@ -2257,6 +2273,10 @@ export class NeuralCoreScene {
         this.coreGroup.position
       );
       this.freePivotTarget.set(nextPivot.x, nextPivot.y, nextPivot.z);
+      applied = true;
+    }
+    if (applied) {
+      this.spatialFlightHoldSec = 0.2;
     }
   }
 
@@ -2821,12 +2841,13 @@ export class NeuralCoreScene {
     const prevCamCoreDist = this.currentCamPos.distanceTo(coreOriginNow);
     const pivotOffsetSq = this.freePivotTarget.distanceToSquared(coreOriginNow);
 
+    this.spatialFlightHoldSec = Math.max(0, this.spatialFlightHoldSec - clampedDt);
     const handDirectExplore =
       isFreeCamera &&
       !this.isOrbitDragging &&
       !this.handMouseBusy &&
       !this.handViewLocked &&
-      handMotion.directExploreActive;
+      (handMotion.directExploreActive || this.spatialFlightHoldSec > 0);
 
     const targetHandExploreBlend = handDirectExplore ? 1 : 0;
     const exploreBlendRate =
