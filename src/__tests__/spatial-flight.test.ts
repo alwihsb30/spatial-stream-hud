@@ -7,6 +7,7 @@ import {
 } from '../utils/free-fly-camera';
 import {
   DEFAULT_SPATIAL_FLIGHT_CONFIG,
+  OneEuroFilter3D,
   shouldTriggerMouseTakeover,
   SpatialFlightController
 } from '../utils/spatial-flight';
@@ -241,7 +242,7 @@ describe('SpatialFlightController', () => {
     expect(zOut.dollyDelta).toBeLessThan(0);
     expect(zOut.dollyDelta).toBeGreaterThan(-DEFAULT_SPATIAL_FLIGHT_CONFIG.maxDepthStep);
 
-    // Releasing 2H pinch drops to zero coast immediately
+    // Releasing 2H pinch coasts briefly with weighted exponential inertia and settles to exact 0
     ctrl.pushSpatialFrame(
       makeFrame(seq++, 700, [
         makeHand('L', 'OPEN', [-0.1, 0.18, 0.18]),
@@ -249,8 +250,7 @@ describe('SpatialFlightController', () => {
       ]),
       ACTIVE_PUSH
     );
-    // Drain any residual paced queue, then verify zero coast velocity
-    for (let i = 0; i < 16; i++) {
+    for (let i = 0; i < 36; i++) {
       ctrl.tick(1 / 60, ACTIVE_TICK);
     }
     const postRelease = ctrl.tick(1 / 60, ACTIVE_TICK);
@@ -260,6 +260,231 @@ describe('SpatialFlightController', () => {
     expect(postRelease.dollyDelta).toBe(0);
     expect(postRelease.activeFlight).toBe(false);
     expect(postRelease.maneuver).toBe('NEUTRAL');
+  });
+
+  it('applies single-stage 60Hz OneEuroFilter3D with strong idle jitter suppression and fast lock', () => {
+    const filter = new OneEuroFilter3D({ minCutoff: 1.65, beta: 0.04, dCutoff: 1.0 });
+    filter.seed(0, 0, 0);
+
+    let sumSqIn = 0;
+    let sumSqOut = 0;
+    for (let i = 0; i < 120; i++) {
+      const jitter = 0.003 * Math.sin(i * 1.9) + 0.0015 * Math.cos(i * 3.1);
+      const [fx] = filter.filter(jitter, 0, 0, 1 / 60);
+      sumSqIn += jitter * jitter;
+      sumSqOut += fx * fx;
+    }
+    const rmsRatio = Math.sqrt(sumSqOut / Math.max(1e-12, sumSqIn));
+    expect(rmsRatio).toBeLessThan(0.2);
+
+    // Fast 30 Hz motion interpolated across 60 Hz ticks emits smooth non-zero deltas with low lag
+    const ctrl = new SpatialFlightController();
+    ctrl.pushSpatialFrame(makeFrame(1, 0, [makeHand('R', 'PINCH', [0.0, 0.0, 0.0])]), ACTIVE_PUSH);
+    ctrl.tick(1 / 60, ACTIVE_TICK);
+
+    let lastX = 0;
+    let totalYaw = 0;
+    for (let pkt = 1; pkt <= 5; pkt++) {
+      lastX = pkt * 0.1;
+      ctrl.pushSpatialFrame(makeFrame(1 + pkt, pkt * 33.3, [makeHand('R', 'PINCH', [lastX, 0.0, 0.0])]), ACTIVE_PUSH);
+      const t1 = ctrl.tick(1 / 60, ACTIVE_TICK);
+      const t2 = ctrl.tick(1 / 60, ACTIVE_TICK);
+      expect(t1.yawDelta).toBeLessThan(0);
+      expect(t2.yawDelta).toBeLessThan(0);
+      totalYaw += t1.yawDelta + t2.yawDelta;
+    }
+    // Ideal yaw for deltaX=0.5 (minus ~0.0035 deadzone) at gain 3.1 is ~-1.54 rad
+    expect(Math.abs(totalYaw - -1.5)).toBeLessThan(0.25);
+  });
+
+  it('applies soft axis dominance during 2-hand pinch flight to reduce cross-axis bleed', () => {
+    const spreadWithBleed = (ctrl: SpatialFlightController) => {
+      let totalLog = 0;
+      let totalPan = 0;
+      let totalDolly = 0;
+      let lastManeuver = 'IDLE';
+
+      ctrl.pushSpatialFrame(
+        makeFrame(1, 0, [
+          makeHand('L', 'PINCH', [-0.16, 0.0, 0.0]),
+          makeHand('R', 'PINCH', [0.16, 0.0, 0.0])
+        ]),
+        ACTIVE_PUSH
+      );
+      ctrl.tick(1 / 60, ACTIVE_TICK);
+
+      for (let pkt = 1; pkt <= 8; pkt++) {
+        const halfSpan = 0.16 + pkt * 0.045;
+        const midDriftX = pkt * 0.008;
+        const midDriftZ = pkt * 0.04;
+        ctrl.pushSpatialFrame(
+          makeFrame(1 + pkt, pkt * 33.3, [
+            makeHand('L', 'PINCH', [midDriftX - halfSpan, 0.0, midDriftZ]),
+            makeHand('R', 'PINCH', [midDriftX + halfSpan, 0.0, midDriftZ])
+          ]),
+          ACTIVE_PUSH
+        );
+        for (let t = 0; t < 2; t++) {
+          const out = ctrl.tick(1 / 60, ACTIVE_TICK);
+          totalLog += out.logZoomDelta;
+          totalPan += Math.abs(out.panRight);
+          totalDolly += Math.abs(out.dollyDelta);
+          lastManeuver = out.maneuver;
+        }
+      }
+      return { totalLog, totalPan, totalDolly, lastManeuver };
+    };
+
+    const dampedSpread = spreadWithBleed(new SpatialFlightController());
+    const rawSpread = spreadWithBleed(
+      new SpatialFlightController({ spreadDominanceDamp: 0, panDominanceDamp: 0 })
+    );
+    expect(dampedSpread.lastManeuver).toBe('FLY_IN');
+    expect(dampedSpread.totalPan).toBeLessThan(rawSpread.totalPan * 0.65);
+    expect(dampedSpread.totalDolly).toBeLessThan(rawSpread.totalDolly * 0.65);
+    expect(dampedSpread.totalLog).toBeCloseTo(rawSpread.totalLog, 1);
+
+    const panWithBleed = (ctrl: SpatialFlightController) => {
+      let totalLog = 0;
+      let totalPan = 0;
+      let totalDolly = 0;
+      let lastManeuver = 'IDLE';
+
+      ctrl.pushSpatialFrame(
+        makeFrame(1, 0, [
+          makeHand('L', 'PINCH', [-0.30, 0.0, 0.0]),
+          makeHand('R', 'PINCH', [0.30, 0.0, 0.0])
+        ]),
+        ACTIVE_PUSH
+      );
+      ctrl.tick(1 / 60, ACTIVE_TICK);
+
+      for (let pkt = 1; pkt <= 8; pkt++) {
+        const midX = pkt * 0.06;
+        const halfSpan = 0.30 + pkt * 0.008;
+        const midZ = pkt * 0.04;
+        ctrl.pushSpatialFrame(
+          makeFrame(1 + pkt, pkt * 33.3, [
+            makeHand('L', 'PINCH', [midX - halfSpan, 0.0, midZ]),
+            makeHand('R', 'PINCH', [midX + halfSpan, 0.0, midZ])
+          ]),
+          ACTIVE_PUSH
+        );
+        for (let t = 0; t < 2; t++) {
+          const out = ctrl.tick(1 / 60, ACTIVE_TICK);
+          totalLog += Math.abs(out.logZoomDelta);
+          totalPan += Math.abs(out.panRight);
+          totalDolly += Math.abs(out.dollyDelta);
+          lastManeuver = out.maneuver;
+        }
+      }
+      return { totalLog, totalPan, totalDolly, lastManeuver };
+    };
+
+    const dampedPan = panWithBleed(new SpatialFlightController());
+    const rawPan = panWithBleed(
+      new SpatialFlightController({ spreadDominanceDamp: 0, panDominanceDamp: 0 })
+    );
+    expect(dampedPan.lastManeuver).toBe('PAN');
+    expect(dampedPan.totalLog).toBeLessThan(rawPan.totalLog * 0.6);
+    expect(dampedPan.totalDolly).toBeLessThan(rawPan.totalDolly * 0.6);
+    expect(dampedPan.totalPan).toBeCloseTo(rawPan.totalPan, 1);
+  });
+
+  it('coasts smoothly on 2H release (~0.20s exponential decay) and brakes instantly on FIST', () => {
+    const driveSpread = (ctrl: SpatialFlightController): number => {
+      ctrl.pushSpatialFrame(
+        makeFrame(1, 0, [
+          makeHand('L', 'PINCH', [-0.12, 0.0, 0.0]),
+          makeHand('R', 'PINCH', [0.12, 0.0, 0.0])
+        ]),
+        ACTIVE_PUSH
+      );
+      ctrl.tick(1 / 60, ACTIVE_TICK);
+
+      let seq = 2;
+      for (let pkt = 1; pkt <= 6; pkt++) {
+        const halfSpan = 0.12 + pkt * 0.055;
+        ctrl.pushSpatialFrame(
+          makeFrame(seq++, pkt * 33.3, [
+            makeHand('L', 'PINCH', [-halfSpan, 0.0, 0.0]),
+            makeHand('R', 'PINCH', [halfSpan, 0.0, 0.0])
+          ]),
+          ACTIVE_PUSH
+        );
+        ctrl.tick(1 / 60, ACTIVE_TICK);
+        ctrl.tick(1 / 60, ACTIVE_TICK);
+      }
+      return seq;
+    };
+
+    // Exponential decay on release to OPEN
+    const coastCtrl = new SpatialFlightController();
+    const nextSeq = driveSpread(coastCtrl);
+    coastCtrl.pushSpatialFrame(
+      makeFrame(nextSeq, 220, [
+        makeHand('L', 'OPEN', [-0.45, 0.0, 0.0]),
+        makeHand('R', 'OPEN', [0.45, 0.0, 0.0])
+      ]),
+      ACTIVE_PUSH
+    );
+    const coastMags: number[] = [];
+    for (let i = 0; i < 40; i++) {
+      const out = coastCtrl.tick(1 / 60, ACTIVE_TICK);
+      expect(out.rollDelta).toBe(0);
+      coastMags.push(Math.abs(out.logZoomDelta));
+    }
+    expect(coastMags[0]).toBeGreaterThan(0.008);
+    // ~90% decayed by 0.20s (12 ticks at 60 Hz)
+    expect(coastMags[11] / coastMags[0]).toBeGreaterThan(0.07);
+    expect(coastMags[11] / coastMags[0]).toBeLessThan(0.18);
+    expect(coastMags[39]).toBe(0);
+
+    // Releasing a stationary 2H pinch produces exact 0 coast
+    const stillCtrl = new SpatialFlightController();
+    stillCtrl.pushSpatialFrame(
+      makeFrame(1, 0, [
+        makeHand('L', 'PINCH', [-0.25, 0.0, 0.0]),
+        makeHand('R', 'PINCH', [0.25, 0.0, 0.0])
+      ]),
+      ACTIVE_PUSH
+    );
+    stillCtrl.tick(1 / 60, ACTIVE_TICK);
+    stillCtrl.pushSpatialFrame(
+      makeFrame(2, 33.3, [
+        makeHand('L', 'OPEN', [-0.25, 0.0, 0.0]),
+        makeHand('R', 'OPEN', [0.25, 0.0, 0.0])
+      ]),
+      ACTIVE_PUSH
+    );
+    const stillOut = stillCtrl.tick(1 / 60, ACTIVE_TICK);
+    expect(stillOut.logZoomDelta).toBe(0);
+    expect(stillOut.panRight).toBe(0);
+    expect(stillOut.dollyDelta).toBe(0);
+    expect(stillOut.activeFlight).toBe(false);
+
+    // 1-hand FIST mid-2H-coast brakes instantly to exact 0
+    const brakeCtrl = new SpatialFlightController();
+    const brakeSeq = driveSpread(brakeCtrl);
+    brakeCtrl.pushSpatialFrame(
+      makeFrame(brakeSeq, 220, [
+        makeHand('L', 'OPEN', [-0.45, 0.0, 0.0]),
+        makeHand('R', 'OPEN', [0.45, 0.0, 0.0])
+      ]),
+      ACTIVE_PUSH
+    );
+    expect(Math.abs(brakeCtrl.tick(1 / 60, ACTIVE_TICK).logZoomDelta)).toBeGreaterThan(0.005);
+
+    brakeCtrl.pushSpatialFrame(
+      makeFrame(brakeSeq + 1, 253, [makeHand('R', 'FIST', [0.45, 0.0, 0.0])]),
+      ACTIVE_PUSH
+    );
+    const braked = brakeCtrl.tick(1 / 60, ACTIVE_TICK);
+    expect(braked.logZoomDelta).toBe(0);
+    expect(braked.dollyDelta).toBe(0);
+    expect(braked.panRight).toBe(0);
+    expect(braked.panUp).toBe(0);
+    expect(braked.maneuver).toBe('FIST_HOLD');
   });
 
   it('keeps Horizon Roll strictly disabled by default and enables it only when configured', () => {

@@ -1,4 +1,4 @@
-"""Pure deterministic RH Y-up spatial extraction, One-Euro filtering, and gesture hysteresis."""
+"""Pure deterministic RH Y-up spatial extraction, anatomical/temporal hygiene, and gesture hysteresis."""
 
 from __future__ import annotations
 
@@ -17,8 +17,21 @@ FINGER_TRIPLETS: tuple[tuple[int, int, int], ...] = (
     (20, 18, 17), # pinky
 )
 
-MIN_PALM_SCALE = 0.04
-MAX_PALM_SCALE = 0.90
+MIN_PALM_SCALE = 0.042
+MAX_PALM_SCALE = 0.85
+LOCKED_MIN_PALM_SCALE = 0.028
+LOCKED_MAX_PALM_SCALE = 0.94
+MIN_PALM_TRIANGLE_AREA_NORM = 0.045
+MIN_PALM_TRIANGLE_EDGE_RATIO = 0.22
+MIN_KNUCKLE_SPAN_RATIO = 0.22
+MAX_KNUCKLE_SPAN_RATIO = 1.65
+MAX_WRIST_LEG_ASYMMETRY = 2.4
+MIN_WORLD_PALM_WIDTH_M = 0.042
+MAX_WORLD_PALM_WIDTH_M = 0.145
+ENTRY_CONFIRM_FRAMES = 3
+ENTRY_MAX_MOVE_RADIUS = 0.10
+ENTRY_MAX_GAP_MS = 120.0
+LOCKED_CONTINUITY_RADIUS = 0.25
 DEFAULT_REF_PALM_SCALE = 0.20
 DUPLICATE_CENTER_DIST_MIN = 0.06
 DUPLICATE_CENTER_SCALE_FACTOR = 0.65
@@ -50,6 +63,10 @@ def _clamp(value: float, low: float, high: float) -> float:
 
 def _dist2d(ax: float, ay: float, bx: float, by: float) -> float:
     return math.hypot(ax - bx, ay - by)
+
+
+def _dist3d(a: Landmark3D, b: Landmark3D) -> float:
+    return math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2)
 
 
 def _dot3(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
@@ -98,79 +115,72 @@ def _normalize_landmark_list(raw: Sequence[Any]) -> list[Landmark3D] | None:
     return out
 
 
-class OneEuroFilter:
-    """Velocity-adaptive 1D One-Euro filter (Casiez et al., 2012)."""
-
-    def __init__(
-        self,
-        min_cutoff: float = 1.8,
-        beta: float = 0.05,
-        d_cutoff: float = 1.0,
-    ) -> None:
-        self.min_cutoff = max(1e-4, float(min_cutoff))
-        self.beta = max(0.0, float(beta))
-        self.d_cutoff = max(1e-4, float(d_cutoff))
-        self._initialized = False
-        self._x_hat = 0.0
-        self._dx_hat = 0.0
-
-    @staticmethod
-    def _alpha(cutoff_hz: float, dt_sec: float) -> float:
-        tau = 1.0 / (2.0 * math.pi * cutoff_hz)
-        return 1.0 / (1.0 + tau / dt_sec)
-
-    def reset(self) -> None:
-        self._initialized = False
-        self._x_hat = 0.0
-        self._dx_hat = 0.0
-
-    def filter(self, value: float, dt_sec: float) -> float:
-        if not math.isfinite(value):
-            return self._x_hat
-        if not self._initialized:
-            self._initialized = True
-            self._x_hat = value
-            self._dx_hat = 0.0
-            return value
-        safe_dt = _clamp(dt_sec if math.isfinite(dt_sec) else (1.0 / 30.0), 1.0 / 240.0, 0.25)
-        dx = (value - self._x_hat) / safe_dt
-        a_d = self._alpha(self.d_cutoff, safe_dt)
-        edx = self._dx_hat + a_d * (dx - self._dx_hat)
-        cutoff = self.min_cutoff + self.beta * abs(edx)
-        a = self._alpha(cutoff, safe_dt)
-        self._x_hat = self._x_hat + a * (value - self._x_hat)
-        self._dx_hat = edx
-        return self._x_hat
+@dataclass(frozen=True, slots=True)
+class HandAnatomyResult:
+    valid: bool
+    palm_scale: float
+    world_palm_width_m: float | None
+    reason: str | None
 
 
-class OneEuroFilter3D:
-    """Independent 3-axis One-Euro filter."""
+def validate_hand_anatomy(
+    landmarks: Sequence[Any],
+    world_landmarks: Sequence[Any] | None = None,
+    locked: bool = False,
+) -> HandAnatomyResult:
+    """Validate 2D palm triangle (0, 5, 17) bounds and optional 3D world palm width."""
+    lm = _normalize_landmark_list(landmarks)
+    if lm is None:
+        return HandAnatomyResult(False, 0.0, None, "INCOMPLETE_LANDMARKS")
 
-    def __init__(
-        self,
-        min_cutoff: float = 1.8,
-        beta: float = 0.05,
-        d_cutoff: float = 1.0,
-    ) -> None:
-        self._fx = OneEuroFilter(min_cutoff, beta, d_cutoff)
-        self._fy = OneEuroFilter(min_cutoff, beta, d_cutoff)
-        self._fz = OneEuroFilter(min_cutoff, beta, d_cutoff)
+    p0, p5, p9, p17 = lm[0], lm[5], lm[9], lm[17]
+    wrist_to_middle = _dist2d(p0.x, p0.y, p9.x, p9.y)
+    knuckle_span = _dist2d(p5.x, p5.y, p17.x, p17.y)
+    palm_scale = max(wrist_to_middle, knuckle_span * 1.15)
 
-    def reset(self) -> None:
-        self._fx.reset()
-        self._fy.reset()
-        self._fz.reset()
+    min_palm = LOCKED_MIN_PALM_SCALE if locked else MIN_PALM_SCALE
+    max_palm = LOCKED_MAX_PALM_SCALE if locked else MAX_PALM_SCALE
+    if not math.isfinite(palm_scale) or palm_scale < min_palm:
+        return HandAnatomyResult(False, palm_scale, None, "PALM_TOO_SMALL")
+    if palm_scale > max_palm:
+        return HandAnatomyResult(False, palm_scale, None, "PALM_TOO_LARGE")
 
-    def filter(
-        self,
-        vec: tuple[float, float, float],
-        dt_sec: float,
-    ) -> tuple[float, float, float]:
-        return (
-            self._fx.filter(vec[0], dt_sec),
-            self._fy.filter(vec[1], dt_sec),
-            self._fz.filter(vec[2], dt_sec),
-        )
+    if not locked:
+        leg_index = _dist2d(p0.x, p0.y, p5.x, p5.y)
+        leg_pinky = _dist2d(p0.x, p0.y, p17.x, p17.y)
+        min_edge = min(leg_index, leg_pinky, knuckle_span)
+        max_edge = max(leg_index, leg_pinky, knuckle_span)
+        tri_area = 0.5 * abs((p5.x - p0.x) * (p17.y - p0.y) - (p17.x - p0.x) * (p5.y - p0.y))
+        area_norm = tri_area / (palm_scale * palm_scale)
+        edge_ratio = (min_edge / max_edge) if max_edge > 1e-6 else 0.0
+        knuckle_ratio = knuckle_span / palm_scale
+        min_leg = min(leg_index, leg_pinky)
+        max_leg = max(leg_index, leg_pinky)
+        leg_asymmetry = (max_leg / min_leg) if min_leg > 1e-6 else float("inf")
+
+        if (
+            area_norm < MIN_PALM_TRIANGLE_AREA_NORM
+            or edge_ratio < MIN_PALM_TRIANGLE_EDGE_RATIO
+            or knuckle_ratio < MIN_KNUCKLE_SPAN_RATIO
+            or knuckle_ratio > MAX_KNUCKLE_SPAN_RATIO
+            or leg_asymmetry > MAX_WRIST_LEG_ASYMMETRY
+        ):
+            return HandAnatomyResult(False, palm_scale, None, "DEGENERATE_PALM_TRIANGLE")
+
+    world_palm_width_m: float | None = None
+    if world_landmarks is not None and len(world_landmarks) > 0:
+        w = _normalize_landmark_list(world_landmarks)
+        if w is None:
+            return HandAnatomyResult(False, palm_scale, None, "INCOMPLETE_WORLD_LANDMARKS")
+        world_palm_width_m = _dist3d(w[5], w[17])
+        if not locked and (
+            not math.isfinite(world_palm_width_m)
+            or world_palm_width_m < MIN_WORLD_PALM_WIDTH_M
+            or world_palm_width_m > MAX_WORLD_PALM_WIDTH_M
+        ):
+            return HandAnatomyResult(False, palm_scale, world_palm_width_m, "WORLD_PALM_WIDTH_OUT_OF_BOUNDS")
+
+    return HandAnatomyResult(True, palm_scale, world_palm_width_m, None)
 
 
 def compute_rigid_palm_anchor(
@@ -447,22 +457,29 @@ def classify_hand_pose(
 
 @dataclass
 class HandSlotTracker:
-    """Per-hand temporal smoother and pose hysteresis state."""
+    """Per-hand temporal entry confirmation and pose hysteresis state (zero position lag)."""
 
-    palm_filter: OneEuroFilter3D = field(default_factory=OneEuroFilter3D)
-    scale_filter: OneEuroFilter = field(default_factory=OneEuroFilter)
     pose: HandPose = "OPEN"
     fist_pending_since_ms: float | None = None
     last_seen_ms: float | None = None
     last_anchor_xy: tuple[float, float] | None = None
+    confirmed: bool = False
+    entry_frames: int = 0
+    entry_anchor_xy: tuple[float, float] | None = None
+    entry_last_ms: float | None = None
+
+    def reset_entry(self) -> None:
+        self.entry_frames = 0
+        self.entry_anchor_xy = None
+        self.entry_last_ms = None
 
     def reset(self) -> None:
-        self.palm_filter.reset()
-        self.scale_filter.reset()
         self.pose = "OPEN"
         self.fist_pending_since_ms = None
         self.last_seen_ms = None
         self.last_anchor_xy = None
+        self.confirmed = False
+        self.reset_entry()
 
     def update(
         self,
@@ -472,18 +489,10 @@ class HandSlotTracker:
         now_ms: float,
         mirror_x: bool = False,
     ) -> dict[str, Any]:
-        if self.last_seen_ms is None:
-            dt_sec = 1.0 / 30.0
-        else:
-            raw_dt = (now_ms - self.last_seen_ms) / 1000.0
-            dt_sec = _clamp(raw_dt, 1.0 / 240.0, 0.25)
-
         anchor_x, anchor_y = compute_rigid_palm_anchor(landmarks, mirror_x=mirror_x)
         raw_scale = compute_palm_scale(landmarks)
-        raw_palm = to_rh_norm_yup(anchor_x, anchor_y, raw_scale)
-
-        palm = self.palm_filter.filter(raw_palm, dt_sec)
-        scale = self.scale_filter.filter(raw_scale, dt_sec)
+        palm = to_rh_norm_yup(anchor_x, anchor_y, raw_scale)
+        scale = raw_scale
         quat = compute_palm_quaternion(landmarks, hand_id=hand_id, mirror_x=mirror_x)
 
         metrics = compute_finger_metrics(landmarks, raw_scale)
@@ -537,10 +546,17 @@ def _resolve_handedness_label(raw_label: str, mirror_x: bool) -> HandId | None:
 
 
 class SpatialHandProcessor:
-    """Tracks up to 2 deduplicated L/R hand slots with temporal smoothing and hysteresis."""
+    """Tracks up to 2 deduplicated L/R hand slots with anatomical bounds, entry confirmation, and hysteresis."""
 
-    def __init__(self, max_hands: int = 2) -> None:
+    def __init__(
+        self,
+        max_hands: int = 2,
+        entry_confirm_frames: int = ENTRY_CONFIRM_FRAMES,
+        entry_max_move_radius: float = ENTRY_MAX_MOVE_RADIUS,
+    ) -> None:
         self.max_hands: int = 1 if max_hands == 1 else 2
+        self.entry_confirm_frames: int = max(1, int(entry_confirm_frames))
+        self.entry_max_move_radius: float = max(0.001, float(entry_max_move_radius))
         self._slots: dict[HandId, HandSlotTracker] = {
             "L": HandSlotTracker(),
             "R": HandSlotTracker(),
@@ -562,22 +578,42 @@ class SpatialHandProcessor:
         self._slots["L"].reset()
         self._slots["R"].reset()
 
+    def _is_near_confirmed_slot(self, anchor_x: float, anchor_y: float, now_ms: float) -> bool:
+        for slot in self._slots.values():
+            if (
+                slot.confirmed
+                and slot.last_anchor_xy is not None
+                and slot.last_seen_ms is not None
+                and (now_ms - slot.last_seen_ms) < SLOT_RESET_ABSENCE_MS
+                and _dist2d(anchor_x, anchor_y, slot.last_anchor_xy[0], slot.last_anchor_xy[1])
+                <= LOCKED_CONTINUITY_RADIUS
+            ):
+                return True
+        return False
+
     def process_frame(
         self,
         landmarks_list: Sequence[Sequence[Any]],
         handedness_list: Sequence[tuple[str, float] | None] | None,
         now_ms: float,
         mirror_x: bool = False,
+        world_landmarks_list: Sequence[Sequence[Any] | None] | None = None,
     ) -> list[dict[str, Any]]:
         candidates: list[_Candidate] = []
         for idx, raw_lm in enumerate(landmarks_list):
             lm = _normalize_landmark_list(raw_lm)
             if lm is None:
                 continue
-            palm_scale = compute_palm_scale(lm)
-            if not (MIN_PALM_SCALE <= palm_scale <= MAX_PALM_SCALE):
-                continue
             anchor_x, anchor_y = compute_rigid_palm_anchor(lm, mirror_x=mirror_x)
+            raw_world = (
+                world_landmarks_list[idx]
+                if world_landmarks_list is not None and idx < len(world_landmarks_list)
+                else None
+            )
+            near_confirmed = self._is_near_confirmed_slot(anchor_x, anchor_y, now_ms)
+            anatomy = validate_hand_anatomy(lm, world_landmarks=raw_world, locked=near_confirmed)
+            if not anatomy.valid:
+                continue
             raw_label = ""
             conf = 1.0
             if handedness_list is not None and idx < len(handedness_list):
@@ -591,7 +627,7 @@ class SpatialHandProcessor:
                     landmarks=lm,
                     anchor_x=anchor_x,
                     anchor_y=anchor_y,
-                    palm_scale=palm_scale,
+                    palm_scale=anatomy.palm_scale,
                     raw_label=raw_label,
                     conf=conf,
                 )
@@ -630,22 +666,41 @@ class SpatialHandProcessor:
             for cand, slot_id in zip(unassigned, remaining):
                 assigned[slot_id] = cand
 
-        # Update active slots and expire absent slots after SLOT_RESET_ABSENCE_MS.
+        # Confirm new slots across consecutive frames and expire absent confirmed slots.
         output: list[dict[str, Any]] = []
         for slot_id in ("L", "R"):
             slot = self._slots[slot_id]
             cand = assigned.get(slot_id)
-            if cand is not None:
-                output.append(
-                    slot.update(
-                        cand.landmarks,
-                        hand_id=slot_id,
-                        conf=cand.conf,
-                        now_ms=now_ms,
-                        mirror_x=mirror_x,
-                    )
+            if cand is None:
+                if not slot.confirmed:
+                    slot.reset_entry()
+                elif slot.last_seen_ms is not None and (now_ms - slot.last_seen_ms) >= SLOT_RESET_ABSENCE_MS:
+                    slot.reset()
+                continue
+
+            if not slot.confirmed:
+                same_spot = (
+                    slot.entry_anchor_xy is not None
+                    and slot.entry_last_ms is not None
+                    and 0.0 <= (now_ms - slot.entry_last_ms) <= ENTRY_MAX_GAP_MS
+                    and _dist2d(cand.anchor_x, cand.anchor_y, slot.entry_anchor_xy[0], slot.entry_anchor_xy[1])
+                    <= self.entry_max_move_radius
                 )
-            elif slot.last_seen_ms is not None and (now_ms - slot.last_seen_ms) >= SLOT_RESET_ABSENCE_MS:
-                slot.reset()
+                slot.entry_frames = (slot.entry_frames + 1) if same_spot else 1
+                slot.entry_anchor_xy = (cand.anchor_x, cand.anchor_y)
+                slot.entry_last_ms = now_ms
+                if slot.entry_frames < self.entry_confirm_frames:
+                    continue
+                slot.confirmed = True
+
+            output.append(
+                slot.update(
+                    cand.landmarks,
+                    hand_id=slot_id,
+                    conf=cand.conf,
+                    now_ms=now_ms,
+                    mirror_x=mirror_x,
+                )
+            )
 
         return output

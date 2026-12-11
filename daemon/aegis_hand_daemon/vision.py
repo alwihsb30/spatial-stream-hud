@@ -254,11 +254,13 @@ class VisionPipeline:
                         handedness_pairs.append(None)
 
                 hand_landmarks = getattr(result, "hand_landmarks", None) or []
+                hand_world_landmarks = getattr(result, "hand_world_landmarks", None) or None
                 hands = self._processor.process_frame(
                     hand_landmarks,
                     handedness_pairs,
                     now_ms=float(ts_ms),
                     mirror_x=False,
+                    world_landmarks_list=hand_world_landmarks,
                 )
 
                 now_mono = time.monotonic()
