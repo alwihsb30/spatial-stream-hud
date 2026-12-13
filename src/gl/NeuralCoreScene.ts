@@ -3,6 +3,23 @@ import particleVert from './shaders/particle.vert.glsl?raw';
 import particleFrag from './shaders/particle.frag.glsl?raw';
 import { PostPipeline } from './PostPipeline';
 import {
+  CORE_ARCHITECTURE_SPECS,
+  SatelliteInstrumentSpec,
+  buildAstrolabeArmillaryGeometries,
+  buildAstrolabeRingGeometries,
+  buildMachinedIrisRingGeometries,
+  buildSatelliteInstrumentGeometries
+} from './sovereign-geometry';
+import {
+  IRIS_BLADE_LINE_FRAG,
+  IRIS_BLADE_LINE_VERT,
+  IRIS_BLADE_SOLID_VERT,
+  MACHINED_CHASSIS_FRAG,
+  MACHINED_CHASSIS_VERT,
+  SOVEREIGN_CORE_FRAG,
+  SOVEREIGN_CORE_VERT
+} from './sovereign-shaders';
+import {
   CoreMood,
   GfxMode,
   MOOD_PROFILES,
@@ -179,11 +196,13 @@ const ORBITAL_DEFINITIONS: OrbitalDef[] = [
 
 interface OrbitalBeacon {
   def: OrbitalDef;
+  instrumentSpec: SatelliteInstrumentSpec;
   phase: number;
   orbitQuat: THREE.Quaternion;
   group: THREE.Group;
   crystalGroup: THREE.Group;
   coreOccluder: THREE.Mesh;
+  chassisMat: THREE.ShaderMaterial;
   edgeWire: THREE.LineSegments;
   edgeMat: THREE.LineBasicMaterial;
   innerPip: THREE.Mesh;
@@ -202,6 +221,23 @@ interface OrbitalBeacon {
   arrivalFlash: number;
   currentRailBase: number;
   currentRailComet: number;
+}
+
+interface IrisAssembly {
+  group: THREE.Group;
+  solidMat: THREE.ShaderMaterial;
+  lineMat: THREE.ShaderMaterial;
+  baseLineOpacity: number;
+  spinMult: number;
+  polarity: number;
+  apertureBias: number;
+}
+
+interface AstrolabeRingAssembly {
+  group: THREE.Group;
+  solidMat: THREE.ShaderMaterial;
+  lineMat: THREE.LineBasicMaterial;
+  baseLineOpacity: number;
 }
 
 interface SignalPulseSlot {
@@ -416,158 +452,6 @@ void main() {
 }
 `;
 
-const REACTOR_CORE_VERT = /* glsl */ `
-varying vec3 vNormalDir;
-varying vec3 vViewDir;
-varying vec3 vLocalPos;
-void main() {
-  vLocalPos = position;
-  vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
-  vNormalDir = normalize(normalMatrix * normal);
-  vViewDir = normalize(-mvPos.xyz);
-  gl_Position = projectionMatrix * mvPos;
-}
-`;
-
-const REACTOR_CORE_FRAG = /* glsl */ `
-uniform vec3 uBgColor;
-uniform vec3 uPrimaryColor;
-uniform vec3 uSecondaryColor;
-uniform float uTime;
-uniform float uCognitionFactor;
-uniform float uStateBOverdrive;
-uniform float uMoodTurbulence;
-uniform float uVocalPulse;
-uniform float uOvercharge;
-uniform float uCoreReadoutActive;
-
-varying vec3 vNormalDir;
-varying vec3 vViewDir;
-varying vec3 vLocalPos;
-
-vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
-vec4 mod289(vec4 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
-vec4 permute(vec4 x) { return mod289(((x * 34.0) + 1.0) * x); }
-vec4 taylorInvSqrt(vec4 r) { return 1.79284291400159 - 0.85373472095314 * r; }
-
-float snoise(vec3 v) {
-  const vec2 C = vec2(1.0 / 6.0, 1.0 / 3.0);
-  const vec4 D = vec4(0.0, 0.5, 1.0, 2.0);
-
-  vec3 i = floor(v + dot(v, C.yyy));
-  vec3 x0 = v - i + dot(i, C.xxx);
-
-  vec3 g = step(x0.yzx, x0.xyz);
-  vec3 l = 1.0 - g;
-  vec3 i1 = min(g.xyz, l.zxy);
-  vec3 i2 = max(g.xyz, l.zxy);
-
-  vec3 x1 = x0 - i1 + C.xxx;
-  vec3 x2 = x0 - i2 + C.yyy;
-  vec3 x3 = x0 - D.yyy;
-
-  i = mod289(i);
-  vec4 p = permute(permute(permute(
-             i.z + vec4(0.0, i1.z, i2.z, 1.0))
-           + i.y + vec4(0.0, i1.y, i2.y, 1.0))
-           + i.x + vec4(0.0, i1.x, i2.x, 1.0));
-
-  float n_ = 0.142857142857;
-  vec3 ns = n_ * D.wyz - D.xzx;
-
-  vec4 j = p - 49.0 * floor(p * ns.z * ns.z);
-  vec4 x_ = floor(j * ns.z);
-  vec4 y_ = floor(j - 7.0 * x_);
-
-  vec4 x = x_ * ns.x + ns.yyyy;
-  vec4 y = y_ * ns.x + ns.yyyy;
-  vec4 h = 1.0 - abs(x) - abs(y);
-
-  vec4 b0 = vec4(x.xy, y.xy);
-  vec4 b1 = vec4(x.zw, y.zw);
-
-  vec4 s0 = floor(b0) * 2.0 + 1.0;
-  vec4 s1 = floor(b1) * 2.0 + 1.0;
-  vec4 sh = -step(h, vec4(0.0));
-
-  vec4 a0 = b0.xzyw + s0.xzyw * sh.xxyy;
-  vec4 a1 = b1.xzyw + s1.xzyw * sh.zzww;
-
-  vec3 p0 = vec3(a0.xy, h.x);
-  vec3 p1 = vec3(a0.zw, h.y);
-  vec3 p2 = vec3(a1.xy, h.z);
-  vec3 p3 = vec3(a1.zw, h.w);
-
-  vec4 norm = taylorInvSqrt(vec4(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3)));
-  p0 *= norm.x;
-  p1 *= norm.y;
-  p2 *= norm.z;
-  p3 *= norm.w;
-
-  vec4 m = max(0.6 - vec4(dot(x0, x0), dot(x1, x1), dot(x2, x2), dot(x3, x3)), 0.0);
-  m = m * m;
-  return 42.0 * dot(m * m, vec4(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3)));
-}
-
-float fbmPlasma(vec3 p) {
-  float sum = 0.0;
-  float amp = 0.52;
-  for (int i = 0; i < 4; i++) {
-    sum += amp * (1.0 - abs(snoise(p)));
-    p = p * 2.06 + vec3(1.7, -2.3, 1.1);
-    amp *= 0.5;
-  }
-  return sum;
-}
-
-void main() {
-  vec3 N = normalize(vNormalDir);
-  vec3 V = normalize(vViewDir);
-  float ndotv = clamp(abs(dot(N, V)), 0.0, 1.0);
-
-  // Solid Obsidian Quantum Substrate (100% opaque dark physical mass)
-  vec3 obsidianBase = mix(vec3(0.009, 0.013, 0.020), uBgColor * 0.55, 0.45);
-
-  // Volumetric 3D Domain-Warped Plasma Veins & Subsurface Currents
-  float boilSpeed = 0.28 + uMoodTurbulence * 0.24 + uCognitionFactor * 0.95 + uStateBOverdrive * 1.85 + uOvercharge * 2.4;
-  vec3 pCoord = normalize(vLocalPos) * 2.65 + vec3(uTime * boilSpeed * 0.36, -uTime * boilSpeed * 0.29, uTime * boilSpeed * 0.22);
-
-  vec3 warp = vec3(
-    snoise(pCoord * 0.95),
-    snoise(pCoord * 0.95 + vec3(4.3, 2.1, -1.7)),
-    snoise(pCoord * 0.95 + vec3(-2.8, 5.4, 3.2))
-  );
-
-  float ridgeMain = fbmPlasma(pCoord + warp * (0.68 + uCognitionFactor * 0.35 + uStateBOverdrive * 0.48));
-  float filament = pow(clamp(ridgeMain, 0.0, 1.08), 3.6);
-  float fineVein = pow(clamp(1.0 - abs(snoise(pCoord * 2.8 - warp * 0.85)), 0.0, 1.0), 5.0);
-  float deepCurrent = smoothstep(0.38, 0.90, ridgeMain) * 0.26;
-
-  // During CORE_SPEAK, calm plasma veins strictly in the center front face (keeping solid dark obsidian contrast)
-  float centerMask = smoothstep(0.32, 0.86, ndotv);
-  float speakCalm = mix(1.0, 0.09, centerMask * uCoreReadoutActive);
-
-  float energyBoost = 0.54 + uCognitionFactor * 0.42 + uStateBOverdrive * 0.52 + uVocalPulse * 0.36 + uOvercharge * 0.72;
-  float veinLuminance = min(1.35, (filament * 0.76 + fineVein * 0.58 + deepCurrent) * energyBoost) * speakCalm;
-
-  vec3 veinColor = mix(uSecondaryColor, uPrimaryColor, clamp(filament * 1.15, 0.0, 1.0));
-  veinColor = mix(veinColor, vec3(1.0), clamp(fineVein * (0.28 + uStateBOverdrive * 0.25 + uOvercharge * 0.32), 0.0, 0.72));
-
-  // Intense Fresnel Containment Rim (keeps interior dark obsidian mass distinct from glowing edge)
-  float fresnel = pow(1.0 - ndotv, 2.65);
-  float hotRim = pow(1.0 - ndotv, 5.8);
-  float rimGain = 0.88 + uCognitionFactor * 0.32 + uStateBOverdrive * 0.42 + uVocalPulse * 0.32 + uOvercharge * 0.75;
-
-  vec3 color = obsidianBase;
-  color += veinColor * veinLuminance * (0.55 + 0.45 * (1.0 - ndotv * 0.42));
-  color = mix(color, uPrimaryColor * 1.12, clamp(fresnel * rimGain, 0.0, 0.90));
-  color += vec3(1.0) * hotRim * (0.30 + uStateBOverdrive * 0.22 + uOvercharge * 0.35);
-
-  // Guaranteed 100% opaque reactor mass so nothing behind the Core sphere bleeds through
-  gl_FragColor = vec4(color, 1.0);
-}
-`;
-
 export class NeuralCoreScene {
   private canvas: HTMLCanvasElement;
   private renderer: THREE.WebGLRenderer | null = null;
@@ -579,11 +463,12 @@ export class NeuralCoreScene {
   private coreFieldGroup: THREE.Group;
   private particleGeom!: THREE.BufferGeometry;
   private particleMat!: THREE.ShaderMaterial;
-  private ringMaterials: THREE.MeshBasicMaterial[] = [];
-  private baseRingOpacities = [0.38, 0.26, 0.18];
-  private rings: THREE.Mesh[] = [];
-  private innerGeodesicMat!: THREE.MeshBasicMaterial;
-  private innerGeodesic!: THREE.Mesh;
+  private irisAssemblies: IrisAssembly[] = [];
+  private astrolabeRings: AstrolabeRingAssembly[] = [];
+  private baseRingOpacities = [0.42, 0.31, 0.23];
+  private armillaryGroup!: THREE.Group;
+  private armillarySolidMat!: THREE.ShaderMaterial;
+  private armillaryLineMat!: THREE.LineBasicMaterial;
   private reactorHeartMat!: THREE.ShaderMaterial;
   private reactorHeart!: THREE.Mesh;
   private voiceRibbonGroup!: THREE.Group;
@@ -1032,24 +917,50 @@ export class NeuralCoreScene {
     this.coreFieldGroup.add(points);
   }
 
+  private createMachinedChassisMat(): THREE.ShaderMaterial {
+    return new THREE.ShaderMaterial({
+      uniforms: {
+        uBgColor: { value: this.bgColor.clone() },
+        uPrimaryColor: { value: this.primaryColor.clone() },
+        uActiveBoost: { value: 0 },
+        uRackDim: { value: 1.0 }
+      },
+      vertexShader: MACHINED_CHASSIS_VERT,
+      fragmentShader: MACHINED_CHASSIS_FRAG,
+      transparent: false,
+      depthWrite: true,
+      depthTest: true,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1
+    });
+  }
+
   private buildGyroAssembly(): void {
-    // Solid Opaque Quantum/Plasma Reactor Core built first so opaque pass writes solid depth
-    const heartGeom = new THREE.SphereGeometry(0.58, 64, 64);
+    // 1. Solid Opaque Sovereign Reactor Heart (refined laminar plasma + spherical astrolabe micro-etching)
+    const heartGeom = new THREE.SphereGeometry(
+      CORE_ARCHITECTURE_SPECS.heartRadius,
+      CORE_ARCHITECTURE_SPECS.heartWidthSegments,
+      CORE_ARCHITECTURE_SPECS.heartHeightSegments
+    );
     this.reactorHeartMat = new THREE.ShaderMaterial({
       uniforms: {
-        uBgColor: { value: this.bgColor },
-        uPrimaryColor: { value: this.primaryColor },
-        uSecondaryColor: { value: this.cognitionColor },
+        uBgColor: { value: this.bgColor.clone() },
+        uPrimaryColor: { value: this.primaryColor.clone() },
+        uSecondaryColor: { value: this.cognitionColor.clone() },
         uTime: { value: 0 },
         uCognitionFactor: { value: 0 },
         uStateBOverdrive: { value: 0 },
         uMoodTurbulence: { value: MOOD_PROFILES.CALM.turbulence },
         uVocalPulse: { value: 0 },
+        uBreathPhase: { value: 0 },
         uOvercharge: { value: 0 },
-        uCoreReadoutActive: { value: 0 }
+        uCoreReadoutActive: { value: 0 },
+        uRackFocus: { value: 0 }
       },
-      vertexShader: REACTOR_CORE_VERT,
-      fragmentShader: REACTOR_CORE_FRAG,
+      vertexShader: SOVEREIGN_CORE_VERT,
+      fragmentShader: SOVEREIGN_CORE_FRAG,
       transparent: false,
       depthWrite: true,
       depthTest: true
@@ -1058,37 +969,133 @@ export class NeuralCoreScene {
     this.reactorHeart.renderOrder = 0;
     this.coreFieldGroup.add(this.reactorHeart);
 
-    const radii = [1.05, 1.21, 1.37];
-    const opacities = this.baseRingOpacities;
+    // 2. Concentric GPU-Articulated 12-Blade Machined Iris Shutter Rings (strictly separated radii)
+    const irisConfigs = [
+      {
+        spec: CORE_ARCHITECTURE_SPECS.irisInner,
+        tilt: [0.42, 0.24, 0.14] as [number, number, number],
+        baseLineOpacity: 0.68,
+        spinMult: 0.56,
+        polarity: 1,
+        apertureBias: 0.0
+      },
+      {
+        spec: CORE_ARCHITECTURE_SPECS.irisOuter,
+        tilt: [-0.74, 0.52, -0.30] as [number, number, number],
+        baseLineOpacity: 0.52,
+        spinMult: 0.42,
+        polarity: -1,
+        apertureBias: 0.008
+      }
+    ];
 
-    radii.forEach((radius, idx) => {
-      const geom = new THREE.TorusGeometry(radius, 0.006 + idx * 0.001, 8, 96);
-      const mat = new THREE.MeshBasicMaterial({
-        color: this.primaryColor,
-        transparent: true,
-        opacity: opacities[idx],
-        depthWrite: false,
-        depthTest: true,
-        wireframe: false
+    for (const cfg of irisConfigs) {
+      const { solidGeom, lineGeom } = buildMachinedIrisRingGeometries({
+        bladeCount: CORE_ARCHITECTURE_SPECS.irisBladeCount,
+        innerRadius: cfg.spec.innerRadius,
+        outerRadius: cfg.spec.outerRadius,
+        hingeRadius: cfg.spec.hingeRadius,
+        thickness: cfg.spec.thickness,
+        shingleZ: cfg.spec.shingleZ
       });
-      const mesh = new THREE.Mesh(geom, mat);
-      mesh.rotation.set(idx * 0.55, idx * 0.72, 0);
-      this.ringMaterials.push(mat);
-      this.rings.push(mesh);
-      this.coreFieldGroup.add(mesh);
-    });
 
-    const geoGeom = new THREE.IcosahedronGeometry(0.84, 1);
-    this.innerGeodesicMat = new THREE.MeshBasicMaterial({
-      color: this.primaryColor,
-      wireframe: true,
+      const solidMat = new THREE.ShaderMaterial({
+        uniforms: {
+          uBgColor: { value: this.bgColor.clone() },
+          uPrimaryColor: { value: this.primaryColor.clone() },
+          uActiveBoost: { value: 0.15 },
+          uRackDim: { value: 1.0 },
+          uApertureAngle: { value: 0 }
+        },
+        vertexShader: IRIS_BLADE_SOLID_VERT,
+        fragmentShader: MACHINED_CHASSIS_FRAG,
+        transparent: false,
+        depthWrite: true,
+        depthTest: true,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1
+      });
+
+      const lineMat = new THREE.ShaderMaterial({
+        uniforms: {
+          uColor: { value: this.primaryColor.clone() },
+          uOpacity: { value: cfg.baseLineOpacity },
+          uTime: { value: 0 },
+          uEnergyPulse: { value: 0 },
+          uApertureAngle: { value: 0 }
+        },
+        vertexShader: IRIS_BLADE_LINE_VERT,
+        fragmentShader: IRIS_BLADE_LINE_FRAG,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        depthTest: true
+      });
+
+      const group = new THREE.Group();
+      group.rotation.set(cfg.tilt[0], cfg.tilt[1], cfg.tilt[2]);
+      const solidMesh = new THREE.Mesh(solidGeom, solidMat);
+      solidMesh.renderOrder = 1;
+      const lineMesh = new THREE.LineSegments(lineGeom, lineMat);
+      group.add(solidMesh, lineMesh);
+      this.coreFieldGroup.add(group);
+
+      this.irisAssemblies.push({
+        group,
+        solidMat,
+        lineMat,
+        baseLineOpacity: cfg.baseLineOpacity,
+        spinMult: cfg.spinMult,
+        polarity: cfg.polarity,
+        apertureBias: cfg.apertureBias
+      });
+    }
+
+    // 3. Inner Precision Armillary Meridian & Vernier Cage (r = 0.825, replacing generic icosahedron)
+    const armillary = buildAstrolabeArmillaryGeometries();
+    this.armillaryGroup = new THREE.Group();
+    this.armillarySolidMat = this.createMachinedChassisMat();
+    this.armillaryLineMat = new THREE.LineBasicMaterial({
+      color: this.primaryColor.clone(),
       transparent: true,
+      opacity: 0.42,
+      blending: THREE.AdditiveBlending,
       depthWrite: false,
-      depthTest: true,
-      opacity: 0.42
+      depthTest: true
     });
-    this.innerGeodesic = new THREE.Mesh(geoGeom, this.innerGeodesicMat);
-    this.coreFieldGroup.add(this.innerGeodesic);
+    const armillarySolid = new THREE.Mesh(armillary.solidGeom, this.armillarySolidMat);
+    const armillaryLines = new THREE.LineSegments(armillary.lineGeom, this.armillaryLineMat);
+    this.armillaryGroup.add(armillarySolid, armillaryLines);
+    this.coreFieldGroup.add(this.armillaryGroup);
+
+    // 4. Three Calibrated Counter-Rotating Astrolabe Rings (r = 1.02, 1.19, 1.36)
+    const ringIndices: Array<0 | 1 | 2> = [0, 1, 2];
+    for (const idx of ringIndices) {
+      const { solidGeom, lineGeom } = buildAstrolabeRingGeometries(idx);
+      const solidMat = this.createMachinedChassisMat();
+      const lineMat = new THREE.LineBasicMaterial({
+        color: this.primaryColor.clone(),
+        transparent: true,
+        opacity: this.baseRingOpacities[idx],
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        depthTest: true
+      });
+      const group = new THREE.Group();
+      group.rotation.set(idx * 0.55, idx * 0.72, 0);
+      const solidMesh = new THREE.Mesh(solidGeom, solidMat);
+      const lineMesh = new THREE.LineSegments(lineGeom, lineMat);
+      group.add(solidMesh, lineMesh);
+      this.coreFieldGroup.add(group);
+
+      this.astrolabeRings.push({
+        group,
+        solidMat,
+        lineMat,
+        baseLineOpacity: this.baseRingOpacities[idx]
+      });
+    }
   }
 
   private buildVoiceRibbons(): void {
@@ -1223,65 +1230,6 @@ export class NeuralCoreScene {
   }
 
   private buildOrbitalBeacons(): void {
-    const occluderGeom = new THREE.OctahedronGeometry(0.0120, 0);
-    const outerWireSource = new THREE.OctahedronGeometry(0.0138, 0);
-    const outerEdges = new THREE.EdgesGeometry(outerWireSource);
-    outerWireSource.dispose();
-    const innerWireSource = new THREE.OctahedronGeometry(0.0096, 0);
-    innerWireSource.rotateY(Math.PI * 0.25);
-    const innerEdges = new THREE.EdgesGeometry(innerWireSource);
-    innerWireSource.dispose();
-    const outerArr = outerEdges.getAttribute('position').array as Float32Array;
-    const innerArr = innerEdges.getAttribute('position').array as Float32Array;
-    const mergedEdges = new Float32Array(outerArr.length + innerArr.length);
-    mergedEdges.set(outerArr, 0);
-    mergedEdges.set(innerArr, outerArr.length);
-    outerEdges.dispose();
-    innerEdges.dispose();
-    const edgeGeom = new THREE.BufferGeometry();
-    edgeGeom.setAttribute('position', new THREE.BufferAttribute(mergedEdges, 3));
-    const pipGeom = new THREE.OctahedronGeometry(0.0052, 0);
-
-    const occluderMat = new THREE.MeshBasicMaterial({
-      color: 0x050911,
-      depthWrite: true,
-      depthTest: true,
-      polygonOffset: true,
-      polygonOffsetFactor: 1,
-      polygonOffsetUnits: 1
-    });
-
-    const buildPrecisionGimbalGeom = (
-      rInner: number,
-      rOuter: number,
-      segs: number,
-      tickCount: number,
-      tickOut: number
-    ): THREE.BufferGeometry => {
-      const verts: number[] = [];
-      for (let i = 0; i < segs; i++) {
-        const a0 = (i / segs) * Math.PI * 2;
-        const a1 = ((i + 1) / segs) * Math.PI * 2;
-        const c0 = Math.cos(a0);
-        const s0 = Math.sin(a0);
-        const c1 = Math.cos(a1);
-        const s1 = Math.sin(a1);
-        verts.push(c0 * rInner, s0 * rInner, 0, c1 * rInner, s1 * rInner, 0);
-        verts.push(c0 * rOuter, s0 * rOuter, 0, c1 * rOuter, s1 * rOuter, 0);
-      }
-      for (let k = 0; k < tickCount; k++) {
-        const a = (k / tickCount) * Math.PI * 2;
-        const c = Math.cos(a);
-        const s = Math.sin(a);
-        verts.push(c * rInner, s * rInner, 0, c * (rOuter + tickOut), s * (rOuter + tickOut), 0);
-      }
-      const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
-      return g;
-    };
-    const gimbalInnerGeom = buildPrecisionGimbalGeom(0.0215, 0.0234, 64, 8, 0.0);
-    const gimbalOuterGeom = buildPrecisionGimbalGeom(0.0282, 0.0302, 64, 12, 0.0022);
-
     // Segmented macro precision reticle: 4 dual corner arcs + cardinal lock ticks + diagonal ticks
     const reticleVerts: number[] = [];
     const reticleR = 0.0365;
@@ -1382,8 +1330,18 @@ export class NeuralCoreScene {
       ).applyQuaternion(orbitQuat);
       group.position.copy(localPos);
 
+      // Build bespoke precision 3D mechanical instrument unique to this OrbitalNodeId
+      const instrument = buildSatelliteInstrumentGeometries(def.id);
+      const { spec } = instrument;
+
       const crystalGroup = new THREE.Group();
-      const coreOccluder = new THREE.Mesh(occluderGeom, occluderMat);
+      if (spec.kind === 'CHRONOMETER_STACK') {
+        crystalGroup.rotation.set(0.36, 0, -0.18);
+      } else if (spec.kind === 'VERNIER_RADAR') {
+        crystalGroup.rotation.set(-0.22, 0.45, 0.12);
+      }
+      const chassisMat = this.createMachinedChassisMat();
+      const coreOccluder = new THREE.Mesh(instrument.chassisGeom, chassisMat);
       const edgeMat = new THREE.LineBasicMaterial({
         color: this.primaryColor.clone(),
         transparent: true,
@@ -1391,7 +1349,7 @@ export class NeuralCoreScene {
         depthWrite: false,
         depthTest: true
       });
-      const edgeWire = new THREE.LineSegments(edgeGeom, edgeMat);
+      const edgeWire = new THREE.LineSegments(instrument.edgeGeom, edgeMat);
       const innerPipMat = new THREE.MeshBasicMaterial({
         color: 0xffffff,
         transparent: true,
@@ -1399,30 +1357,38 @@ export class NeuralCoreScene {
         depthWrite: false,
         depthTest: true
       });
-      const innerPip = new THREE.Mesh(pipGeom, innerPipMat);
+      const innerPip = new THREE.Mesh(instrument.corePipGeom, innerPipMat);
       crystalGroup.add(coreOccluder, edgeWire, innerPip);
 
       const gimbalInnerMat = new THREE.LineBasicMaterial({
         color: this.primaryColor.clone(),
         transparent: true,
-        opacity: 0.44,
+        opacity: 0.48,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
         depthTest: true
       });
-      const gimbalInner = new THREE.LineSegments(gimbalInnerGeom, gimbalInnerMat);
-      gimbalInner.rotation.set(0.56, 0, 0.28);
+      const gimbalInner = new THREE.LineSegments(instrument.innerMechGeom, gimbalInnerMat);
+      gimbalInner.rotation.set(
+        spec.spinProfile.innerTilt[0],
+        spec.spinProfile.innerTilt[1],
+        spec.spinProfile.innerTilt[2]
+      );
 
       const gimbalOuterMat = new THREE.LineBasicMaterial({
         color: this.primaryColor.clone(),
         transparent: true,
-        opacity: 0.30,
+        opacity: 0.34,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
         depthTest: true
       });
-      const gimbalOuter = new THREE.LineSegments(gimbalOuterGeom, gimbalOuterMat);
-      gimbalOuter.rotation.set(-0.56, 0.35, -0.22);
+      const gimbalOuter = new THREE.LineSegments(instrument.outerMechGeom, gimbalOuterMat);
+      gimbalOuter.rotation.set(
+        spec.spinProfile.outerTilt[0],
+        spec.spinProfile.outerTilt[1],
+        spec.spinProfile.outerTilt[2]
+      );
 
       const reticleMat = new THREE.LineBasicMaterial({
         color: this.primaryColor.clone(),
@@ -1439,11 +1405,13 @@ export class NeuralCoreScene {
 
       this.orbitalBeacons.push({
         def,
+        instrumentSpec: spec,
         phase: def.slotAngle,
         orbitQuat,
         group,
         crystalGroup,
         coreOccluder,
+        chassisMat,
         edgeWire,
         edgeMat,
         innerPip,
@@ -2812,12 +2780,18 @@ export class NeuralCoreScene {
       const s = (1 + beacon.activeBoost * 0.05 + beacon.arrivalFlash * 0.14) * bootScale;
       beacon.group.scale.setScalar(s);
 
-      beacon.crystalGroup.rotation.y += clampedDt * (1.1 + beacon.activeBoost * 2.1);
-      beacon.crystalGroup.rotation.x += clampedDt * 0.65;
-      beacon.gimbalInner.rotation.z += clampedDt * (0.85 + beacon.activeBoost * 1.8);
-      beacon.gimbalInner.rotation.y += clampedDt * 0.35;
-      beacon.gimbalOuter.rotation.z -= clampedDt * (0.62 + beacon.activeBoost * 1.4);
-      beacon.gimbalOuter.rotation.x += clampedDt * 0.28;
+      const sp = beacon.instrumentSpec.spinProfile;
+      const bodyBoost = 1 + beacon.activeBoost * 1.55;
+      const mechBoost = 1 + beacon.activeBoost * 1.85;
+      beacon.crystalGroup.rotation.y += clampedDt * sp.bodyY * bodyBoost;
+      beacon.crystalGroup.rotation.x += clampedDt * sp.bodyX;
+      beacon.crystalGroup.rotation.z += clampedDt * sp.bodyZ;
+      beacon.gimbalInner.rotation.z += clampedDt * sp.innerZ * mechBoost;
+      beacon.gimbalInner.rotation.y += clampedDt * sp.innerY;
+      beacon.gimbalInner.rotation.x += clampedDt * sp.innerX;
+      beacon.gimbalOuter.rotation.z += clampedDt * sp.outerZ * mechBoost;
+      beacon.gimbalOuter.rotation.x += clampedDt * sp.outerX;
+      beacon.gimbalOuter.rotation.y += clampedDt * sp.outerY;
 
       beacon.reticleSpinAngle += clampedDt * (isTarget ? 0.55 : 0.12);
       this.tempRollQuat.setFromAxisAngle(this.tempForwardZ, beacon.reticleSpinAngle);
@@ -2831,29 +2805,37 @@ export class NeuralCoreScene {
       const nonTargetDim =
         (1 - this.currentRackFocus * (1 - beacon.activeBoost) * 0.36) *
         (isTarget ? 1.0 : depthDim);
+
+      const cu = beacon.chassisMat.uniforms;
+      (cu.uBgColor.value as THREE.Color).copy(this.bgColor);
+      (cu.uPrimaryColor.value as THREE.Color).copy(beaconColor);
+      (cu.uActiveBoost.value as number) = Math.min(1.4, beacon.activeBoost + beacon.arrivalFlash * 0.65);
+      (cu.uRackDim.value as number) = THREE.MathUtils.lerp(0.68, 1.0, nonTargetDim);
+
       beacon.edgeMat.color.copy(beaconColor);
       beacon.edgeMat.opacity = Math.min(
         1.0,
         Math.max(0.24, (0.86 + beacon.activeBoost * 0.14) * nonTargetDim)
       );
+      beacon.innerPipMat.color.setHex(0xffffff).lerp(beaconColor, 0.18);
       beacon.innerPipMat.opacity = Math.min(
         1.0,
-        Math.max(0.24, (0.74 + beacon.activeBoost * 0.26) * nonTargetDim)
+        Math.max(0.24, (0.76 + beacon.activeBoost * 0.24) * nonTargetDim)
       );
       beacon.gimbalInnerMat.color.copy(beaconColor);
       beacon.gimbalInnerMat.opacity = Math.min(
         0.96,
         Math.max(
           0.16,
-          (0.44 + beacon.activeBoost * 0.48 + beacon.arrivalFlash * 0.28) * nonTargetDim
+          (0.46 + beacon.activeBoost * 0.46 + beacon.arrivalFlash * 0.28) * nonTargetDim
         )
       );
       beacon.gimbalOuterMat.color.copy(beaconColor);
       beacon.gimbalOuterMat.opacity = Math.min(
-        0.86,
+        0.88,
         Math.max(
           0.12,
-          (0.30 + beacon.activeBoost * 0.46 + beacon.arrivalFlash * 0.25) * nonTargetDim
+          (0.32 + beacon.activeBoost * 0.46 + beacon.arrivalFlash * 0.25) * nonTargetDim
         )
       );
       beacon.reticleMat.color.copy(beaconColor);
@@ -2929,70 +2911,30 @@ export class NeuralCoreScene {
       (ringSlot.mat.uniforms.uNearPlane.value as number) = this.camera.near;
     }
 
-    // Gyro containment rings physics + STATE_B Overdrive spin + Pre-Speak Implosion + subtle ~28% rack-focus
+    // Sovereign Core (Machined Iris & Astrolabe) physics + STATE_B Overdrive + Pre-Speak Implosion + Rack-Focus Contrast
     const spinDir = isCog > 0.4 || this.currentOvercharge > 0.2 ? -1 : 1;
     const baseSpin =
-      0.28 +
-      isCog * 1.25 +
-      this.currentStateBOverdrive * 2.65 +
-      isSynth * (0.38 + this.tokenVelocity * 0.9) +
+      0.26 +
+      isCog * 1.18 +
+      this.currentStateBOverdrive * 2.55 +
+      isSynth * (0.36 + this.tokenVelocity * 0.88) +
       this.currentUplinkHandshake * 0.24 +
-      this.currentOvercharge * 3.9;
+      this.currentOvercharge * 3.8;
     const spinSpeed = baseSpin * this.currentMoodSpinFactor * this.currentOrbitalBrake;
     const implosionScale = 1 - this.currentImplosion * 0.22;
     const uplinkBreath =
       this.currentUplinkHandshake * (0.018 + 0.026 * Math.sin(this.elapsedTime * 5.0));
 
-    this.rings.forEach((ring, i) => {
-      const sign = i % 2 === 0 ? spinDir : -spinDir;
-      ring.rotation.z += clampedDt * spinSpeed * (0.65 + i * 0.28) * sign;
-      ring.rotation.x +=
-        clampedDt *
-        (0.18 * (i + 1) + this.sigSeedOffsets[i] * 0.45 + this.currentStateBOverdrive * 0.65) *
-        this.currentOrbitalBrake *
-        (1 - this.phaseLockImpulse * 0.85);
-      const scalePulse =
-        (1 +
-          this.phaseLockImpulse * 0.10 +
-          this.audioLevel * 0.035 +
-          this.vocalPulse * 0.018 +
-          this.vocalBreath * 0.01 +
-          uplinkBreath * 0.45 -
-          this.currentOvercharge * 0.14) *
-        implosionScale *
-        bootScale;
-      ring.scale.setScalar(scalePulse);
-      this.ringMaterials[i].color.copy(activeAccent);
-      this.ringMaterials[i].opacity =
-        this.baseRingOpacities[i] *
-        (1 - this.currentRackFocus * 0.28) *
-        (1 - this.currentCoreReadoutActive * 0.22);
-    });
-
-    this.innerGeodesic.rotation.y +=
-      clampedDt *
-      (0.40 + isCog * 1.45 + this.currentStateBOverdrive * 2.8 + this.currentOvercharge * 3.4) *
-      this.currentMoodSpinFactor *
-      this.currentOrbitalBrake *
-      spinDir;
-    this.innerGeodesic.rotation.x -= clampedDt * (0.30 + this.currentStateBOverdrive * 0.55) * this.currentOrbitalBrake;
-    this.innerGeodesic.scale.setScalar(
-      bootScale * implosionScale * (1 + this.vocalPulse * 0.022 + this.vocalBreath * 0.012)
-    );
-    this.innerGeodesicMat.color.copy(activeAccent);
-    this.innerGeodesicMat.opacity =
-      (0.44 - this.currentCoreReadoutActive * 0.20) * (1 - this.currentRackFocus * 0.28);
-
-    // Solid Opaque Quantum/Plasma Reactor Core update
+    // Solid Opaque Sovereign Reactor Heart update
     const heartPulse =
       (1 +
-        0.035 * Math.sin(this.elapsedTime * 2.5) +
+        0.032 * Math.sin(this.elapsedTime * 2.5) +
         uplinkBreath +
         this.phaseLockImpulse * 0.15 +
-        this.audioLevel * 0.055 +
-        this.vocalPulse * 0.048 +
+        this.audioLevel * 0.052 +
+        this.vocalPulse * 0.045 +
         this.vocalBreath * 0.015 +
-        this.currentStateBOverdrive * 0.06 -
+        this.currentStateBOverdrive * 0.055 -
         this.currentImplosion * 0.14 +
         this.currentOvercharge * 0.48) *
       bootScale;
@@ -3009,8 +2951,124 @@ export class NeuralCoreScene {
     (hu.uStateBOverdrive.value as number) = this.currentStateBOverdrive;
     (hu.uMoodTurbulence.value as number) = this.currentMoodTurbulence;
     (hu.uVocalPulse.value as number) = this.vocalPulse;
+    (hu.uBreathPhase.value as number) = this.vocalBreath;
     (hu.uOvercharge.value as number) = this.currentOvercharge;
     (hu.uCoreReadoutActive.value as number) = this.currentCoreReadoutActive;
+    (hu.uRackFocus.value as number) = this.currentRackFocus;
+
+    // Machined Iris Shutter Rings: GPU-articulated leaves respond live to breath, speech, cognition & overcharge
+    const coreHardwareDim =
+      (1 - this.currentRackFocus * 0.24) * (1 - this.currentCoreReadoutActive * 0.34);
+    const coreEnergyPulse = Math.min(
+      1.0,
+      isCog * 0.45 +
+        this.currentStateBOverdrive * 0.55 +
+        this.vocalPulse * 0.65 +
+        this.currentOvercharge * 0.9
+    );
+    const baseIrisAperture = THREE.MathUtils.clamp(
+      0.014 * Math.sin(this.elapsedTime * 1.85) +
+        this.vocalPulse * 0.046 +
+        this.vocalBreath * 0.022 +
+        isCog * 0.024 +
+        this.currentStateBOverdrive * 0.032 +
+        this.currentOvercharge * 0.052 -
+        this.currentImplosion * 0.045,
+      -0.040,
+      0.082
+    );
+
+    this.irisAssemblies.forEach((iris, idx) => {
+      iris.group.rotation.z += clampedDt * spinSpeed * iris.spinMult * spinDir * iris.polarity;
+      iris.group.rotation.y +=
+        clampedDt *
+        (0.14 + this.currentStateBOverdrive * 0.38) *
+        this.currentOrbitalBrake *
+        iris.polarity;
+      // Preserve concentric clearance around reactorHeart during breathing, speech & overcharge
+      const irisScale = Math.max(
+        heartPulse * (1.0 + idx * 0.008),
+        bootScale * implosionScale
+      );
+      iris.group.scale.setScalar(irisScale);
+
+      const apertureNow = THREE.MathUtils.clamp(
+        baseIrisAperture + iris.apertureBias + (idx === 1 ? this.currentCoreReadoutActive * 0.024 : 0),
+        -0.042,
+        0.088
+      );
+      const su = iris.solidMat.uniforms;
+      (su.uBgColor.value as THREE.Color).copy(this.bgColor);
+      (su.uPrimaryColor.value as THREE.Color).copy(activeAccent);
+      (su.uActiveBoost.value as number) = 0.12 + coreEnergyPulse * 0.58;
+      (su.uRackDim.value as number) = coreHardwareDim;
+      (su.uApertureAngle.value as number) = apertureNow;
+
+      const lu = iris.lineMat.uniforms;
+      (lu.uColor.value as THREE.Color).copy(activeAccent);
+      (lu.uOpacity.value as number) =
+        iris.baseLineOpacity *
+        (1 - this.currentRackFocus * 0.30) *
+        (1 - this.currentCoreReadoutActive * 0.38);
+      (lu.uTime.value as number) = this.elapsedTime;
+      (lu.uEnergyPulse.value as number) = coreEnergyPulse;
+      (lu.uApertureAngle.value as number) = apertureNow;
+    });
+
+    // Inner Precision Armillary Meridian Cage
+    this.armillaryGroup.rotation.y +=
+      clampedDt *
+      (0.36 + isCog * 1.35 + this.currentStateBOverdrive * 2.6 + this.currentOvercharge * 3.2) *
+      this.currentMoodSpinFactor *
+      this.currentOrbitalBrake *
+      spinDir;
+    this.armillaryGroup.rotation.x -=
+      clampedDt * (0.26 + this.currentStateBOverdrive * 0.50) * this.currentOrbitalBrake;
+    this.armillaryGroup.scale.setScalar(
+      bootScale * implosionScale * (1 + this.vocalPulse * 0.022 + this.vocalBreath * 0.012)
+    );
+    const au = this.armillarySolidMat.uniforms;
+    (au.uBgColor.value as THREE.Color).copy(this.bgColor);
+    (au.uPrimaryColor.value as THREE.Color).copy(activeAccent);
+    (au.uActiveBoost.value as number) = 0.08 + coreEnergyPulse * 0.45;
+    (au.uRackDim.value as number) = coreHardwareDim;
+    this.armillaryLineMat.color.copy(activeAccent);
+    this.armillaryLineMat.opacity =
+      (0.42 - this.currentCoreReadoutActive * 0.22) * (1 - this.currentRackFocus * 0.30);
+
+    // Three Calibrated Counter-Rotating Astrolabe Rings
+    this.astrolabeRings.forEach((ring, i) => {
+      const sign = i % 2 === 0 ? spinDir : -spinDir;
+      ring.group.rotation.z += clampedDt * spinSpeed * (0.62 + i * 0.26) * sign;
+      ring.group.rotation.x +=
+        clampedDt *
+        (0.16 * (i + 1) + this.sigSeedOffsets[i] * 0.45 + this.currentStateBOverdrive * 0.62) *
+        this.currentOrbitalBrake *
+        (1 - this.phaseLockImpulse * 0.85);
+      const scalePulse =
+        (1 +
+          this.phaseLockImpulse * 0.10 +
+          this.audioLevel * 0.035 +
+          this.vocalPulse * 0.018 +
+          this.vocalBreath * 0.01 +
+          uplinkBreath * 0.45 -
+          this.currentOvercharge * 0.14) *
+        implosionScale *
+        bootScale;
+      ring.group.scale.setScalar(scalePulse);
+
+      const rsu = ring.solidMat.uniforms;
+      (rsu.uBgColor.value as THREE.Color).copy(this.bgColor);
+      (rsu.uPrimaryColor.value as THREE.Color).copy(activeAccent);
+      (rsu.uActiveBoost.value as number) = 0.06 + coreEnergyPulse * 0.42;
+      (rsu.uRackDim.value as number) = coreHardwareDim;
+
+      ring.lineMat.color.copy(activeAccent);
+      ring.lineMat.opacity =
+        ring.baseLineOpacity *
+        (1 - this.currentRackFocus * 0.30) *
+        (1 - this.currentCoreReadoutActive * 0.26);
+    });
 
     // Billboarded Organic Voice Ribbons in front of solid Reactor Core
     this.voiceRibbonGroup.quaternion.copy(this.tempInvCoreQuat).multiply(this.camera.quaternion);
