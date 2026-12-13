@@ -30,6 +30,9 @@ uniform float uBreathPhase;
 uniform float uOvercharge;
 uniform float uCoreReadoutActive;
 uniform float uRackFocus;
+uniform float uKineticSpin;
+uniform float uKineticPulse;
+uniform float uBrakeFlash;
 
 varying vec3 vNormalDir;
 varying vec3 vViewDir;
@@ -126,7 +129,7 @@ void main() {
   float specSheen = pow(max(dot(N, halfVec), 0.0), 32.0) * 0.14;
 
   // 2. Refined Subsurface Laminar Magnetic-Containment Plasma Currents
-  float boilSpeed = 0.24 + uMoodTurbulence * 0.22 + uCognitionFactor * 0.90 + uStateBOverdrive * 1.75 + uOvercharge * 2.25;
+  float boilSpeed = 0.24 + uMoodTurbulence * 0.22 + uCognitionFactor * 0.90 + uStateBOverdrive * 1.75 + uOvercharge * 2.25 + uKineticSpin * 0.34;
   // Gentle swirl around the core polar axis
   float swirlA = uTime * (0.14 + uCognitionFactor * 0.28 + uStateBOverdrive * 0.45);
   float cs = cos(swirlA);
@@ -166,6 +169,9 @@ void main() {
   // Subtle harmonic acoustic containment ripple from vocal pulse + breath
   float acousticWave = 0.5 + 0.5 * sin(abs(S.y) * 18.0 - uTime * 5.2 + uBreathPhase * 3.0);
   float acousticRing = pow(acousticWave, 4.0) * (uVocalPulse * 0.42 + abs(uBreathPhase) * 0.14);
+  // Polar-to-equatorial kinetic containment ripple from Core taps & overcharge discharges
+  float kineticWave = 0.5 + 0.5 * cos(abs(S.y) * 14.0 - uTime * 9.5);
+  float kineticRipple = pow(kineticWave, 3.0) * uKineticPulse * 0.52;
 
   float etchMask = clamp(max(max(latLine * 0.65, lonLine * 0.52), max(eqTicks * 0.58, polarRing * 0.85)), 0.0, 1.0);
   // Engraved dark shadow groove beside luminous micro-etching for machined depth
@@ -179,27 +185,27 @@ void main() {
   float podContrastCalm = mix(1.0, 0.62, centerMask * uRackFocus);
   float combinedCalm = speakCalm * podContrastCalm;
 
-  float energyBoost = 0.48 + uCognitionFactor * 0.40 + uStateBOverdrive * 0.48 + uVocalPulse * 0.34 + uOvercharge * 0.68;
-  float veinLuminance = min(1.18, (filament * 0.72 + fineArc * 0.56 + deepCurrent + acousticRing) * energyBoost) * combinedCalm;
+  float energyBoost = 0.48 + uCognitionFactor * 0.40 + uStateBOverdrive * 0.48 + uVocalPulse * 0.34 + uOvercharge * 0.68 + uKineticSpin * 0.24 + uKineticPulse * 0.34;
+  float veinLuminance = min(1.18, (filament * 0.72 + fineArc * 0.56 + deepCurrent + acousticRing + kineticRipple) * energyBoost) * combinedCalm;
 
   vec3 veinColor = mix(uSecondaryColor, uPrimaryColor, clamp(filament * 1.12, 0.0, 1.0));
   veinColor = mix(veinColor, vec3(1.0), clamp(fineArc * (0.26 + uStateBOverdrive * 0.24 + uOvercharge * 0.32), 0.0, 0.68));
 
   // Crisp luminous etching highlights along machined spherical calibration channels
-  float etchGain = (0.14 + 0.20 * (1.0 - ndotv) + uVocalPulse * 0.14 + uCognitionFactor * 0.10 + uOvercharge * 0.22) * mix(1.0, 0.24, centerMask * uCoreReadoutActive);
+  float etchGain = (0.14 + 0.20 * (1.0 - ndotv) + uVocalPulse * 0.14 + uCognitionFactor * 0.10 + uOvercharge * 0.22 + uKineticSpin * 0.12 + uKineticPulse * 0.18 + uBrakeFlash * 0.28) * mix(1.0, 0.24, centerMask * uCoreReadoutActive);
   vec3 etchColor = mix(uPrimaryColor, vec3(0.95, 0.98, 1.0), 0.22);
 
   // 5. Disciplined Fresnel Containment Rim (keeps dark interior architectural while edge glows crisply)
   float fresnel = pow(1.0 - ndotv, 2.75);
   float hotRim = pow(1.0 - ndotv, 6.2);
-  float rimGain = (0.86 + uCognitionFactor * 0.30 + uStateBOverdrive * 0.40 + uVocalPulse * 0.30 + uOvercharge * 0.72) * mix(1.0, 0.84, uRackFocus);
+  float rimGain = (0.86 + uCognitionFactor * 0.30 + uStateBOverdrive * 0.40 + uVocalPulse * 0.30 + uOvercharge * 0.72 + uKineticSpin * 0.22 + uKineticPulse * 0.24 + uBrakeFlash * 0.38) * mix(1.0, 0.84, uRackFocus);
 
   vec3 color = obsidianBase * grooveDarken;
   color += mix(uPrimaryColor, vec3(0.88, 0.94, 1.0), 0.55) * specSheen * (1.0 - uCoreReadoutActive * 0.65);
   color += veinColor * veinLuminance * (0.52 + 0.48 * (1.0 - ndotv * 0.45));
   color += etchColor * etchMask * etchGain;
   color = mix(color, uPrimaryColor * 1.08, clamp(fresnel * rimGain, 0.0, 0.88));
-  color += vec3(1.0) * hotRim * (0.28 + uStateBOverdrive * 0.22 + uOvercharge * 0.34);
+  color += vec3(1.0) * hotRim * (0.28 + uStateBOverdrive * 0.22 + uOvercharge * 0.34 + uBrakeFlash * 0.32);
 
   gl_FragColor = vec4(color, 1.0);
 }
@@ -229,6 +235,7 @@ uniform vec3 uBgColor;
 uniform vec3 uPrimaryColor;
 uniform float uActiveBoost;
 uniform float uRackDim;
+uniform float uKineticSheen;
 
 varying vec3 vNormalView;
 varying vec3 vViewDir;
@@ -256,10 +263,10 @@ void main() {
   vec3 facetTint = mix(vec3(0.065, 0.088, 0.118), uPrimaryColor * 0.24, 0.42);
   vec3 rimTint = mix(uPrimaryColor, vec3(0.92, 0.97, 1.0), 0.22);
 
-  float boost = 1.0 + uActiveBoost * 0.45;
+  float boost = 1.0 + uActiveBoost * 0.45 + uKineticSheen * 0.32;
   vec3 color = darkMetal;
   color += facetTint * (diff1 * 0.52 + diff2 * 0.24) * boost;
-  color += rimTint * (spec1 * (0.20 + uActiveBoost * 0.14) + fresnel * (0.28 + uActiveBoost * 0.22));
+  color += rimTint * (spec1 * (0.20 + uActiveBoost * 0.14 + uKineticSheen * 0.22) + fresnel * (0.28 + uActiveBoost * 0.22 + uKineticSheen * 0.24));
   color *= uRackDim;
 
   gl_FragColor = vec4(color, 1.0);
@@ -268,21 +275,25 @@ void main() {
 
 /**
  * GPU-Articulated Iris Shutter Blade Vertex Shader (Solid Machined Blades).
- * Smoothly pivots each blade around its individual `aBladePivot` hinge in ring XY plane by `uApertureAngle`.
+ * Smoothly pivots each blade around its individual `aBladePivot` hinge in ring XY plane by `uApertureAngle` + traveling flutter.
  */
 export const IRIS_BLADE_SOLID_VERT = /* glsl */ `
 attribute vec3 aBladePivot;
 attribute vec2 aBladeMeta;
 
 uniform float uApertureAngle;
+uniform float uBladeFlutter;
+uniform float uTime;
 
 varying vec3 vNormalView;
 varying vec3 vViewDir;
 varying vec3 vLocalPos;
 
 void main() {
-  // Positive uApertureAngle flares blade tips smoothly outward around each blade's hinge
-  float ang = -uApertureAngle;
+  // Positive aperture angle flares blade tips smoothly outward around each blade's hinge
+  float bladeWave = sin(aBladeMeta.y * 6.2831853 * 2.0 - uTime * 22.0);
+  float effectiveAperture = clamp(uApertureAngle + uBladeFlutter * bladeWave, -0.042, 0.088);
+  float ang = -effectiveAperture;
   float c = cos(ang);
   float s = sin(ang);
 
@@ -310,18 +321,22 @@ void main() {
 
 /**
  * GPU-Articulated Iris Shutter Blade Edge Vertex & Fragment Shaders (Luminous Bevel Seams).
- * Uses the exact same pivot transform as `IRIS_BLADE_SOLID_VERT` so glowing edges stay 100% locked.
+ * Uses the exact same pivot & flutter transform as `IRIS_BLADE_SOLID_VERT` so glowing edges stay 100% locked.
  */
 export const IRIS_BLADE_LINE_VERT = /* glsl */ `
 attribute vec3 aBladePivot;
 attribute vec2 aBladeMeta;
 
 uniform float uApertureAngle;
+uniform float uBladeFlutter;
+uniform float uTime;
 
 varying float vBladeIndex;
 
 void main() {
-  float ang = -uApertureAngle;
+  float bladeWave = sin(aBladeMeta.y * 6.2831853 * 2.0 - uTime * 22.0);
+  float effectiveAperture = clamp(uApertureAngle + uBladeFlutter * bladeWave, -0.042, 0.088);
+  float ang = -effectiveAperture;
   float c = cos(ang);
   float s = sin(ang);
 
@@ -350,5 +365,64 @@ void main() {
   float wave = 0.82 + 0.18 * sin(vBladeIndex * 6.2831853 * 2.0 - uTime * 2.6);
   vec3 col = mix(uColor, vec3(1.0), 0.14 + uEnergyPulse * 0.24);
   gl_FragColor = vec4(col, clamp(uOpacity * wave, 0.0, 0.95));
+}
+`;
+
+/**
+ * Expanding 3D Tactical Sonar Sweep Spherical Shell Shaders.
+ */
+export const SONAR_SWEEP_VERT = /* glsl */ `
+varying vec3 vNormalView;
+varying vec3 vViewDir;
+varying vec3 vLocalPos;
+varying float vViewDistance;
+
+void main() {
+  vLocalPos = normalize(position);
+  vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+  vNormalView = normalize(normalMatrix * normal);
+  vViewDir = normalize(-mvPos.xyz);
+  vViewDistance = -mvPos.z;
+  gl_Position = projectionMatrix * mvPos;
+}
+`;
+
+export const SONAR_SWEEP_FRAG = /* glsl */ `
+uniform vec3 uColor;
+uniform float uStrength;
+uniform float uProgress;
+uniform float uNearPlane;
+uniform float uRackFocus;
+
+varying vec3 vNormalView;
+varying vec3 vViewDir;
+varying vec3 vLocalPos;
+varying float vViewDistance;
+
+void main() {
+  vec3 N = normalize(vNormalView);
+  vec3 V = normalize(vViewDir);
+  float ndotv = clamp(abs(dot(N, V)), 0.0, 1.0);
+  float fresnel = pow(1.0 - ndotv, 2.6);
+
+  float lat = asin(clamp(vLocalPos.y, -1.0, 1.0));
+  float safeLonX = (abs(vLocalPos.x) + abs(vLocalPos.z) < 1e-5) ? 1e-5 : vLocalPos.x;
+  float lon = atan(vLocalPos.z, safeLonX);
+
+  float latLine = 1.0 - smoothstep(0.014, 0.042, abs(fract(lat * (6.0 / 3.14159265) + 0.5) - 0.5));
+  float poleMask = smoothstep(0.95, 0.78, abs(vLocalPos.y));
+  float lonLine = (1.0 - smoothstep(0.012, 0.036, abs(fract(lon * (6.0 / 3.14159265) + 0.5) - 0.5))) * poleMask;
+  float eqRing = 1.0 - smoothstep(0.018, 0.055, abs(vLocalPos.y));
+  float pulseBand = exp(-pow((vLocalPos.y - cos(uProgress * 3.14159265)) * 4.5, 2.0));
+
+  float nearFade = smoothstep(uNearPlane + 0.35, uNearPlane + 1.65, vViewDistance);
+  float rackDim = mix(1.0, 0.55, uRackFocus);
+
+  float pattern = fresnel * 0.75 + max(latLine * 0.42, lonLine * 0.34) + eqRing * 0.45 + pulseBand * 0.35;
+  float alpha = min(0.30, pattern * uStrength * 0.34 * nearFade * rackDim);
+  if (alpha < 0.004) discard;
+
+  vec3 col = mix(uColor, vec3(1.0), fresnel * 0.35 + eqRing * 0.20);
+  gl_FragColor = vec4(col, alpha);
 }
 `;

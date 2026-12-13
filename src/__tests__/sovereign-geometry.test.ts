@@ -3,12 +3,14 @@ import { describe, expect, it } from 'vitest';
 import { OrbitalNodeId } from '../types/protocol';
 import {
   CORE_ARCHITECTURE_SPECS,
+  CORE_KINETIC_BOUNDS,
   SATELLITE_ENVELOPE_SPECS,
   SATELLITE_INSTRUMENT_REGISTRY,
   buildAstrolabeArmillaryGeometries,
   buildAstrolabeRingGeometries,
   buildMachinedIrisRingGeometries,
   buildSatelliteInstrumentGeometries,
+  buildSonarSweepShellGeometry,
   computeGeometryBoundingRadius,
   resolveSatelliteInstrumentSpec
 } from '../gl/sovereign-geometry';
@@ -187,6 +189,46 @@ describe('Sovereign Core (Machined Iris & Astrolabe) procedural geometry contrac
 
     armillary.solidGeom.dispose();
     armillary.lineGeom.dispose();
+  });
+
+  it('builds a lightweight unit Sonar Sweep shell and enforces CORE_KINETIC_BOUNDS iris aperture clearance', () => {
+    const sonarGeom = buildSonarSweepShellGeometry();
+    assertFiniteGeometry(sonarGeom, true);
+
+    const maxR = computeGeometryBoundingRadius(sonarGeom);
+    expect(maxR).toBeCloseTo(1.0, 2);
+    const tris = sonarGeom.index
+      ? sonarGeom.index.count / 3
+      : sonarGeom.getAttribute('position').count / 3;
+    expect(tris).toBeLessThanOrEqual(2600);
+    sonarGeom.dispose();
+
+    const inner = buildMachinedIrisRingGeometries({
+      bladeCount: CORE_ARCHITECTURE_SPECS.irisBladeCount,
+      ...CORE_ARCHITECTURE_SPECS.irisInner
+    });
+    const outer = buildMachinedIrisRingGeometries({
+      bladeCount: CORE_ARCHITECTURE_SPECS.irisBladeCount,
+      ...CORE_ARCHITECTURE_SPECS.irisOuter
+    });
+
+    for (const boundAngle of [
+      CORE_KINETIC_BOUNDS.irisMinApertureRad,
+      CORE_KINETIC_BOUNDS.irisMaxApertureRad
+    ]) {
+      const innerRange = computeArticulatedRadialRange(inner.solidGeom, boundAngle);
+      const outerRange = computeArticulatedRadialRange(outer.solidGeom, boundAngle);
+      expect(innerRange.minR).toBeGreaterThan(CORE_ARCHITECTURE_SPECS.heartRadius + 0.008);
+      expect(innerRange.maxR).toBeLessThan(outerRange.minR - 0.012);
+    }
+
+    expect(CORE_KINETIC_BOUNDS.innerCoreHitRadius).toBeLessThan(
+      CORE_KINETIC_BOUNDS.fullCoreHitRadius
+    );
+    inner.solidGeom.dispose();
+    inner.lineGeom.dispose();
+    outer.solidGeom.dispose();
+    outer.lineGeom.dispose();
   });
 });
 

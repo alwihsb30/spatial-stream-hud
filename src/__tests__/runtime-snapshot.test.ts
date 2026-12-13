@@ -154,6 +154,42 @@ describe('sanitized runtime snapshot schema and secret redaction', () => {
     expect(liveSnap.protocolRail.commandBarClearancePx).toBeNull();
     expect(liveSnap.protocolRail.visibleLines).toEqual([]);
     expect(liveSnap.telemetry.tokens).toEqual({ prompt: 512, thoughts: 386, output: 318 });
+    expect(liveSnap.coreKinetics).toBeUndefined();
+
+    const kineticsSnap = buildSanitizedRuntimeSnapshot(
+      makeBaseSnapshotInput({
+        coreKinetics: {
+          lastGesture: 'INERTIA_SPIN',
+          flywheelSpeed: 6.4281,
+          overchargeLevel: 0.746,
+          sonarActive: true,
+          sonarProgress: 0.344,
+          sonarCooldownRemainingMs: 1120.7,
+          gestureCounts: {
+            INERTIA_SPIN: 3,
+            SONAR_SWEEP: 1,
+            IRIS_OVERCHARGE: 2,
+            MAGNETIC_BRAKE: 1,
+            RESONANCE_TAP: 4
+          }
+        }
+      })
+    );
+    expect(kineticsSnap.coreKinetics).toEqual({
+      lastGesture: 'INERTIA_SPIN',
+      flywheelSpeed: 6.43,
+      overchargeLevel: 0.75,
+      sonarActive: true,
+      sonarProgress: 0.34,
+      sonarCooldownRemainingMs: 1121,
+      gestureCounts: {
+        INERTIA_SPIN: 3,
+        SONAR_SWEEP: 1,
+        IRIS_OVERCHARGE: 2,
+        MAGNETIC_BRAKE: 1,
+        RESONANCE_TAP: 4
+      }
+    });
 
     const railDiagSnap = buildSanitizedRuntimeSnapshot(
       makeBaseSnapshotInput({

@@ -8,7 +8,18 @@ import type {
   ThinkingLevel,
   ThinkingMode
 } from '../types/protocol';
+import type { CoreKineticGesture } from '../gl/core-kinetics';
 import type { DirectorTarget, PacingGear } from '../ui/camera-director';
+
+export interface CoreKineticsSnapshot {
+  lastGesture: CoreKineticGesture;
+  flywheelSpeed: number;
+  overchargeLevel: number;
+  sonarActive: boolean;
+  sonarProgress: number;
+  sonarCooldownRemainingMs: number;
+  gestureCounts: Record<Exclude<CoreKineticGesture, 'NONE'>, number>;
+}
 
 export type RuntimeEventKind = 'STATE' | 'MODE' | 'POD' | 'DIRECTOR' | 'ERROR';
 
@@ -130,6 +141,7 @@ export interface AegisRuntimeSnapshotInput {
     corePulseActive: boolean;
     kineticActiveStreams: number;
   };
+  coreKinetics?: CoreKineticsSnapshot;
   recentEvents: readonly RuntimeEventEntry[];
 }
 
@@ -172,6 +184,7 @@ export interface AegisRuntimeSnapshot {
     visibleLines: string[];
   };
   telemetry: AegisRuntimeSnapshotInput['telemetry'];
+  coreKinetics?: CoreKineticsSnapshot;
   recentEvents: RuntimeEventEntry[];
 }
 
@@ -413,6 +426,34 @@ export function buildSanitizedRuntimeSnapshot(
       corePulseActive: Boolean(input.telemetry.corePulseActive),
       kineticActiveStreams: Math.max(0, Math.round(input.telemetry.kineticActiveStreams))
     },
+    ...(input.coreKinetics
+      ? {
+          coreKinetics: {
+            lastGesture: input.coreKinetics.lastGesture,
+            flywheelSpeed: roundTo(input.coreKinetics.flywheelSpeed, 2),
+            overchargeLevel: roundTo(input.coreKinetics.overchargeLevel, 2),
+            sonarActive: Boolean(input.coreKinetics.sonarActive),
+            sonarProgress: roundTo(input.coreKinetics.sonarProgress, 2),
+            sonarCooldownRemainingMs: Math.max(
+              0,
+              Math.round(input.coreKinetics.sonarCooldownRemainingMs)
+            ),
+            gestureCounts: {
+              INERTIA_SPIN: Math.max(0, Math.round(input.coreKinetics.gestureCounts.INERTIA_SPIN)),
+              SONAR_SWEEP: Math.max(0, Math.round(input.coreKinetics.gestureCounts.SONAR_SWEEP)),
+              IRIS_OVERCHARGE: Math.max(
+                0,
+                Math.round(input.coreKinetics.gestureCounts.IRIS_OVERCHARGE)
+              ),
+              MAGNETIC_BRAKE: Math.max(
+                0,
+                Math.round(input.coreKinetics.gestureCounts.MAGNETIC_BRAKE)
+              ),
+              RESONANCE_TAP: Math.max(0, Math.round(input.coreKinetics.gestureCounts.RESONANCE_TAP))
+            }
+          }
+        }
+      : {}),
     recentEvents: input.recentEvents.slice(-MAX_RUNTIME_EVENTS).map((ev) => ({
       seq: ev.seq,
       tsIso: ev.tsIso,
