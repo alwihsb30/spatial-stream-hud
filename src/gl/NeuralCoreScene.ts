@@ -25,6 +25,7 @@ import {
 } from './sovereign-shaders';
 import { CoreKineticFrame } from './core-kinetics';
 import { HologramParticleSystem } from './HologramParticleSystem';
+import { type HandGestureFrame, HandMotionSmoother } from '../utils/hand-gestures';
 import {
   CoreMood,
   GfxMode,
@@ -546,6 +547,9 @@ export class NeuralCoreScene {
 
   // Interactive Camera Orbit, Zoom, Overcharge & Boot Ignition
   private isOrbitDragging = false;
+  private handSmoother = new HandMotionSmoother();
+  private handViewLocked = false;
+  private handMouseBusy = false;
   private standbyAzimuth = 0;
   private standbyElev = 0.09;
   private orbitVelYaw = 0;
@@ -2096,18 +2100,41 @@ export class NeuralCoreScene {
     label: string;
     durationSec?: number;
   }): void {
+    this.handSmoother.resetHologramDispersion();
     this.hologramSystem.morphToPointCloud(params);
     this.bloomSurge = Math.min(0.14, Math.max(this.bloomSurge, 0.11));
     this.triggerEnergyShockwaveRing(0.42, true, 0.52);
   }
 
   public resetHologram(): boolean {
+    this.handSmoother.resetHologramDispersion();
     const wasActive = this.hologramSystem.resetToSovereignCore();
     if (wasActive) {
       this.bloomSurge = Math.min(0.12, Math.max(this.bloomSurge, 0.08));
       this.triggerEnergyShockwaveRing(0.32, false, 0.44);
     }
     return wasActive;
+  }
+
+  public applyHandGestureFrame(frame: HandGestureFrame): void {
+    this.handSmoother.applyGestureFrame(frame, {
+      viewLocked: this.handViewLocked,
+      hologramActive: this.hologramSystem.isActive(),
+      mouseActive: this.isOrbitDragging || this.handMouseBusy
+    });
+  }
+
+  public setHandViewLocked(locked: boolean): void {
+    this.handViewLocked = Boolean(locked);
+  }
+
+  public setHandMouseBusy(busy: boolean): void {
+    this.handMouseBusy = Boolean(busy);
+  }
+
+  public resetHandControls(): void {
+    this.handViewLocked = false;
+    this.handSmoother.resetAll();
   }
 
   public getHologramDiagnostics(): HologramDiagnosticsSnapshot {
@@ -2582,6 +2609,11 @@ export class NeuralCoreScene {
       ? this.orbitalBeacons.find((b) => b.def.id === activeFocus.nodeId) ?? null
       : null;
 
+    const handMotion = this.handSmoother.tick(clampedDt, {
+      viewLocked: this.handViewLocked,
+      mouseActive: this.isOrbitDragging || this.handMouseBusy
+    });
+
     // Subtle magnetic lean on inner core field toward active satellite (or damped kinetic tilt in standby)
     let targetFieldRotX = 0;
     let targetFieldRotY = 0;
@@ -2597,6 +2629,11 @@ export class NeuralCoreScene {
       targetFieldRotX = kf.tiltPhaseX * 0.20;
       targetFieldRotY = kf.tiltPhaseY * 0.20;
       targetFieldRotZ = -kf.tiltPhaseY * 0.08;
+    }
+    if (!focusBeacon && !this.isOrbitDragging && !this.handMouseBusy && !this.handViewLocked) {
+      targetFieldRotX += handMotion.fieldTiltX;
+      targetFieldRotY += handMotion.fieldTiltY;
+      targetFieldRotZ -= handMotion.fieldTiltY * 0.35;
     }
     const fieldLeanRate = 1 - Math.exp(-6.5 * clampedDt);
     this.coreFieldGroup.rotation.x += (targetFieldRotX - this.coreFieldGroup.rotation.x) * fieldLeanRate;
@@ -2614,7 +2651,7 @@ export class NeuralCoreScene {
     if (!this.isOrbitDragging) {
       if (!focusBeacon && !(this.directorActive && this.directorTarget === 'CORE_SPEAK')) {
         this.standbyAzimuth += this.orbitVelYaw * clampedDt;
-        if (Math.abs(this.orbitVelYaw) < 0.02) {
+        if (!this.handViewLocked && Math.abs(this.orbitVelYaw) < 0.02) {
           this.standbyAzimuth += 0.020 * clampedDt;
         }
         this.standbyElev = THREE.MathUtils.clamp(
@@ -2622,6 +2659,27 @@ export class NeuralCoreScene {
           -1.08,
           1.08
         );
+        if (!this.handMouseBusy && !this.handViewLocked) {
+          if (!this.hologramSystem.isActive()) {
+            this.standbyAzimuth += handMotion.orbitYawStep;
+            this.standbyElev = THREE.MathUtils.clamp(
+              this.standbyElev + handMotion.orbitPitchStep,
+              -1.08,
+              1.08
+            );
+          }
+          if (Math.abs(handMotion.cameraZoomStep) > 0.0001) {
+            const minSafeZ = this.hologramSystem.isActive()
+              ? MIN_CAMERA_ZOOM_DISTANCE + 0.35
+              : MIN_CAMERA_ZOOM_DISTANCE;
+            const maxSafeZ = this.hologramSystem.isActive() ? 7.6 : 7.8;
+            this.targetCameraZ = THREE.MathUtils.clamp(
+              this.targetCameraZ + handMotion.cameraZoomStep,
+              minSafeZ,
+              maxSafeZ
+            );
+          }
+        }
       }
       const velDamp = Math.exp(-3.6 * clampedDt);
       this.orbitVelYaw *= velDamp;
@@ -3171,7 +3229,12 @@ export class NeuralCoreScene {
       theme: this.currentTheme,
       kineticSpinVel: kf ? kf.spinVel : 0,
       kineticTiltVelX: kf ? kf.tiltVelX : 0,
-      kineticTiltVelY: kf ? kf.tiltVelY : 0
+      kineticTiltVelY: kf ? kf.tiltVelY : 0,
+      handSpinVelY: handMotion.holoSpinVelY,
+      handSpinVelX: handMotion.holoSpinVelX,
+      handExplode: handMotion.explodeLevel,
+      handScale: handMotion.hologramScale,
+      handViewLocked: this.handViewLocked
     });
     const holoPresence = this.hologramSystem.getCoreHandoffPresence();
     const coreHandoffScale = THREE.MathUtils.lerp(

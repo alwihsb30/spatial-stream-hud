@@ -27,6 +27,11 @@ export interface HologramUpdateParams {
   kineticSpinVel: number;
   kineticTiltVelX: number;
   kineticTiltVelY: number;
+  handSpinVelY?: number;
+  handSpinVelX?: number;
+  handExplode?: number;
+  handScale?: number;
+  handViewLocked?: boolean;
 }
 
 /**
@@ -111,6 +116,8 @@ export class HologramParticleSystem {
         uCoreReadoutActive: { value: 0 },
         uPointer3D: { value: new THREE.Vector3() },
         uDissolveMode: { value: 0 },
+        uExplode: { value: 0 },
+        uHandScale: { value: 1 },
         uColorPrimary: { value: new THREE.Color('#00F0FF') },
         uColorCognition: { value: new THREE.Color('#38BDF8') },
         uColorAccent: { value: new THREE.Color('#22D3EE') },
@@ -328,17 +335,26 @@ export class HologramParticleSystem {
 
     this.points.visible = this.visibility > 0.002;
 
-    // Gentle living exhibition rotation + inherit Core kinetic flywheel inertia
-    const baseSpinY = this.currentMode === 'svg' ? 0.24 : 0.34;
-    this.points.rotation.y += dt * (baseSpinY + params.kineticSpinVel * 0.62);
+    // Gentle living exhibition rotation + inherit Core kinetic flywheel inertia + 60fps hand spin
+    const viewLocked = Boolean(params.handViewLocked);
+    const baseSpinY = viewLocked ? 0 : this.currentMode === 'svg' ? 0.24 : 0.34;
+    const handSpinY = viewLocked ? 0 : (params.handSpinVelY ?? 0);
+    const handSpinX = viewLocked ? 0 : (params.handSpinVelX ?? 0);
+    this.points.rotation.y += dt * (baseSpinY + params.kineticSpinVel * 0.62 + handSpinY);
     if (this.currentMode === 'svg') {
       // Keep 2.5D emblems mostly front-readable with subtle floating nod
-      const targetPitch = Math.sin(params.elapsedTime * 0.65) * 0.10;
-      this.points.rotation.x += (targetPitch - this.points.rotation.x) * (1 - Math.exp(-3.5 * dt));
-      this.points.rotation.x += dt * params.kineticTiltVelX * 0.32;
+      if (!viewLocked) {
+        const targetPitch = Math.sin(params.elapsedTime * 0.65) * 0.10;
+        this.points.rotation.x += (targetPitch - this.points.rotation.x) * (1 - Math.exp(-3.5 * dt));
+        this.points.rotation.x += dt * (params.kineticTiltVelX * 0.32 + handSpinX * 0.55);
+      }
     } else {
-      this.points.rotation.x += dt * (0.065 + params.kineticTiltVelX * 0.42);
-      this.points.rotation.z += dt * params.kineticTiltVelY * 0.16;
+      const ambientPitch = viewLocked ? 0 : 0.065;
+      this.points.rotation.x +=
+        dt * (ambientPitch + params.kineticTiltVelX * 0.42 + handSpinX * 0.65);
+      if (!viewLocked) {
+        this.points.rotation.z += dt * params.kineticTiltVelY * 0.16;
+      }
     }
 
     const u = this.material.uniforms;
@@ -353,6 +369,8 @@ export class HologramParticleSystem {
     (u.uCoreReadoutActive.value as number) = params.coreReadoutActive;
     (u.uPointer3D.value as THREE.Vector3).copy(params.pointer3D);
     (u.uDissolveMode.value as number) = this.dissolvingToCore ? 1.0 : 0.0;
+    (u.uExplode.value as number) = THREE.MathUtils.clamp(params.handExplode ?? 0, 0, 0.85);
+    (u.uHandScale.value as number) = THREE.MathUtils.clamp(params.handScale ?? 1, 0.65, 1.38);
     (u.uColorPrimary.value as THREE.Color).copy(params.primaryColor);
     (u.uColorCognition.value as THREE.Color).copy(params.cognitionColor);
     (u.uColorAccent.value as THREE.Color).copy(params.accentColor);

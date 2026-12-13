@@ -3,10 +3,13 @@ import type {
   GeminiContent,
   MorphHologramRequest,
   OrbitalArtifact,
+  OrbitalNodeId,
   ThemeId
 } from '../types/protocol';
 import { maskUrlKey } from './protocol-helpers';
 import { sanitizeDiagnosticString } from './runtime-snapshot';
+import { resolveDeicticPodCommand, type SpatialVoiceContextResult } from './spatial-voice-context';
+import { resolveNodeLabels } from './theme-workspace';
 
 export const DEFAULT_LOCAL_BASE_URL = 'http://localhost:11434/v1';
 export const DEFAULT_LOCAL_MODEL = 'llama3.2';
@@ -16,7 +19,8 @@ export const LOCAL_SMALL_MODEL_DIRECTIVE = [
   '- Match the user language naturally (Indonesian or English) and answer clearly.',
   '- Default to 1-3 crisp natural sentences for conversational queries, or clean Markdown/code blocks when code, tables, or detailed breakdowns are requested.',
   '- Optional compact header at very start: [MOOD:<CALM|ANALYTICAL|EMPATHETIC|TACTICAL_ALERT|CREATIVE|RESOLUTE>|FOCUS:<1-3_WORD_TOPIC>] followed by a single space (never explain the tag).',
-  '- Optional 3D hologram projection directive when visually illustrating shapes/models/emblems: [HOLOGRAM:{"mode":"preset","preset":"dna|mobius|latveria_crest|atom|torus_knot"}] or [HOLOGRAM:{"mode":"reset"}] (never explain the tag).'
+  '- Optional 3D hologram projection directive when visually illustrating shapes/models/emblems: [HOLOGRAM:{"mode":"preset","preset":"dna|mobius|latveria_crest|atom|torus_knot"}] or [HOLOGRAM:{"mode":"reset"}] (never explain the tag).',
+  '- If `[AEGIS_SPATIAL_CONTEXT]` is attached, use the active hologram or focused panel to resolve references like "ini", "yang ini", or "this" without repeating the metadata block.'
 ].join('\n');
 
 export type OpenAIContentPart =
@@ -83,6 +87,7 @@ export interface InteractiveSandboxReply {
   answerText: string;
   artifact?: Omit<OrbitalArtifact, 'renderedHtml' | 'createdAt'>;
   hologramRequest?: MorphHologramRequest;
+  podAction?: OrbitalNodeId | 'CLOSE';
 }
 
 export function normalizeLocalOpenAIBaseUrl(raw: string): string {
@@ -718,13 +723,14 @@ export function classifyLocalAIError(params: {
 
 export function buildInteractiveSandboxReply(
   prompt: string,
-  theme: ThemeId
+  theme: ThemeId,
+  spatialContext?: SpatialVoiceContextResult | null
 ): InteractiveSandboxReply {
   const cleanPrompt = prompt.trim();
   const isClassroom = theme === 'CLASSROOM';
   const looksIndonesian =
     isClassroom ||
-    /\b(apa|bagaimana|kenapa|mengapa|jelaskan|buatkan|buat|tolong|contoh|tabel|kode|siswa|kelas|halo|hai|siapa|bisa|dengan|untuk)\b/i.test(
+    /\b(apa|bagaimana|kenapa|mengapa|jelaskan|buatkan|buat|tolong|contoh|tabel|kode|siswa|kelas|halo|hai|siapa|bisa|dengan|untuk|yang|ini|itu|buka|tutup|catatan)\b/i.test(
       cleanPrompt
     );
   const asksCode =
@@ -740,9 +746,47 @@ export function buildInteractiveSandboxReply(
       cleanPrompt
     );
   const asksHologramCue =
-    /\b(hologram|morph|proyeksi|3d|bentuk|shape|transform|ubah\s+bola|tampilkan\s+model)\b/i.test(
+    /\b(hologram|morph|proyeksi|3d|bentuk|shape|transform|ubah\s+(?:bola|hologram(?:\s+ini)?)|tampilkan\s+model)\b/i.test(
       cleanPrompt
     );
+  const podAction = resolveDeicticPodCommand(cleanPrompt);
+  const asksDeicticExplain =
+    /\b(jelaskan|terangkan|ceritakan|apa\s+ini|yang\s+ini|explain\s+this|what\s+is\s+this|describe\s+this)\b/i.test(
+      cleanPrompt
+    ) && /\b(ini|this|that|itu)\b/i.test(cleanPrompt);
+
+  if (podAction) {
+    const labels = resolveNodeLabels(theme);
+    const targetTitle =
+      podAction === 'CLOSE' ? 'Sovereign Core' : labels[podAction]?.cardTitle ?? podAction;
+    return {
+      mood: 'RESOLUTE',
+      focusTopic: podAction === 'CLOSE' ? 'CORE_VIEW' : `POD_${podAction}`.slice(0, 22),
+      thoughtText: looksIndonesian
+        ? [
+            '**Konteks Spasial Suara**',
+            `Menjalankan perintah navigasi langsung menuju "${targetTitle}".`,
+            '**Isolasi Mode Latihan**',
+            'Berjalan instan di Sandbox tanpa menulis ke IndexedDB.'
+          ].join('\n\n')
+        : [
+            '**SPATIAL_VOICE_NAV**',
+            `Executing hands-free spatial panel routing toward "${targetTitle}".`,
+            '**ZERO_KEY_SANDBOX**',
+            'Executed transiently without mutating IndexedDB.'
+          ].join('\n\n'),
+      answerText:
+        podAction === 'CLOSE'
+          ? looksIndonesian
+            ? 'Panel ditutup dan tampilan kembali ke inti utama Sovereign Core.'
+            : 'Closing the inspector pod and restoring unobstructed Sovereign Core view.'
+          : looksIndonesian
+            ? `Membuka panel ${targetTitle} sesuai perintah Anda.`
+            : `Opening ${targetTitle} now.`,
+      podAction
+    };
+  }
+
   const matchedHologramPreset:
     | { preset: 'dna' | 'mobius' | 'latveria_crest' | 'atom' | 'torus_knot'; titleEn: string; titleId: string }
     | null = /\b(dna|helix|heliks)\b/i.test(cleanPrompt)
@@ -810,6 +854,57 @@ export function buildInteractiveSandboxReply(
         preset: matchedHologramPreset.preset
       }
     };
+  }
+
+  if (asksDeicticExplain && spatialContext?.relevant) {
+    if (spatialContext.hologramActive && spatialContext.hologramLabel) {
+      return {
+        mood: 'ANALYTICAL',
+        focusTopic: 'HOLO_CONTEXT',
+        thoughtText: looksIndonesian
+          ? [
+              '**Konteks Hologram Aktif**',
+              `Merujuk pada proyeksi 3D "${spatialContext.hologramLabel}" (mode=${spatialContext.hologramMode}).`,
+              '**Isolasi Mode Latihan**',
+              'Dijawab kontekstual di Sandbox tanpa menulis ke IndexedDB.'
+            ].join('\n\n')
+          : [
+              '**SPATIAL_CONTEXT_RESOLUTION**',
+              `Resolved deictic reference to active 3D hologram "${spatialContext.hologramLabel}" (${spatialContext.hologramMode}).`,
+              '**ZERO_KEY_SANDBOX**',
+              'Answered contextually without modifying IndexedDB.'
+            ].join('\n\n'),
+        answerText: looksIndonesian
+          ? `Anda sedang melihat proyeksi hologram 3D ${spatialContext.hologramLabel}. Anda bisa memutarnya dengan gerakan cubit satu tangan atau menggeser layar, dan melebarkan kedua tangan untuk tampilan mekar.`
+          : `You are currently viewing the ${spatialContext.hologramLabel} 3D hologram. Rotate it smoothly with a single-hand pinch or drag, or use a two-hand spread to zoom and inspect its layers.`
+      };
+    }
+
+    const activeNode = spatialContext.openPodNodeId ?? spatialContext.focusedNodeId;
+    if (activeNode) {
+      const labels = resolveNodeLabels(theme);
+      const activeTitle = labels[activeNode]?.cardTitle ?? activeNode;
+      return {
+        mood: 'ANALYTICAL',
+        focusTopic: `CTX_${activeNode}`.slice(0, 22),
+        thoughtText: looksIndonesian
+          ? [
+              '**Konteks Panel Aktif**',
+              `Merujuk pada simpul orbital "${activeTitle}".`,
+              '**Isolasi Mode Latihan**',
+              'Dijawab kontekstual di Sandbox tanpa menulis ke IndexedDB.'
+            ].join('\n\n')
+          : [
+              '**SPATIAL_CONTEXT_RESOLUTION**',
+              `Resolved deictic reference to active orbital node "${activeTitle}".`,
+              '**ZERO_KEY_SANDBOX**',
+              'Answered contextually without modifying IndexedDB.'
+            ].join('\n\n'),
+        answerText: looksIndonesian
+          ? `Panel yang sedang aktif adalah ${activeTitle}. Anda bisa berpindah antar panel dengan sapuan tangan atau langsung menyuruh saya membuka panel lain lewat suara.`
+          : `You are currently inspecting ${activeTitle}. Swipe horizontally with one hand to cycle nodes, or ask by voice to open another panel or morph a 3D hologram.`
+      };
+    }
   }
   const shortTopic = cleanPrompt
     .replace(/[^\p{L}\p{N}\s_-]/gu, ' ')

@@ -1,6 +1,7 @@
 import type {
   CoreMood,
   GfxMode,
+  HandControlDiagnosticsSnapshot,
   HologramDiagnosticsSnapshot,
   OrbitalNodeId,
   PodZone,
@@ -147,6 +148,7 @@ export interface AegisRuntimeSnapshotInput {
   };
   coreKinetics?: CoreKineticsSnapshot;
   hologram?: HologramDiagnosticsSnapshot;
+  handControl?: HandControlDiagnosticsSnapshot;
   recentEvents: readonly RuntimeEventEntry[];
 }
 
@@ -201,6 +203,7 @@ export interface AegisRuntimeSnapshot {
   telemetry: AegisRuntimeSnapshotInput['telemetry'];
   coreKinetics?: CoreKineticsSnapshot;
   hologram?: HologramDiagnosticsSnapshot;
+  handControl?: HandControlDiagnosticsSnapshot;
   recentEvents: RuntimeEventEntry[];
 }
 
@@ -239,10 +242,13 @@ const SAFE_TOKEN_METRIC_KEYS = new Set([
 const SENSITIVE_KEY_PATTERN =
   /(api[-_]?key|x-goog-api-key|(?:local|custom|provider)[-_]?key|auth(?:orization|[-_]?header|[-_]?token)?|bearer|secret|password|credential|cookie|private[-_]?key|(?:^|[-_])token$|(?:access|refresh|id|session|user|api|client)[-_]?tokens?$)/i;
 
+const BIOMETRIC_MEDIA_KEY_PATTERN =
+  /(?:hand[-_]?|world[-_]?)?landmarks?|camera[-_]?frame|raw[-_]?frame|video[-_]?stream|image[-_]?bitmap|biometric/i;
+
 export function isSensitiveFieldKey(key: string): boolean {
   const normalized = key.trim().toLowerCase();
   if (!normalized || SAFE_TOKEN_METRIC_KEYS.has(normalized)) return false;
-  return SENSITIVE_KEY_PATTERN.test(key);
+  return SENSITIVE_KEY_PATTERN.test(key) || BIOMETRIC_MEDIA_KEY_PATTERN.test(key);
 }
 
 export function sanitizeDiagnosticString(input: string): string {
@@ -485,6 +491,41 @@ export function buildSanitizedRuntimeSnapshot(
               Math.max(0, Math.min(1, input.hologram.morphProgress)),
               3
             )
+          }
+        }
+      : {}),
+    ...(input.handControl
+      ? {
+          handControl: {
+            enabled: Boolean(input.handControl.enabled),
+            status: input.handControl.status,
+            fpsCap: Math.max(
+              15,
+              Math.min(
+                20,
+                Math.round(
+                  Number.isFinite(input.handControl.fpsCap) ? input.handControl.fpsCap : 18
+                )
+              )
+            ),
+            resolution: String(input.handControl.resolution || '320x240').slice(0, 24),
+            activeGesture: input.handControl.activeGesture,
+            viewLocked: Boolean(input.handControl.viewLocked),
+            dwellProgress: roundTo(
+              Math.max(
+                0,
+                Math.min(
+                  1,
+                  Number.isFinite(input.handControl.dwellProgress)
+                    ? input.handControl.dwellProgress
+                    : 0
+                )
+              ),
+              3
+            ),
+            fallbackReason: input.handControl.fallbackReason
+              ? String(input.handControl.fallbackReason).slice(0, 96)
+              : null
           }
         }
       : {}),
