@@ -1738,6 +1738,7 @@ class AegisApp {
               this.handMouseTakeoverUntilMs =
                 nowMs + HAND_PINCH_INTERACTION_THRESHOLDS.mouseTakeoverSuppressMs;
               this.spatialFlight.reset();
+              this.core3D.clearSpatialHandVisual();
               this.handPendingGlobeFrame = null;
               this.handPendingActionFrame = null;
               this.handCursorStabilizer.reset();
@@ -1819,6 +1820,7 @@ class AegisApp {
         this.handMouseTakeoverUntilMs =
           nowMs + HAND_PINCH_INTERACTION_THRESHOLDS.mouseTakeoverSuppressMs;
         this.spatialFlight.reset();
+        this.core3D.clearSpatialHandVisual();
         this.handPendingGlobeFrame = null;
         this.handPendingActionFrame = null;
         this.handCursorStabilizer.reset();
@@ -2739,6 +2741,7 @@ class AegisApp {
       };
       this.handLatestFrame = null;
       this.spatialFlight.reset();
+      this.core3D.clearSpatialHandVisual();
       this.nativeSpatialManeuver = 'IDLE';
       this.nativeSpatialDwellProgress = 0;
       this.nativeSpatialHandsCount = 0;
@@ -3351,6 +3354,7 @@ class AegisApp {
     };
     this.handLatestFrame = null;
     this.spatialFlight.reset();
+    this.core3D.clearSpatialHandVisual();
     this.nativeSpatialManeuver = 'IDLE';
     this.nativeSpatialDwellProgress = 0;
     this.nativeSpatialHandsCount = 0;
@@ -3405,12 +3409,14 @@ class AegisApp {
 
     if (
       !this.handControl.isEnabled() ||
+      !diag.wsConnected ||
       diag.status === 'OFF' ||
       diag.status === 'INIT' ||
       diag.status === 'FALLBACK'
     ) {
       this.nativeSpatialManeuver = 'IDLE';
       this.nativeSpatialDwellProgress = 0;
+      this.core3D.setSpatialHandVisual(null);
       this.syncHandHudIndicator(diag);
       return;
     }
@@ -3437,6 +3443,7 @@ class AegisApp {
 
     this.nativeSpatialManeuver = out.maneuver;
     this.nativeSpatialDwellProgress = out.fistDwellProgress;
+    this.core3D.setSpatialHandVisual(out.visual);
 
     if (out.fistTtsInterruptTriggered) {
       this.handFistTtsLatched = true;
@@ -3515,6 +3522,7 @@ class AegisApp {
       this.updateNativeSpatialFlightPreRender(dt, nowMs, diag);
       return;
     }
+    this.core3D.setSpatialHandVisual(null);
     const telemetry = this.handLatestTelemetry;
     const actionFrame = this.handPendingActionFrame;
     this.handPendingActionFrame = null;
