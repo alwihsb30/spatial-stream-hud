@@ -1,4 +1,5 @@
 import type {
+  HandControlStatus,
   HandGestureKind,
   HandPointingZone,
   HologramPresetId,
@@ -33,6 +34,47 @@ export const HAND_GESTURE_THRESHOLDS = {
   handLostResetMs: 180
 } as const;
 
+export const HAND_SKELETON_CONNECTIONS: ReadonlyArray<readonly [number, number]> = [
+  [0, 1],
+  [1, 2],
+  [2, 3],
+  [3, 4],
+  [0, 5],
+  [5, 6],
+  [6, 7],
+  [7, 8],
+  [5, 9],
+  [9, 10],
+  [10, 11],
+  [11, 12],
+  [9, 13],
+  [13, 14],
+  [14, 15],
+  [15, 16],
+  [13, 17],
+  [0, 17],
+  [17, 18],
+  [18, 19],
+  [19, 20]
+];
+
+export const HAND_FINGERTIP_INDICES = [4, 8, 12, 16, 20] as const;
+
+export const HAND_CURSOR_ACTIVE_BOUNDS = {
+  marginX: 0.11,
+  marginY: 0.11
+} as const;
+
+export const HAND_PINCH_INTERACTION_THRESHOLDS = {
+  dragDistancePx: 24,
+  tapMaxDurationMs: 450,
+  postPinchSwipeSuppressMs: 260,
+  clickCooldownMs: 320,
+  handToggleGuardMs: 2000,
+  handToggleHoverDwellMs: 350,
+  mouseTakeoverSuppressMs: 1200
+} as const;
+
 export const HAND_HOLOGRAM_CYCLE_PRESETS: readonly HologramPresetId[] = [
   'dna',
   'atom',
@@ -55,12 +97,31 @@ export interface HandLandmarkPoint {
   z?: number;
 }
 
+export interface NormalizedPoint2D {
+  x: number;
+  y: number;
+}
+
+export type NormalizedHandSkeleton = readonly NormalizedPoint2D[];
+
+export interface HandTrackingTelemetry {
+  handsDetected: 0 | 1 | 2;
+  primaryCursor: NormalizedPoint2D | null;
+  secondaryCursor: NormalizedPoint2D | null;
+  /** Normalized thumb-index proximity in [0, 1]: 0 = open, 1 = fully pinched. */
+  pinchRatio: number;
+  /** Compact normalized 21-point 2D skeletons (0..2 hands, clamped 0..1, no z). */
+  skeletons: NormalizedHandSkeleton[];
+}
+
 export interface HandMetrics {
   palmScale: number;
   palmCenterX: number;
   palmCenterY: number;
   pinchPointX: number;
   pinchPointY: number;
+  cursorRawX: number;
+  cursorRawY: number;
   pinchRatio: number;
   curledCount: number;
   nonIndexCurledCount: number;
@@ -80,6 +141,11 @@ export interface HandGestureFrame {
   fistDwellProgress: number;
   fistTriggered: boolean;
   pointingZone: HandPointingZone;
+  telemetry?: HandTrackingTelemetry;
+}
+
+export interface HandGestureFrameWithTelemetry extends HandGestureFrame {
+  telemetry: HandTrackingTelemetry;
 }
 
 export interface FistRoutingResult {
@@ -189,6 +255,92 @@ export function classifyPointingZone(normX: number, normY: number): HandPointing
   return 'CENTER';
 }
 
+export function resolveHandTrackingStatus(params: {
+  enabled: boolean;
+  workerReady: boolean;
+  handsDetected: number;
+  viewLocked: boolean;
+  fallbackReason: string | null;
+}): HandControlStatus {
+  if (params.fallbackReason) return 'FALLBACK';
+  if (!params.enabled) return 'OFF';
+  if (!params.workerReady) return 'INIT';
+  if (params.viewLocked) return 'LOCKED';
+  return params.handsDetected > 0 ? 'TRACKING' : 'NO_HAND';
+}
+
+/**
+ * Remaps camera-normalized coordinates inside the ergonomic active frame to [0, 1] viewport space.
+ * Pass `mirrorX: true` for raw un-mirrored frames; keep `false` when capture already mirrored X.
+ */
+export function mapHandCursorPoint(
+  rawX: number,
+  rawY: number,
+  opts?: { mirrorX?: boolean; marginX?: number; marginY?: number }
+): NormalizedPoint2D {
+  const safeX = Number.isFinite(rawX) ? rawX : 0.5;
+  const safeY = Number.isFinite(rawY) ? rawY : 0.5;
+  const orientedX = opts?.mirrorX ? 1 - safeX : safeX;
+  const marginX = clamp(
+    opts?.marginX !== undefined && Number.isFinite(opts.marginX)
+      ? opts.marginX
+      : HAND_CURSOR_ACTIVE_BOUNDS.marginX,
+    0,
+    0.4
+  );
+  const marginY = clamp(
+    opts?.marginY !== undefined && Number.isFinite(opts.marginY)
+      ? opts.marginY
+      : HAND_CURSOR_ACTIVE_BOUNDS.marginY,
+    0,
+    0.4
+  );
+  const spanX = Math.max(0.01, 1 - 2 * marginX);
+  const spanY = Math.max(0.01, 1 - 2 * marginY);
+  return {
+    x: clamp((orientedX - marginX) / spanX, 0, 1),
+    y: clamp((safeY - marginY) / spanY, 0, 1)
+  };
+}
+
+export function computePinchProximity(rawPinchDistRatio: number): number {
+  if (!Number.isFinite(rawPinchDistRatio)) return 0;
+  const openRatio = 1.05;
+  const closedRatio = 0.24;
+  return clamp((openRatio - rawPinchDistRatio) / (openRatio - closedRatio), 0, 1);
+}
+
+export function normalizeHandSkeleton(
+  landmarks: readonly HandLandmarkPoint[],
+  opts?: { mirrorX?: boolean }
+): NormalizedPoint2D[] | null {
+  if (!Array.isArray(landmarks) || landmarks.length < 21) return null;
+  const out: NormalizedPoint2D[] = new Array(21);
+  for (let i = 0; i < 21; i++) {
+    const pt = landmarks[i];
+    if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) {
+      return null;
+    }
+    const rawX = opts?.mirrorX ? 1 - pt.x : pt.x;
+    out[i] = {
+      x: Number(clamp(rawX, 0, 1).toFixed(4)),
+      y: Number(clamp(pt.y, 0, 1).toFixed(4))
+    };
+  }
+  return out;
+}
+
+export function canTriggerHandToggleClick(params: {
+  nowMs: number;
+  handEnabledAtMs: number;
+  hoverEnteredMs: number;
+}): boolean {
+  return (
+    params.nowMs - params.handEnabledAtMs >= HAND_PINCH_INTERACTION_THRESHOLDS.handToggleGuardMs &&
+    params.nowMs - params.hoverEnteredMs >= HAND_PINCH_INTERACTION_THRESHOLDS.handToggleHoverDwellMs
+  );
+}
+
 export function computeHandMetrics(landmarks: readonly HandLandmarkPoint[]): HandMetrics | null {
   if (!Array.isArray(landmarks) || landmarks.length < 21) return null;
   for (let i = 0; i < 21; i++) {
@@ -217,6 +369,9 @@ export function computeHandMetrics(landmarks: readonly HandLandmarkPoint[]): Han
   const indexTip = landmarks[8];
   const pinchPointX = (thumbTip.x + indexTip.x) * 0.5;
   const pinchPointY = (thumbTip.y + indexTip.y) * 0.5;
+  // Weight index tip with thumb tip and index knuckle to avoid downward "pinch dip" on quick taps.
+  const cursorRawX = indexTip.x * 0.55 + thumbTip.x * 0.25 + indexMcp.x * 0.2;
+  const cursorRawY = indexTip.y * 0.55 + thumbTip.y * 0.25 + indexMcp.y * 0.2;
   const pinchRatio = dist2D(thumbTip.x, thumbTip.y, indexTip.x, indexTip.y) / palmScale;
 
   const fingerTriplets: ReadonlyArray<readonly [number, number, number]> = [
@@ -259,6 +414,8 @@ export function computeHandMetrics(landmarks: readonly HandLandmarkPoint[]): Han
     palmCenterY,
     pinchPointX,
     pinchPointY,
+    cursorRawX,
+    cursorRawY,
     pinchRatio,
     curledCount,
     nonIndexCurledCount,
@@ -289,6 +446,8 @@ export class HandGestureEngine {
 
   private lastFrameMs = -Infinity;
   private handLostSinceMs: number | null = null;
+  private smoothedPrimaryCursor: NormalizedPoint2D | null = null;
+  private smoothedSecondaryCursor: NormalizedPoint2D | null = null;
 
   public reset(): void {
     this.pinchActive = false;
@@ -303,11 +462,35 @@ export class HandGestureEngine {
     this.fistCooldownUntilMs = -Infinity;
     this.lastFrameMs = -Infinity;
     this.handLostSinceMs = null;
+    this.smoothedPrimaryCursor = null;
+    this.smoothedSecondaryCursor = null;
   }
 
-  private clearPinch(): void {
+  private clearPinch(safeNow?: number): void {
+    if (this.pinchActive && safeNow !== undefined) {
+      this.swipeCooldownUntilMs = Math.max(
+        this.swipeCooldownUntilMs,
+        safeNow + HAND_PINCH_INTERACTION_THRESHOLDS.postPinchSwipeSuppressMs
+      );
+    }
     this.pinchActive = false;
     this.prevPinchAnchor = null;
+  }
+
+  private smoothCursor(
+    prev: NormalizedPoint2D | null,
+    target: NormalizedPoint2D
+  ): NormalizedPoint2D {
+    if (!prev) {
+      return { x: target.x, y: target.y };
+    }
+    const delta = dist2D(prev.x, prev.y, target.x, target.y);
+    const t = clamp((delta - 0.004) / 0.06, 0, 1);
+    const alpha = 0.36 + t * (0.86 - 0.36);
+    return {
+      x: clamp(prev.x + (target.x - prev.x) * alpha, 0, 1),
+      y: clamp(prev.y + (target.y - prev.y) * alpha, 0, 1)
+    };
   }
 
   private clearSpread(): void {
@@ -326,24 +509,29 @@ export class HandGestureEngine {
   public processFrame(
     hands: readonly (readonly HandLandmarkPoint[])[],
     nowMs: number
-  ): HandGestureFrame {
+  ): HandGestureFrameWithTelemetry {
     const safeNow = Number.isFinite(nowMs) ? nowMs : 0;
     const rawDtMs = this.lastFrameMs >= 0 ? Math.max(0, safeNow - this.lastFrameMs) : 0;
     const clampedDtMs = Math.min(120, rawDtMs);
     this.lastFrameMs = safeNow;
 
-    const validMetrics: HandMetrics[] = [];
+    const validHands: Array<{ metrics: HandMetrics; skeleton: NormalizedPoint2D[] }> = [];
     if (Array.isArray(hands)) {
-      for (let i = 0; i < hands.length && validMetrics.length < 2; i++) {
-        const m = computeHandMetrics(hands[i]);
-        if (m) validMetrics.push(m);
+      for (let i = 0; i < hands.length && validHands.length < 2; i++) {
+        const metrics = computeHandMetrics(hands[i]);
+        const skeleton = normalizeHandSkeleton(hands[i], { mirrorX: false });
+        if (metrics && skeleton) {
+          validHands.push({ metrics, skeleton });
+        }
       }
     }
 
-    if (validMetrics.length === 0) {
-      this.clearPinch();
+    if (validHands.length === 0) {
+      this.clearPinch(safeNow);
       this.clearSpread();
       this.swipeHistory = [];
+      this.smoothedPrimaryCursor = null;
+      this.smoothedSecondaryCursor = null;
       if (this.handLostSinceMs === null) {
         this.handLostSinceMs = safeNow;
       }
@@ -360,7 +548,14 @@ export class HandGestureEngine {
         swipeEvent: null,
         fistDwellProgress: 0,
         fistTriggered: false,
-        pointingZone: 'NONE'
+        pointingZone: 'NONE',
+        telemetry: {
+          handsDetected: 0,
+          primaryCursor: null,
+          secondaryCursor: null,
+          pinchRatio: 0,
+          skeletons: []
+        }
       };
     }
 
@@ -374,12 +569,38 @@ export class HandGestureEngine {
     }
     this.handLostSinceMs = null;
 
-    const primary = validMetrics[0];
+    const primary = validHands[0].metrics;
+    const primaryTarget = mapHandCursorPoint(primary.cursorRawX, primary.cursorRawY, {
+      mirrorX: false
+    });
+    this.smoothedPrimaryCursor = this.smoothCursor(this.smoothedPrimaryCursor, primaryTarget);
+
+    if (validHands.length >= 2) {
+      const secondary = validHands[1].metrics;
+      const secondaryTarget = mapHandCursorPoint(secondary.cursorRawX, secondary.cursorRawY, {
+        mirrorX: false
+      });
+      this.smoothedSecondaryCursor = this.smoothCursor(
+        this.smoothedSecondaryCursor,
+        secondaryTarget
+      );
+    } else {
+      this.smoothedSecondaryCursor = null;
+    }
+
+    const telemetry: HandTrackingTelemetry = {
+      handsDetected: validHands.length >= 2 ? 2 : 1,
+      primaryCursor: { ...this.smoothedPrimaryCursor },
+      secondaryCursor: this.smoothedSecondaryCursor ? { ...this.smoothedSecondaryCursor } : null,
+      pinchRatio: computePinchProximity(primary.pinchRatio),
+      skeletons: validHands.map((item) => item.skeleton)
+    };
+
     const pointingZone = classifyPointingZone(primary.palmCenterX, primary.palmCenterY);
 
     // 1. Two-Hand SPREAD (opposed widening / narrowing for bounded zoom & explode view)
-    if (validMetrics.length >= 2) {
-      const secondary = validMetrics[1];
+    if (validHands.length >= 2) {
+      const secondary = validHands[1].metrics;
       const span = dist2D(
         primary.palmCenterX,
         primary.palmCenterY,
@@ -387,7 +608,7 @@ export class HandGestureEngine {
         secondary.palmCenterY
       );
       if (span >= HAND_GESTURE_THRESHOLDS.spreadMinSpan) {
-        this.clearPinch();
+        this.clearPinch(safeNow);
         this.clearFistDwell(true);
         this.swipeHistory = [];
 
@@ -414,7 +635,8 @@ export class HandGestureEngine {
           swipeEvent: null,
           fistDwellProgress: 0,
           fistTriggered: false,
-          pointingZone
+          pointingZone,
+          telemetry
         };
       }
     }
@@ -424,7 +646,7 @@ export class HandGestureEngine {
     // 2. Single-Hand FIST with Anti-Fatigue Dwell & Post-Trigger Cooldown
     const fistMatched = this.fistHolding ? primary.isFistHold : primary.isFistEntry;
     if (fistMatched) {
-      this.clearPinch();
+      this.clearPinch(safeNow);
       this.swipeHistory = [];
 
       if (!this.fistHolding) {
@@ -461,7 +683,8 @@ export class HandGestureEngine {
         swipeEvent: null,
         fistDwellProgress: Number(dwellProgress.toFixed(3)),
         fistTriggered,
-        pointingZone
+        pointingZone,
+        telemetry
       };
     }
 
@@ -505,11 +728,12 @@ export class HandGestureEngine {
         swipeEvent: null,
         fistDwellProgress: 0,
         fistTriggered: false,
-        pointingZone
+        pointingZone,
+        telemetry
       };
     }
 
-    this.clearPinch();
+    this.clearPinch(safeNow);
 
     // 4. Single-Hand SWIPE (decisive horizontal velocity burst + cooldown)
     if (safeNow < this.swipeCooldownUntilMs) {
@@ -524,7 +748,8 @@ export class HandGestureEngine {
         swipeEvent: null,
         fistDwellProgress: 0,
         fistTriggered: false,
-        pointingZone
+        pointingZone,
+        telemetry
       };
     }
 
@@ -570,7 +795,8 @@ export class HandGestureEngine {
         swipeEvent,
         fistDwellProgress: 0,
         fistTriggered: false,
-        pointingZone
+        pointingZone,
+        telemetry
       };
     }
 
@@ -584,7 +810,229 @@ export class HandGestureEngine {
       swipeEvent: null,
       fistDwellProgress: 0,
       fistTriggered: false,
-      pointingZone
+      pointingZone,
+      telemetry
+    };
+  }
+}
+
+export type PinchInteractionPhase = 'IDLE' | 'PINCH_PENDING' | 'PINCH_DRAG';
+
+export interface PinchInteractionInput {
+  nowMs: number;
+  activeGesture: HandGestureKind;
+  handsDetected: number;
+  cursorX: number;
+  cursorY: number;
+  hoveredTargetKey: string | null;
+  canStartDrag: boolean;
+  mouseActive: boolean;
+  viewLocked: boolean;
+}
+
+export interface PinchInteractionOutput {
+  phase: PinchInteractionPhase;
+  clickTriggered: boolean;
+  clickTargetKey: string | null;
+  isDragging: boolean;
+  dragDeltaX: number;
+  dragDeltaY: number;
+  allowOrbitFeed: boolean;
+  suppressSwipe: boolean;
+  holdDurationMs: number;
+  travelPx: number;
+}
+
+/**
+ * Arbitrates quick pinch-taps (< 24px and < 450ms) against pinch-drags (>= 24px)
+ * and prevents accidental swipe misfires on pinch release.
+ */
+export class PinchInteractionClassifier {
+  private phase: PinchInteractionPhase = 'IDLE';
+  private pinchDownMs = -Infinity;
+  private startX = 0;
+  private startY = 0;
+  private lastX = 0;
+  private lastY = 0;
+  private maxTravelPx = 0;
+  private targetKeyAtDown: string | null = null;
+  private canDragSession = false;
+  private lastPinchReleaseMs = -Infinity;
+  private lastClickMs = -Infinity;
+
+  public reset(): void {
+    this.phase = 'IDLE';
+    this.pinchDownMs = -Infinity;
+    this.startX = 0;
+    this.startY = 0;
+    this.lastX = 0;
+    this.lastY = 0;
+    this.maxTravelPx = 0;
+    this.targetKeyAtDown = null;
+    this.canDragSession = false;
+    this.lastPinchReleaseMs = -Infinity;
+    this.lastClickMs = -Infinity;
+  }
+
+  public cancel(nowMs?: number): void {
+    if (this.phase !== 'IDLE' && nowMs !== undefined && Number.isFinite(nowMs)) {
+      this.lastPinchReleaseMs = nowMs;
+    }
+    this.phase = 'IDLE';
+    this.pinchDownMs = -Infinity;
+    this.maxTravelPx = 0;
+    this.targetKeyAtDown = null;
+    this.canDragSession = false;
+  }
+
+  private isSwipeSuppressed(nowMs: number): boolean {
+    return (
+      this.phase !== 'IDLE' ||
+      (this.lastPinchReleaseMs >= 0 &&
+        nowMs - this.lastPinchReleaseMs < HAND_PINCH_INTERACTION_THRESHOLDS.postPinchSwipeSuppressMs)
+    );
+  }
+
+  public update(input: PinchInteractionInput): PinchInteractionOutput {
+    const safeNow = Number.isFinite(input.nowMs) ? input.nowMs : 0;
+    const safeX = Number.isFinite(input.cursorX) ? input.cursorX : 0;
+    const safeY = Number.isFinite(input.cursorY) ? input.cursorY : 0;
+
+    if (
+      input.mouseActive ||
+      input.handsDetected === 0 ||
+      input.activeGesture === 'SPREAD' ||
+      input.activeGesture === 'FIST'
+    ) {
+      this.cancel(safeNow);
+      return {
+        phase: 'IDLE',
+        clickTriggered: false,
+        clickTargetKey: null,
+        isDragging: false,
+        dragDeltaX: 0,
+        dragDeltaY: 0,
+        allowOrbitFeed: false,
+        suppressSwipe: this.isSwipeSuppressed(safeNow),
+        holdDurationMs: 0,
+        travelPx: 0
+      };
+    }
+
+    if (input.activeGesture === 'PINCH') {
+      if (this.phase === 'IDLE') {
+        this.phase = 'PINCH_PENDING';
+        this.pinchDownMs = safeNow;
+        this.startX = safeX;
+        this.startY = safeY;
+        this.lastX = safeX;
+        this.lastY = safeY;
+        this.maxTravelPx = 0;
+        this.targetKeyAtDown = input.hoveredTargetKey;
+        this.canDragSession = input.canStartDrag && input.hoveredTargetKey === null;
+
+        return {
+          phase: 'PINCH_PENDING',
+          clickTriggered: false,
+          clickTargetKey: null,
+          isDragging: false,
+          dragDeltaX: 0,
+          dragDeltaY: 0,
+          allowOrbitFeed: false,
+          suppressSwipe: true,
+          holdDurationMs: 0,
+          travelPx: 0
+        };
+      }
+
+      const distFromStart = Math.hypot(safeX - this.startX, safeY - this.startY);
+      this.maxTravelPx = Math.max(this.maxTravelPx, distFromStart);
+      const holdDurationMs = Math.max(0, safeNow - this.pinchDownMs);
+      const dx = safeX - this.lastX;
+      const dy = safeY - this.lastY;
+      this.lastX = safeX;
+      this.lastY = safeY;
+
+      if (
+        this.phase === 'PINCH_PENDING' &&
+        this.maxTravelPx >= HAND_PINCH_INTERACTION_THRESHOLDS.dragDistancePx
+      ) {
+        this.phase = 'PINCH_DRAG';
+      }
+
+      const isDragging = this.phase === 'PINCH_DRAG';
+      return {
+        phase: this.phase,
+        clickTriggered: false,
+        clickTargetKey: null,
+        isDragging,
+        dragDeltaX: isDragging ? dx : 0,
+        dragDeltaY: isDragging ? dy : 0,
+        allowOrbitFeed: isDragging && this.canDragSession && !input.viewLocked,
+        suppressSwipe: true,
+        holdDurationMs,
+        travelPx: this.maxTravelPx
+      };
+    }
+
+    if (this.phase !== 'IDLE') {
+      const prevPhase = this.phase;
+      const finalTravel = Math.max(
+        this.maxTravelPx,
+        Math.hypot(safeX - this.startX, safeY - this.startY)
+      );
+      const holdDurationMs = Math.max(0, safeNow - this.pinchDownMs);
+      this.lastPinchReleaseMs = safeNow;
+
+      let clickTriggered = false;
+      let clickTargetKey: string | null = null;
+      if (
+        prevPhase === 'PINCH_PENDING' &&
+        input.activeGesture === 'NONE' &&
+        finalTravel < HAND_PINCH_INTERACTION_THRESHOLDS.dragDistancePx &&
+        holdDurationMs < HAND_PINCH_INTERACTION_THRESHOLDS.tapMaxDurationMs &&
+        (this.lastClickMs < 0 ||
+          safeNow - this.lastClickMs >= HAND_PINCH_INTERACTION_THRESHOLDS.clickCooldownMs)
+      ) {
+        const resolved = this.targetKeyAtDown ?? input.hoveredTargetKey;
+        if (resolved !== null) {
+          clickTriggered = true;
+          clickTargetKey = resolved;
+          this.lastClickMs = safeNow;
+        }
+      }
+
+      this.phase = 'IDLE';
+      this.pinchDownMs = -Infinity;
+      this.maxTravelPx = 0;
+      this.targetKeyAtDown = null;
+      this.canDragSession = false;
+
+      return {
+        phase: 'IDLE',
+        clickTriggered,
+        clickTargetKey,
+        isDragging: false,
+        dragDeltaX: 0,
+        dragDeltaY: 0,
+        allowOrbitFeed: false,
+        suppressSwipe: true,
+        holdDurationMs,
+        travelPx: finalTravel
+      };
+    }
+
+    return {
+      phase: 'IDLE',
+      clickTriggered: false,
+      clickTargetKey: null,
+      isDragging: false,
+      dragDeltaX: 0,
+      dragDeltaY: 0,
+      allowOrbitFeed: false,
+      suppressSwipe: this.isSwipeSuppressed(safeNow),
+      holdDurationMs: 0,
+      travelPx: 0
     };
   }
 }

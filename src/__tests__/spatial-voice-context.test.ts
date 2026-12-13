@@ -153,6 +153,23 @@ describe('spatial contextual voice flow', () => {
     expect(
       appendSpatialVoiceContextToSystemInstruction('Base prompt', idleVoice.promptMetadataBlock)
     ).toBe('Base prompt');
+
+    const noHandVoice = buildSpatialVoiceContext({
+      source: 'voice',
+      theme: 'CLASSROOM',
+      focusedNodeId: null,
+      openPodNodeId: null,
+      hologram: { active: false, mode: 'idle', label: 'SOVEREIGN CORE' },
+      handControl: {
+        enabled: true,
+        status: 'NO_HAND',
+        activeGesture: 'NONE',
+        viewLocked: false,
+        pointingZone: 'NONE'
+      }
+    });
+    expect(noHandVoice.relevant).toBe(false);
+    expect(noHandVoice.promptMetadataBlock).toBeNull();
   });
 
   it('attaches compact read-only spatial context for active hologram, focused pod, and hand state', () => {
@@ -230,10 +247,15 @@ describe('Alt+Shift+D handControl diagnostics and biometric privacy guard', () =
         viewLocked: false,
         dwellProgress: 0.4567,
         fallbackReason: null,
-        // Simulate accidental biometric/media payload leak on object
+        // Simulate accidental biometric/media/cursor/wireframe payload leak on object
         ...({
           landmarks: [[{ x: 0.5, y: 0.5, z: 0.1 }]],
           worldLandmarks: [[{ x: 0.1, y: 0.2, z: 0.3 }]],
+          skeletons: [[{ x: 0.2, y: 0.4 }]],
+          wireframeHands: [[{ x: 0.3, y: 0.5 }]],
+          primaryCursor: { x: 0.45, y: 0.55 },
+          secondaryCursor: { x: 0.72, y: 0.48 },
+          airCursor: { x: 0.45, y: 0.55 },
           cameraFrame: 'data:image/png;base64,AAA',
           videoStream: 'MediaStream#1',
           imageBitmap: {}
@@ -252,14 +274,27 @@ describe('Alt+Shift+D handControl diagnostics and biometric privacy guard', () =
       dwellProgress: 0.457,
       fallbackReason: null
     });
-    expect(JSON.stringify(snap)).not.toContain('landmarks');
-    expect(JSON.stringify(snap)).not.toContain('cameraFrame');
-    expect(JSON.stringify(snap)).not.toContain('videoStream');
-    expect(JSON.stringify(snap)).not.toContain('imageBitmap');
+    const snapJson = JSON.stringify(snap);
+    expect(snapJson).not.toContain('landmarks');
+    expect(snapJson).not.toContain('skeletons');
+    expect(snapJson).not.toContain('wireframeHands');
+    expect(snapJson).not.toContain('primaryCursor');
+    expect(snapJson).not.toContain('secondaryCursor');
+    expect(snapJson).not.toContain('airCursor');
+    expect(snapJson).not.toContain('cameraFrame');
+    expect(snapJson).not.toContain('videoStream');
+    expect(snapJson).not.toContain('imageBitmap');
 
     expect(isSensitiveFieldKey('landmarks')).toBe(true);
     expect(isSensitiveFieldKey('handLandmarks')).toBe(true);
     expect(isSensitiveFieldKey('world_landmarks')).toBe(true);
+    expect(isSensitiveFieldKey('skeletons')).toBe(true);
+    expect(isSensitiveFieldKey('handSkeleton')).toBe(true);
+    expect(isSensitiveFieldKey('wireframeHands')).toBe(true);
+    expect(isSensitiveFieldKey('primaryCursor')).toBe(true);
+    expect(isSensitiveFieldKey('secondaryCursor')).toBe(true);
+    expect(isSensitiveFieldKey('airCursor')).toBe(true);
+    expect(isSensitiveFieldKey('cursorCoords')).toBe(true);
     expect(isSensitiveFieldKey('cameraFrame')).toBe(true);
     expect(isSensitiveFieldKey('imageBitmap')).toBe(true);
     expect(isSensitiveFieldKey('activeGesture')).toBe(false);
@@ -267,9 +302,21 @@ describe('Alt+Shift+D handControl diagnostics and biometric privacy guard', () =
 
     const scrubbed = sanitizeSnapshotData({
       handControl: snap.handControl,
-      nested: { landmarks: [1, 2, 3], biometric: 'secret', resolution: '320x240' }
+      nested: {
+        landmarks: [1, 2, 3],
+        skeletons: [[0.1, 0.2]],
+        wireframePoints: [0.3, 0.4],
+        primaryCursor: { x: 0.5, y: 0.5 },
+        cursorCoords: [0.5, 0.5],
+        biometric: 'secret',
+        resolution: '320x240'
+      }
     });
     expect(scrubbed.nested.landmarks).toBe('[REDACTED]');
+    expect(scrubbed.nested.skeletons).toBe('[REDACTED]');
+    expect(scrubbed.nested.wireframePoints).toBe('[REDACTED]');
+    expect(scrubbed.nested.primaryCursor).toBe('[REDACTED]');
+    expect(scrubbed.nested.cursorCoords).toBe('[REDACTED]');
     expect(scrubbed.nested.biometric).toBe('[REDACTED]');
     expect(scrubbed.nested.resolution).toBe('320x240');
   });

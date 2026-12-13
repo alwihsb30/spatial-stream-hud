@@ -190,7 +190,7 @@ export interface HologramDiagnosticsSnapshot {
   morphProgress: number;
 }
 
-export type HandControlStatus = 'OFF' | 'INIT' | 'TRACKING' | 'LOCKED' | 'FALLBACK';
+export type HandControlStatus = 'OFF' | 'INIT' | 'NO_HAND' | 'TRACKING' | 'LOCKED' | 'FALLBACK';
 
 export type HandGestureKind =
   | 'NONE'

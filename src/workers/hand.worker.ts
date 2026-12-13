@@ -2,7 +2,8 @@ import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 import {
   HandGestureEngine,
   type HandGestureFrame,
-  type HandLandmarkPoint
+  type HandLandmarkPoint,
+  type HandTrackingTelemetry
 } from '../utils/hand-gestures';
 
 export const DEFAULT_MEDIAPIPE_WASM_URL =
@@ -26,7 +27,12 @@ export type HandWorkerInMessage =
 
 export type HandWorkerOutMessage =
   | { type: 'READY'; delegate: 'CPU' }
-  | { type: 'RESULT'; frame: HandGestureFrame; inferenceMs: number }
+  | {
+      type: 'RESULT';
+      frame: HandGestureFrame;
+      telemetry: HandTrackingTelemetry;
+      inferenceMs: number;
+    }
   | { type: 'ERROR'; reason: string; message: string };
 
 const workerCtx = self as unknown as {
@@ -128,12 +134,12 @@ workerCtx.onmessage = (ev: MessageEvent<HandWorkerInMessage>) => {
         lastVideoTimestampMs = monoTs;
 
         const res = landmarker.detectForVideo(msg.bitmap, monoTs);
-        const frame = gestureEngine.processFrame(
+        const { telemetry, ...gestureFrame } = gestureEngine.processFrame(
           (res.landmarks ?? []) as HandLandmarkPoint[][],
           monoTs
         );
         const inferenceMs = Math.max(1, Math.round(performance.now() - t0));
-        workerCtx.postMessage({ type: 'RESULT', frame, inferenceMs });
+        workerCtx.postMessage({ type: 'RESULT', frame: gestureFrame, telemetry, inferenceMs });
       } catch (err) {
         workerCtx.postMessage({
           type: 'ERROR',
