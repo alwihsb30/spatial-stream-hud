@@ -4,6 +4,15 @@ import './styles/hud-components.css';
 
 import { NeuralCoreScene } from './gl/NeuralCoreScene';
 import { CORE_KINETIC_CONSTANTS, CoreKineticController } from './gl/core-kinetics';
+import {
+  generateHologramPointCloud,
+  HOLOGRAM_PRESET_IDS,
+  HOLOGRAM_PRESET_REGISTRY,
+  ParametricHologramWorkerClient,
+  parseMorphSlashArg,
+  ValidatedMorphCommand,
+  validateMorphHologramArgs
+} from './gl/hologram-generators';
 import { audioEngine } from './services/audio-engine';
 import {
   buildDemoChunks,
@@ -123,6 +132,11 @@ const SLASH_COMMANDS: SlashCommandDef[] = [
   { cmd: '/clear', usage: '/clear', desc: 'Purge all turns in active session' },
   { cmd: '/new', usage: '/new [title]', desc: 'Create new persistent IndexedDB session' },
   { cmd: '/core', usage: '/core', desc: 'Return to unobstructed 3D Reactor Core view' },
+  {
+    cmd: '/morph',
+    usage: '/morph <dna|mobius|latveria_crest|atom|torus_knot|reset>',
+    desc: 'Morph 3D GPU particle orb into holographic projection or reset Core'
+  },
   { cmd: '/ping', usage: '/ping', desc: 'Emit 360° Radar Sonar Ping' },
   { cmd: '/boot', usage: '/boot', desc: 'Replay Cold-Boot Visor Ignition Sequence' },
   { cmd: '/gfx', usage: '/gfx [overdrive|eco]', desc: 'Switch WebGL2 particle & bloom tier' },
@@ -259,6 +273,9 @@ class AegisApp {
 
   // Direct 3D Core Kinetic Gestures (Inertia Spin, Sonar Sweep, Iris Overcharge, Magnetic Brake, Resonance Tap)
   private coreKinetics = new CoreKineticController();
+  private parametricWorker = new ParametricHologramWorkerClient();
+  private hologramOpSeq = 0;
+  private hologramQuickCycleIdx = 0;
   private coreHoldTimer: number | null = null;
   private coreCameraOrbiting = false;
   private lastCorePanX = 0;
@@ -613,7 +630,8 @@ class AegisApp {
       presentationActive: this.presentationActive,
       autoBloomNode: this.visorFx.getAutoBloomNodeId(),
       corePulseActive: this.corePulse.isActive(),
-      coreKinetics: this.coreKinetics.getDiagnosticsSnapshot(performance.now())
+      coreKinetics: this.coreKinetics.getDiagnosticsSnapshot(performance.now()),
+      hologram: this.core3D.getHologramDiagnostics()
     });
 
     const initialKernel = this.loadKernelPrefs();
@@ -987,6 +1005,7 @@ class AegisApp {
         kineticActiveStreams: kineticText.getActiveCount()
       },
       coreKinetics: this.coreKinetics.getDiagnosticsSnapshot(performance.now()),
+      hologram: this.core3D.getHologramDiagnostics(),
       recentEvents: this.runtimeEvents
     });
   }
@@ -2477,6 +2496,15 @@ class AegisApp {
         kind: 'CONFIG',
         language: 'json'
       };
+    } else if (toolAction === 'morph_hologram') {
+      const cycleOrder: Array<string> = ['dna', 'atom', 'latveria_crest', 'mobius', 'torus_knot', 'reset'];
+      const nextTarget = cycleOrder[this.hologramQuickCycleIdx % cycleOrder.length];
+      this.hologramQuickCycleIdx++;
+      toolName = 'morph_hologram';
+      args =
+        nextTarget === 'reset'
+          ? { mode: 'reset' }
+          : { mode: 'preset', preset: nextTarget };
     } else {
       toolName = 'inspect_system_telemetry';
       args = { detailLevel: 'full' };
@@ -2549,6 +2577,13 @@ class AegisApp {
       this.visorFx.spawnOrbitalPulse('AGENT_OPS', 'ARTIFACT_BAY', 'compile');
       this.core3D.launchSignalPulse('AGENT_OPS', 'ARTIFACT_BAY', 'compile');
       result = { staged: true, artifactId: art.id, bytes: art.bytes };
+    } else if (toolAction === 'morph_hologram') {
+      try {
+        const cmd = validateMorphHologramArgs(args);
+        result = await this.applyMorphHologramCommand(cmd);
+      } catch (err) {
+        result = { error: err instanceof Error ? err.message : 'Hologram morph failed' };
+      }
     } else {
       const diag = this.core3D.getDiagnostics();
       result = {
@@ -3106,7 +3141,7 @@ class AegisApp {
       model: this.liveModelVersion,
       protoLabel,
       temperature: kernel.temperature,
-      toolCount: this.providerMode === 'LOCAL_OPENAI' ? 0 : 5,
+      toolCount: this.providerMode === 'LOCAL_OPENAI' ? 0 : 6,
       contextTurns: this.activeTurns.length,
       promptBytes,
       mediaCount: stagedSnapshot.length
@@ -3624,6 +3659,60 @@ class AegisApp {
     }
   }
 
+  private async applyMorphHologramCommand(
+    command: ValidatedMorphCommand
+  ): Promise<Record<string, unknown>> {
+    if (command.mode === 'reset') {
+      this.hologramOpSeq++;
+      const wasActive = this.core3D.resetHologram();
+      audioEngine.unlock();
+      audioEngine.playCoreResonanceTap(this.lastCorePanX);
+      this.logRuntimeEvent('MODE', 'HOLOGRAM_RESET -> SOVEREIGN_CORE');
+      this.visorFx.setNodeStatus('AGENT_OPS', {
+        status: 'CORE',
+        detail: 'SOVEREIGN CORE'
+      });
+      return {
+        reset: true,
+        wasActive,
+        mode: 'reset',
+        label: 'SOVEREIGN CORE',
+        particleCount: this.core3D.getHologramPoolCount()
+      };
+    }
+
+    const opSeq = ++this.hologramOpSeq;
+    const poolCount = this.core3D.getHologramPoolCount();
+    const cloud = await generateHologramPointCloud(command, poolCount, this.parametricWorker);
+    if (opSeq !== this.hologramOpSeq) {
+      return { superseded: true, mode: cloud.mode, label: cloud.label };
+    }
+
+    this.core3D.morphHologram({
+      positions: cloud.positions,
+      layers: cloud.layers,
+      mode: cloud.mode,
+      label: cloud.label
+    });
+    audioEngine.unlock();
+    audioEngine.playCoreResonanceTap(this.lastCorePanX);
+    this.visorFx.spawnOrbitalPulse('AGENT_OPS', 'CORE', 'tool');
+    this.core3D.launchSignalPulse('AGENT_OPS', 'CORE', 'tool');
+    this.visorFx.setNodeStatus('AGENT_OPS', {
+      status: 'HOLO',
+      detail: cloud.label
+    });
+    this.logRuntimeEvent('MODE', `HOLOGRAM_MORPH ${cloud.mode.toUpperCase()} (${cloud.label})`);
+
+    return {
+      morphed: true,
+      mode: cloud.mode,
+      label: cloud.label,
+      particleCount: cloud.particleCount,
+      elapsedMs: cloud.elapsedMs
+    };
+  }
+
   private async executeAgentToolCall(
     requestId: string,
     callId: string,
@@ -3834,6 +3923,11 @@ class AegisApp {
           };
           break;
         }
+        case 'morph_hologram': {
+          const cmd = validateMorphHologramArgs(args);
+          result = await this.applyMorphHologramCommand(cmd);
+          break;
+        }
         default:
           isErr = true;
           result = { error: `Unknown tool: ${String(name)}` };
@@ -3940,6 +4034,37 @@ class AegisApp {
       case '/core':
         this.readout.showStandbyCore();
         break;
+      case '/morph': {
+        if (!arg) {
+          const presetList = HOLOGRAM_PRESET_IDS.map((id) => {
+            const p = HOLOGRAM_PRESET_REGISTRY[id];
+            return `<div><code>/morph ${id}</code> — ${p.description}</div>`;
+          }).join('');
+          this.readout.appendSystemCard(
+            'GPU PARTICLE HOLOGRAM // PRESETS',
+            `${presetList}<div><code>/morph reset</code> — Dissolve hologram cleanly back to Sovereign Core</div>`
+          );
+          break;
+        }
+        try {
+          const cmd = parseMorphSlashArg(arg);
+          const morphRes = await this.applyMorphHologramCommand(cmd);
+          if (cmd.mode === 'reset') {
+            this.showSnapshotStatusHint('HOLOGRAM // DISSOLVED BACK TO SOVEREIGN CORE');
+          } else if (!morphRes.superseded) {
+            this.showSnapshotStatusHint(
+              `HOLOGRAM // ${cmd.label} (${String(morphRes.particleCount ?? this.core3D.getHologramPoolCount())} PTS · ${String(morphRes.elapsedMs ?? 0)}ms)`
+            );
+          }
+        } catch (err) {
+          audioEngine.playFault();
+          this.readout.appendFaultBanner(
+            'HOLOGRAM_ERR',
+            err instanceof Error ? err.message : 'Unable to evaluate hologram target.'
+          );
+        }
+        break;
+      }
       case '/focus': {
         const key = arg.toLowerCase();
         const nextFocus =
@@ -4167,6 +4292,48 @@ class AegisApp {
       const finalThoughtTok = Math.max(1, Math.ceil(this.activeThoughtAccum.length / 4));
       this.readout.finalizeCognition(this.activeThoughtAccum, false);
       this.syncThoughtTokensAllSurfaces(finalThoughtTok, 'LOCKED', `${finalThoughtTok} TOK · ISOLATED`, true);
+
+      if (reply.hologramRequest) {
+        const holoCallId = `sbx_holo_${Date.now()}`;
+        const holoT0 = performance.now();
+        this.readout.startAgentStep({
+          id: holoCallId,
+          step: 1,
+          toolName: 'morph_hologram',
+          args: reply.hologramRequest as unknown as Record<string, unknown>,
+          status: 'RUNNING',
+          durationMs: 0,
+          bytes: JSON.stringify(reply.hologramRequest).length
+        });
+        this.visorFx.spawnOrbitalPulse('CORE', 'AGENT_OPS', 'tool');
+        this.core3D.launchSignalPulse('CORE', 'AGENT_OPS', 'tool');
+        try {
+          const validated = validateMorphHologramArgs(
+            reply.hologramRequest as unknown as Record<string, unknown>
+          );
+          const holoResult = await this.applyMorphHologramCommand(validated);
+          if (!isAlive()) return;
+          this.readout.finishAgentStep(
+            holoCallId,
+            holoResult,
+            Math.max(1, Math.round(performance.now() - holoT0)),
+            false
+          );
+          this.visorFx.setNodeStatus('AGENT_OPS', {
+            status: validated.mode === 'reset' ? 'CORE' : 'HOLO',
+            detail: validated.label,
+            toolActive: false
+          });
+        } catch (err) {
+          if (!isAlive()) return;
+          this.readout.finishAgentStep(
+            holoCallId,
+            { error: err instanceof Error ? err.message : 'Hologram error' },
+            Math.max(1, Math.round(performance.now() - holoT0)),
+            true
+          );
+        }
+      }
 
       if (reply.artifact) {
         const artifact: OrbitalArtifact = {

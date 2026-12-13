@@ -49,7 +49,7 @@ const TACTICAL_NODE_LABELS: Record<OrbitalNodeId, OrbitalNodeLabelSet> = {
     podHeader: 'NODE 02 // AGENT_OPS',
     switchTab: '02 OPS',
     defaultStatus: 'ARMED',
-    defaultDetail: '5 TOOLS READY'
+    defaultDetail: '6 TOOLS READY'
   },
   ARTIFACT_BAY: {
     cardTitle: '03 // ARTIFACT_BAY',

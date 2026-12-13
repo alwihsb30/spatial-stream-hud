@@ -113,7 +113,82 @@ export type AgentToolName =
   | 'execute_visor_command'
   | 'deploy_orbital_artifact'
   | 'inspect_system_telemetry'
-  | 'activate_optical_link';
+  | 'activate_optical_link'
+  | 'morph_hologram';
+
+export type HologramMode = 'primitives' | 'svg' | 'parametric' | 'preset' | 'reset';
+
+export type HologramPresetId =
+  | 'dna'
+  | 'mobius'
+  | 'latveria_crest'
+  | 'shield'
+  | 'atom'
+  | 'torus_knot';
+
+export type HologramPrimitiveKind =
+  | 'sphere'
+  | 'box'
+  | 'torus'
+  | 'cylinder'
+  | 'cone'
+  | 'octahedron'
+  | 'icosahedron'
+  | 'ring';
+
+export interface HologramPrimitiveSpec {
+  kind: HologramPrimitiveKind;
+  position?: [number, number, number];
+  rotation?: [number, number, number];
+  scale?: [number, number, number] | number;
+  radius?: number;
+  tube?: number;
+  height?: number;
+  weight?: number;
+  layer?: number;
+}
+
+export interface HologramParametricSpec {
+  x: string;
+  y: string;
+  z: string;
+  uRange?: [number, number];
+  vRange?: [number, number];
+  t?: number;
+  scale?: number;
+}
+
+export interface HologramSvgSpec {
+  svg: string;
+  depth?: number;
+  layers?: number;
+}
+
+export interface MorphHologramRequest {
+  mode: HologramMode;
+  label?: string;
+  preset?: HologramPresetId | string;
+  primitives?: HologramPrimitiveSpec[];
+  svg?: string;
+  depth?: number;
+  layers?: number;
+  parametric?: HologramParametricSpec;
+  x?: string;
+  y?: string;
+  z?: string;
+  uRange?: [number, number];
+  vRange?: [number, number];
+  t?: number;
+  scale?: number;
+}
+
+export interface HologramDiagnosticsSnapshot {
+  active: boolean;
+  mode: HologramMode | 'idle';
+  label: string;
+  particleCount: number;
+  morphProgress: number;
+}
 
 export interface OrbitalArtifact {
   id: string;
