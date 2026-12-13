@@ -202,6 +202,16 @@ export type HandGestureKind =
 
 export type HandPointingZone = 'NONE' | 'LEFT' | 'CENTER' | 'RIGHT' | 'UPPER' | 'LOWER';
 
+export interface HandPerfTelemetrySummary {
+  activeDelegate: 'GPU' | 'CPU' | null;
+  numHands: 1 | 2;
+  inferenceMsP50: number;
+  inferenceMsP95: number;
+  workerHz: number;
+  rafDtP95: number;
+  rejectCount: number;
+}
+
 export interface HandControlDiagnosticsSnapshot {
   enabled: boolean;
   status: HandControlStatus;
@@ -211,6 +221,9 @@ export interface HandControlDiagnosticsSnapshot {
   viewLocked: boolean;
   dwellProgress: number;
   fallbackReason: string | null;
+  numHands?: 1 | 2;
+  activeDelegate?: 'GPU' | 'CPU' | null;
+  perf?: HandPerfTelemetrySummary;
 }
 
 export interface OrbitalArtifact {

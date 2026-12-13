@@ -2,6 +2,7 @@ import type {
   HandControlDiagnosticsSnapshot,
   HandControlStatus,
   HandGestureKind,
+  HandPerfTelemetrySummary,
   HandPointingZone
 } from '../types/protocol';
 import {
@@ -11,15 +12,31 @@ import {
   HAND_CAPTURE_MAX_EDGE,
   HAND_CAPTURE_WIDTH,
   HAND_DEFAULT_FPS_CAP,
+  HAND_DEFAULT_NUM_HANDS,
   HAND_MAX_FPS_CAP,
+  HAND_NATIVE_PASSTHROUGH_MAX_HEIGHT,
+  HAND_NATIVE_PASSTHROUGH_MAX_WIDTH,
   type HandGestureFrame,
   type HandLandmarkerDelegate,
+  HandPerfTracker,
   type HandTrackingTelemetry,
   resolveHandTrackingStatus
 } from '../utils/hand-gestures';
 import type { HandWorkerInMessage, HandWorkerOutMessage } from '../workers/hand.worker';
 
 const INIT_TIMEOUT_MS = 15000;
+
+interface VideoFrameCallbackMetadataLike {
+  presentedFrames?: number;
+  mediaTime?: number;
+}
+
+type VideoWithFrameCallback = HTMLVideoElement & {
+  requestVideoFrameCallback?: (
+    callback: (now: DOMHighResTimeStamp, metadata: VideoFrameCallbackMetadataLike) => void
+  ) => number;
+  cancelVideoFrameCallback?: (handle: number) => void;
+};
 
 export interface HandControlCallbacks {
   onFrame: (frame: HandGestureFrame, telemetry: HandTrackingTelemetry) => void;
@@ -28,21 +45,25 @@ export interface HandControlCallbacks {
 
 /**
  * Opt-in webcam capture + lazy Web Worker bridge for off-thread MediaPipe hand tracking.
- * Dispatches compact `<= 256px` off-thread `ImageBitmap` frames at `24 FPS` (`18-30 FPS`)
- * with zero synchronous main-thread 2D canvas pixel readbacks, strict single in-flight
- * backpressure, strict `ImageBitmap.close()`, and full teardown on disable or tab hide.
+ * Defaults to 1-hand CPU WASM SIMD (zero WebGL2 contention with Three.js PostPipeline),
+ * mounts the hidden `<video>` in the DOM with non-throttled compositor visibility, drives
+ * frame dispatch via `requestVideoFrameCallback` (with `currentTime` deduplication fallback),
+ * passes native `<= 320x240` `ImageBitmap` frames without main-thread Skia resize stalls,
+ * enforces strict single in-flight backpressure & `ImageBitmap.close()`, and exposes
+ * non-biometric runtime perf telemetry.
  */
 export class HandControlController {
   private readonly callbacks: HandControlCallbacks;
   private readonly fpsCap = HAND_DEFAULT_FPS_CAP;
   private readonly cadenceGate = new FrameCadenceGate(HAND_DEFAULT_FPS_CAP);
+  private readonly perfTracker = new HandPerfTracker(60);
 
   private enabled = false;
   private workerReady = false;
   private activeDelegate: HandLandmarkerDelegate | null = null;
+  private numHands: 1 | 2 = HAND_DEFAULT_NUM_HANDS;
   private captureWidth = HAND_CAPTURE_WIDTH;
   private captureHeight = HAND_CAPTURE_HEIGHT;
-  private supportsBitmapResize = true;
   private handsDetected: 0 | 1 | 2 = 0;
   private status: HandControlStatus = 'OFF';
   private activeGesture: HandGestureKind = 'NONE';
@@ -54,6 +75,10 @@ export class HandControlController {
   private worker: Worker | null = null;
   private stream: MediaStream | null = null;
   private videoEl: HTMLVideoElement | null = null;
+  private usingVideoFrameCallback = false;
+  private videoFrameCallbackId: number | null = null;
+  private lastVideoPresentedFrames = -1;
+  private lastVideoTimeSec = -1;
 
   private opGen = 0;
   private initTimeoutId: number | null = null;
@@ -82,6 +107,42 @@ export class HandControlController {
     return this.activeDelegate;
   }
 
+  public getNumHands(): 1 | 2 {
+    return this.numHands;
+  }
+
+  public setNumHands(numHands: 1 | 2): void {
+    const next: 1 | 2 = numHands === 2 ? 2 : 1;
+    if (this.numHands === next) return;
+    this.numHands = next;
+    this.perfTracker.setNumHands(next);
+    if (this.worker && this.enabled) {
+      try {
+        this.worker.postMessage({
+          type: 'CONFIGURE',
+          numHands: next
+        } satisfies HandWorkerInMessage);
+      } catch {
+        // ignore
+      }
+    }
+    this.emitStatus();
+  }
+
+  public toggleTwoHandMode(): 1 | 2 {
+    const next: 1 | 2 = this.numHands === 2 ? 1 : 2;
+    this.setNumHands(next);
+    return next;
+  }
+
+  public recordRafDtMs(dtMs: number): void {
+    this.perfTracker.recordRafDtMs(dtMs);
+  }
+
+  public getPerfTelemetry(nowMs = performance.now()): HandPerfTelemetrySummary {
+    return this.perfTracker.getSummary(nowMs);
+  }
+
   private recomputeStatus(): HandControlStatus {
     return resolveHandTrackingStatus({
       enabled: this.enabled,
@@ -101,7 +162,10 @@ export class HandControlController {
       activeGesture: this.activeGesture,
       viewLocked: this.viewLocked,
       dwellProgress: this.dwellProgress,
-      fallbackReason: this.fallbackReason
+      fallbackReason: this.fallbackReason,
+      numHands: this.numHands,
+      activeDelegate: this.activeDelegate,
+      perf: this.getPerfTelemetry()
     };
   }
 
@@ -165,6 +229,8 @@ export class HandControlController {
 
     const myGen = ++this.opGen;
     this.cleanupRuntime();
+    this.perfTracker.resetSession();
+    this.perfTracker.setNumHands(this.numHands);
 
     this.enabled = true;
     this.workerReady = false;
@@ -209,11 +275,24 @@ export class HandControlController {
       });
     }
 
+    // Mount hidden <video> in DOM with non-throttled compositor visibility
     const videoEl = document.createElement('video');
     videoEl.muted = true;
     videoEl.playsInline = true;
     videoEl.autoplay = true;
+    videoEl.setAttribute('aria-hidden', 'true');
+    videoEl.style.position = 'fixed';
+    videoEl.style.left = '0';
+    videoEl.style.top = '0';
+    videoEl.style.width = '1px';
+    videoEl.style.height = '1px';
+    videoEl.style.opacity = '0.001';
+    videoEl.style.pointerEvents = 'none';
+    videoEl.style.zIndex = '-1';
     videoEl.srcObject = stream;
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.appendChild(videoEl);
+    }
     this.videoEl = videoEl;
 
     try {
@@ -230,13 +309,7 @@ export class HandControlController {
       return;
     }
 
-    const compact = computeCompactCaptureDimensions(
-      videoEl.videoWidth,
-      videoEl.videoHeight,
-      HAND_CAPTURE_MAX_EDGE
-    );
-    this.captureWidth = compact.width;
-    this.captureHeight = compact.height;
+    this.updateCaptureDimensions(videoEl.videoWidth, videoEl.videoHeight);
 
     const worker = new Worker(new URL('../workers/hand.worker.ts', import.meta.url), {
       type: 'module'
@@ -257,18 +330,33 @@ export class HandControlController {
 
       if (msg.type === 'READY') {
         this.clearInitTimeout();
+        this.cadenceGate.markCompleted();
         if (this.enabled) {
           this.workerReady = true;
           this.activeDelegate = msg.delegate;
+          this.numHands = msg.numHands === 2 ? 2 : 1;
+          this.perfTracker.setDelegate(msg.delegate);
+          this.perfTracker.setNumHands(this.numHands);
           this.handsDetected = 0;
           this.status = this.recomputeStatus();
+          this.startVideoFramePumpIfSupported(myGen);
           this.emitStatus();
         }
         return;
       }
 
+      if (msg.type === 'DROPPED') {
+        this.cadenceGate.markCompleted();
+        return;
+      }
+
       if (msg.type === 'RESULT') {
         this.cadenceGate.markCompleted();
+        this.perfTracker.recordWorkerResult(
+          msg.inferenceMs,
+          performance.now(),
+          msg.rejectedCount ?? 0
+        );
         const prevStatus = this.status;
         const prevGesture = this.activeGesture;
         const prevHandsDetected = this.handsDetected;
@@ -306,12 +394,17 @@ export class HandControlController {
       this.enterFallback('WORKER_RUNTIME_ERROR');
     };
 
-    worker.postMessage({ type: 'INIT' } satisfies HandWorkerInMessage);
+    worker.postMessage({
+      type: 'INIT',
+      numHands: this.numHands,
+      preferGpu: false
+    } satisfies HandWorkerInMessage);
   }
 
   public disable(): void {
     this.opGen++;
     this.cleanupRuntime();
+    this.perfTracker.resetSession();
     this.enabled = false;
     this.workerReady = false;
     this.activeDelegate = null;
@@ -334,7 +427,70 @@ export class HandControlController {
     }
   }
 
+  /**
+   * Fallback frame pump invoked from RAF ONLY when `requestVideoFrameCallback` is unsupported.
+   * Deduplicates on `videoEl.currentTime` so MediaPipe never processes duplicate webcam frames.
+   */
   public pumpCaptureFrame(nowMs: number): void {
+    if (this.usingVideoFrameCallback) return;
+    if (!this.videoEl) return;
+    const curTime = this.videoEl.currentTime;
+    if (curTime > 0 && curTime === this.lastVideoTimeSec) {
+      return;
+    }
+    this.dispatchVideoFrame(nowMs, undefined, curTime);
+  }
+
+  private startVideoFramePumpIfSupported(myGen: number): void {
+    const videoEl = this.videoEl as VideoWithFrameCallback | null;
+    if (!videoEl || typeof videoEl.requestVideoFrameCallback !== 'function') {
+      this.usingVideoFrameCallback = false;
+      return;
+    }
+    this.usingVideoFrameCallback = true;
+    if (this.videoFrameCallbackId !== null) return;
+    this.scheduleNextVideoFrame(myGen);
+  }
+
+  private scheduleNextVideoFrame(myGen: number): void {
+    const videoEl = this.videoEl as VideoWithFrameCallback | null;
+    if (
+      myGen !== this.opGen ||
+      !this.enabled ||
+      !videoEl ||
+      typeof videoEl.requestVideoFrameCallback !== 'function'
+    ) {
+      this.videoFrameCallbackId = null;
+      return;
+    }
+    this.videoFrameCallbackId = videoEl.requestVideoFrameCallback((nowMs, metadata) => {
+      this.videoFrameCallbackId = null;
+      if (myGen !== this.opGen || !this.enabled || !this.videoEl) return;
+      this.scheduleNextVideoFrame(myGen);
+      this.dispatchVideoFrame(nowMs, metadata?.presentedFrames, this.videoEl.currentTime);
+    });
+  }
+
+  private updateCaptureDimensions(videoW: number, videoH: number): void {
+    if (videoW <= 0 || videoH <= 0) return;
+    if (
+      videoW <= HAND_NATIVE_PASSTHROUGH_MAX_WIDTH &&
+      videoH <= HAND_NATIVE_PASSTHROUGH_MAX_HEIGHT
+    ) {
+      this.captureWidth = videoW;
+      this.captureHeight = videoH;
+    } else {
+      const compact = computeCompactCaptureDimensions(videoW, videoH, HAND_CAPTURE_MAX_EDGE);
+      this.captureWidth = compact.width;
+      this.captureHeight = compact.height;
+    }
+  }
+
+  private dispatchVideoFrame(
+    nowMs: number,
+    presentedFrames?: number,
+    videoTimeSec?: number
+  ): void {
     if (
       !this.enabled ||
       (this.status !== 'NO_HAND' && this.status !== 'TRACKING' && this.status !== 'LOCKED') ||
@@ -348,33 +504,39 @@ export class HandControlController {
       return;
     }
 
+    if (
+      presentedFrames !== undefined &&
+      presentedFrames === this.lastVideoPresentedFrames
+    ) {
+      return;
+    }
+    if (
+      presentedFrames === undefined &&
+      videoTimeSec !== undefined &&
+      videoTimeSec > 0 &&
+      videoTimeSec === this.lastVideoTimeSec
+    ) {
+      return;
+    }
+
     if (!this.cadenceGate.shouldDispatch(nowMs)) return;
 
-    const compact = computeCompactCaptureDimensions(
-      this.videoEl.videoWidth,
-      this.videoEl.videoHeight,
-      HAND_CAPTURE_MAX_EDGE
-    );
-    this.captureWidth = compact.width;
-    this.captureHeight = compact.height;
+    if (presentedFrames !== undefined) {
+      this.lastVideoPresentedFrames = presentedFrames;
+    }
+    if (videoTimeSec !== undefined) {
+      this.lastVideoTimeSec = videoTimeSec;
+    }
+
+    this.updateCaptureDimensions(this.videoEl.videoWidth, this.videoEl.videoHeight);
 
     const dispatchGen = this.opGen;
     const videoEl = this.videoEl;
     this.cadenceGate.markDispatched(nowMs);
 
-    // Zero synchronous main-thread 2D canvas draw/readback: off-thread resize via createImageBitmap
-    const capturePromise = this.supportsBitmapResize
-      ? createImageBitmap(videoEl, {
-          resizeWidth: compact.width,
-          resizeHeight: compact.height,
-          resizeQuality: 'low'
-        }).catch(() => {
-          this.supportsBitmapResize = false;
-          return createImageBitmap(videoEl);
-        })
-      : createImageBitmap(videoEl);
-
-    void capturePromise
+    // Native createImageBitmap(videoEl) directly: zero main-thread CPU Skia resize stalls or aliasing.
+    // Streams <= 320x240 pass directly into MediaPipe; larger streams downscale off-thread in the worker.
+    void createImageBitmap(videoEl)
       .then((bitmap) => {
         if (dispatchGen !== this.opGen || !this.worker || !this.enabled) {
           bitmap.close();
@@ -403,6 +565,7 @@ export class HandControlController {
   private enterFallback(reason: string): void {
     this.opGen++;
     this.cleanupRuntime();
+    this.perfTracker.resetSession();
     this.enabled = false;
     this.workerReady = false;
     this.activeDelegate = null;
@@ -430,6 +593,19 @@ export class HandControlController {
   private cleanupRuntime(): void {
     this.clearInitTimeout();
     this.cadenceGate.reset();
+    this.usingVideoFrameCallback = false;
+    this.lastVideoPresentedFrames = -1;
+    this.lastVideoTimeSec = -1;
+
+    if (this.videoEl && this.videoFrameCallbackId !== null) {
+      const videoWithCb = this.videoEl as VideoWithFrameCallback;
+      try {
+        videoWithCb.cancelVideoFrameCallback?.(this.videoFrameCallbackId);
+      } catch {
+        // ignore
+      }
+      this.videoFrameCallbackId = null;
+    }
 
     if (this.worker) {
       try {
@@ -455,6 +631,7 @@ export class HandControlController {
         // ignore
       }
       this.videoEl.srcObject = null;
+      this.videoEl.remove();
       this.videoEl = null;
     }
   }

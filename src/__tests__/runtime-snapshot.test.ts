@@ -293,6 +293,60 @@ describe('sanitized runtime snapshot schema and secret redaction', () => {
     expect(noHandJson).not.toContain('palmCenter');
     expect(noHandJson).not.toContain('handedness');
     expect(noHandJson).not.toContain('pinchRatio');
+
+    const perfSnap = buildSanitizedRuntimeSnapshot(
+      makeBaseSnapshotInput({
+        handControl: {
+          enabled: true,
+          status: 'TRACKING',
+          fpsCap: 24,
+          resolution: '320x240',
+          activeGesture: 'FIST',
+          viewLocked: false,
+          dwellProgress: 0.25,
+          fallbackReason: null,
+          numHands: 1,
+          activeDelegate: 'CPU',
+          perf: {
+            activeDelegate: 'CPU',
+            numHands: 1,
+            inferenceMsP50: 21.44,
+            inferenceMsP95: 29.88,
+            workerHz: 22.73,
+            rafDtP95: 16.91,
+            rejectCount: 3,
+            ...({
+              landmarks: [[{ x: 0.1, y: 0.2 }]],
+              primaryCursor: { x: 0.5, y: 0.5 }
+            } as Record<string, unknown>)
+          }
+        }
+      })
+    );
+    expect(perfSnap.handControl).toEqual({
+      enabled: true,
+      status: 'TRACKING',
+      fpsCap: 24,
+      resolution: '320x240',
+      activeGesture: 'FIST',
+      viewLocked: false,
+      dwellProgress: 0.25,
+      fallbackReason: null,
+      numHands: 1,
+      activeDelegate: 'CPU',
+      perf: {
+        activeDelegate: 'CPU',
+        numHands: 1,
+        inferenceMsP50: 21.4,
+        inferenceMsP95: 29.9,
+        workerHz: 22.7,
+        rafDtP95: 16.9,
+        rejectCount: 3
+      }
+    });
+    const perfJson = JSON.stringify(perfSnap);
+    expect(perfJson).not.toContain('landmarks');
+    expect(perfJson).not.toContain('primaryCursor');
   });
 
   it('redacts API keys, auth headers, bearer tokens, and secret query strings at any depth', () => {

@@ -560,6 +560,7 @@ export class NeuralCoreScene {
   private handViewLocked = false;
   private handMouseBusy = false;
   private handZoomEngaged = false;
+  private currentHandExploreBlend = 0;
   private targetHandOrbitTimeScale = 1.0;
   private currentHandOrbitTimeScale = 1.0;
   private standbyAzimuth = 0;
@@ -1958,6 +1959,7 @@ export class NeuralCoreScene {
     this.directorTarget = 'IDLE';
     this.directorZone = null;
     this.handZoomEngaged = false;
+    this.currentHandExploreBlend = 0;
     this.handSmoother.resetAll();
     this.standbyAzimuth = this.currentCamAzimuth;
     this.standbyElev = 0.09;
@@ -2155,6 +2157,7 @@ export class NeuralCoreScene {
   public recenterHandStage(): void {
     this.handViewLocked = false;
     this.handZoomEngaged = false;
+    this.currentHandExploreBlend = 0;
     this.targetHandOrbitTimeScale = 1.0;
     this.handSmoother.resetAll();
     this.orbitVelYaw = 0;
@@ -2169,6 +2172,7 @@ export class NeuralCoreScene {
   public resetHandControls(): void {
     this.handViewLocked = false;
     this.handZoomEngaged = false;
+    this.currentHandExploreBlend = 0;
     this.targetHandOrbitTimeScale = 1.0;
     this.handSmoother.resetAll();
   }
@@ -2706,6 +2710,17 @@ export class NeuralCoreScene {
       !this.handViewLocked &&
       handMotion.directExploreActive;
 
+    const targetHandExploreBlend = handDirectExplore ? 1 : 0;
+    const exploreBlendRate =
+      targetHandExploreBlend > this.currentHandExploreBlend
+        ? 1 - Math.exp(-20 * clampedDt)
+        : 1 - Math.exp(-5.5 * clampedDt);
+    this.currentHandExploreBlend +=
+      (targetHandExploreBlend - this.currentHandExploreBlend) * exploreBlendRate;
+    if (this.currentHandExploreBlend < 0.002 && targetHandExploreBlend === 0) {
+      this.currentHandExploreBlend = 0;
+    }
+
     if (!this.isOrbitDragging) {
       if (!focusBeacon && !(this.directorActive && this.directorTarget === 'CORE_SPEAK')) {
         this.standbyAzimuth += this.orbitVelYaw * clampedDt;
@@ -2745,7 +2760,7 @@ export class NeuralCoreScene {
       ? HAND_GLOBE_BOUNDS.minZoomDist
       : MIN_CAMERA_ZOOM_DISTANCE;
     let desiredRadius = Math.max(minFreeRadius, this.targetCameraZ);
-    let smoothPosTime = handDirectExplore ? 0.052 : 0.28;
+    let smoothPosTime = THREE.MathUtils.lerp(0.28, 0.055, this.currentHandExploreBlend);
 
     let focusRawAz = this.currentCamAzimuth;
     let focusDesElev = this.currentCamElev;
@@ -2921,14 +2936,18 @@ export class NeuralCoreScene {
         this.desiredLookAt.y += clampedPan.panY;
       }
       this.targetFov = 52.0;
-      smoothPosTime = handDirectExplore ? 0.052 : 0.28;
+      smoothPosTime = THREE.MathUtils.lerp(0.28, 0.055, this.currentHandExploreBlend);
     }
 
     const smoothLookTime =
       focusBeacon && this.flightSettled
         ? 0.095
-        : handDirectExplore
-          ? 0.052
+        : !focusBeacon && !(this.directorActive && this.directorTarget === 'CORE_SPEAK')
+          ? THREE.MathUtils.lerp(
+              Math.max(0.15, smoothPosTime * 0.85),
+              0.055,
+              this.currentHandExploreBlend
+            )
           : Math.max(0.15, smoothPosTime * 0.85);
     smoothDampVec3(this.currentLookAt, this.desiredLookAt, this.lookAtVel, smoothLookTime, clampedDt);
     this.currentCamAzimuth = smoothDampScalar(
@@ -2938,7 +2957,10 @@ export class NeuralCoreScene {
       smoothPosTime,
       clampedDt
     );
-    const maxAzSpeed = handDirectExplore ? 9.5 : this.fastGearActive ? 6.6 : 4.8;
+    const baseMaxAzSpeed = this.fastGearActive ? 6.6 : 4.8;
+    const maxAzSpeed = !focusBeacon
+      ? THREE.MathUtils.lerp(baseMaxAzSpeed, 9.5, this.currentHandExploreBlend)
+      : baseMaxAzSpeed;
     this.camAzimuthVel.value = THREE.MathUtils.clamp(
       this.camAzimuthVel.value,
       -maxAzSpeed,
