@@ -3211,6 +3211,27 @@ body.is-focus-mode .live-answer-raw {
   stroke-dasharray: 5 4;
 }
 
+.hand-air-span-svg[data-span-mode='TETHER'] .hand-air-span-line {
+  stroke: rgba(var(--accent-cognition-rgb), 0.24);
+  stroke-width: 2.4;
+}
+
+.hand-air-span-svg[data-span-mode='TETHER'] .hand-air-span-line-core {
+  stroke: var(--accent-cognition);
+  stroke-width: 1.25;
+  stroke-dasharray: 4 3;
+}
+
+.hand-air-tether-anchor {
+  fill: var(--accent-cognition);
+  stroke: var(--accent-primary);
+  stroke-width: 1.2;
+}
+
+.hand-air-tether-anchor[hidden] {
+  display: none !important;
+}
+
 .hand-air-span-badge {
   position: fixed;
   top: 0;
@@ -3298,10 +3319,10 @@ body.is-focus-mode .live-answer-raw {
 
 .hand-air-cursor__outer {
   fill: rgba(var(--accent-primary-rgb), 0.04);
-  stroke: rgba(var(--accent-primary-rgb), 0.76);
-  stroke-width: 1.45;
+  stroke: rgba(var(--accent-primary-rgb), 0.72);
+  stroke-width: 1.25;
   stroke-dasharray: 18 7 8 7;
-  transition: stroke 0.14s ease, fill 0.14s ease;
+  transition: stroke 0.14s ease, fill 0.14s ease, stroke-width 0.14s ease;
 }
 
 .hand-air-cursor__tick {
@@ -3342,8 +3363,20 @@ body.is-focus-mode .live-answer-raw {
 }
 
 .hand-air-cursor[data-gesture='FIST'] .hand-air-cursor__dwell-arc,
-.hand-air-cursor[data-hand-locked='1'] .hand-air-cursor__dwell-arc {
+.hand-air-cursor[data-hand-locked='1'] .hand-air-cursor__dwell-arc,
+.hand-air-cursor[data-edge-zone='TOP'] .hand-air-cursor__dwell-arc,
+.hand-air-cursor[data-edge-zone='BOTTOM'] .hand-air-cursor__dwell-arc,
+.hand-air-cursor[data-recenter-dwell='1'] .hand-air-cursor__dwell-arc {
   opacity: 1;
+}
+
+.hand-air-cursor[data-recenter-dwell='1'] .hand-air-cursor__dwell-arc {
+  stroke: var(--accent-ok);
+}
+
+.hand-air-cursor[data-edge-zone='TOP'][data-edge-unlocked='1'] .hand-air-cursor__dwell-arc,
+.hand-air-cursor[data-edge-zone='BOTTOM'][data-edge-unlocked='1'] .hand-air-cursor__dwell-arc {
+  stroke: var(--accent-ok);
 }
 
 .hand-air-cursor__pinch-ring {
@@ -3383,6 +3416,32 @@ body.is-focus-mode .live-answer-raw {
 .hand-air-cursor[data-gesture='FIST'] .hand-air-cursor__outer,
 .hand-air-cursor[data-hand-locked='1'] .hand-air-cursor__outer {
   stroke: var(--accent-cognition);
+}
+
+.hand-air-cursor[data-fist-drag='1'] .hand-air-cursor__outer {
+  stroke: var(--accent-cognition);
+  stroke-width: 2.75;
+  stroke-dasharray: none;
+  fill: rgba(var(--accent-cognition-rgb), 0.11);
+}
+
+.hand-air-cursor[data-fist-drag='1'] .hand-air-cursor__brackets {
+  opacity: 1;
+  stroke: var(--accent-cognition);
+  transform: scale(0.95);
+}
+
+.hand-air-cursor[data-edge-zone='TOP'][data-edge-unlocked='0'] .hand-air-cursor__outer,
+.hand-air-cursor[data-edge-zone='BOTTOM'][data-edge-unlocked='0'] .hand-air-cursor__outer {
+  stroke: rgba(var(--accent-cognition-rgb), 0.56);
+  stroke-dasharray: 5 5;
+  fill: rgba(var(--accent-cognition-rgb), 0.05);
+}
+
+.hand-air-cursor[data-edge-zone='TOP'][data-edge-unlocked='1'] .hand-air-cursor__outer,
+.hand-air-cursor[data-edge-zone='BOTTOM'][data-edge-unlocked='1'] .hand-air-cursor__outer {
+  stroke: var(--accent-ok);
+  stroke-dasharray: none;
 }
 
 .hand-air-cursor[data-gesture='FIST'] .hand-air-cursor__pip,
@@ -3430,9 +3489,18 @@ body.is-focus-mode .live-answer-raw {
 }
 
 .hand-air-cursor[data-gesture='FIST'] .hand-air-cursor__tag,
-.hand-air-cursor[data-hand-locked='1'] .hand-air-cursor__tag {
+.hand-air-cursor[data-hand-locked='1'] .hand-air-cursor__tag,
+.hand-air-cursor[data-edge-zone='TOP'][data-edge-unlocked='0'] .hand-air-cursor__tag,
+.hand-air-cursor[data-edge-zone='BOTTOM'][data-edge-unlocked='0'] .hand-air-cursor__tag {
   border-color: var(--accent-cognition);
   color: var(--accent-cognition);
+}
+
+.hand-air-cursor[data-edge-zone='TOP'][data-edge-unlocked='1'] .hand-air-cursor__tag,
+.hand-air-cursor[data-edge-zone='BOTTOM'][data-edge-unlocked='1'] .hand-air-cursor__tag,
+.hand-air-cursor[data-recenter-dwell='1'] .hand-air-cursor__tag {
+  border-color: var(--accent-ok);
+  color: var(--accent-ok);
 }
 
 @media (max-width: 820px) {

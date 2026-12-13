@@ -243,7 +243,7 @@ const SENSITIVE_KEY_PATTERN =
   /(api[-_]?key|x-goog-api-key|(?:local|custom|provider)[-_]?key|auth(?:orization|[-_]?header|[-_]?token)?|bearer|secret|password|credential|cookie|private[-_]?key|(?:^|[-_])token$|(?:access|refresh|id|session|user|api|client)[-_]?tokens?$)/i;
 
 const BIOMETRIC_MEDIA_KEY_PATTERN =
-  /(?:hand[-_]?|world[-_]?)?landmarks?|(?:hand[-_]?)?skeletons?|wireframe[-_]?(?:hands?|points?|coords?)|(?:hand|air|primary|secondary)[-_]?cursor|cursor[-_]?(?:pos|coords?|norm|points?)|camera[-_]?frame|raw[-_]?frame|video[-_]?stream|image[-_]?bitmap|biometric/i;
+  /(?:hand[-_]?|world[-_]?)?landmarks?|(?:hand[-_]?)?skeletons?|wireframe[-_]?(?:hands?|points?|coords?)|(?:hand|air|primary|secondary)[-_]?cursor|cursor[-_]?(?:pos|coords?|norm|points?)|(?:hand[-_]?|air[-_]?)?tether[-_]?(?:coords?|points?|anchor|pos|line)?|palm[-_]?(?:center|coords?|pos|scale)|handedness|camera[-_]?frame|raw[-_]?frame|video[-_]?stream|image[-_]?bitmap|biometric/i;
 
 export function isSensitiveFieldKey(key: string): boolean {
   const normalized = key.trim().toLowerCase();

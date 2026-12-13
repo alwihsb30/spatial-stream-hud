@@ -105,6 +105,20 @@ export class HandControlController {
     this.emitStatus();
   }
 
+  public resetGestureState(): void {
+    if (this.worker) {
+      try {
+        this.worker.postMessage({ type: 'RESET' } satisfies HandWorkerInMessage);
+      } catch {
+        // ignore
+      }
+    }
+    this.activeGesture = 'NONE';
+    this.dwellProgress = 0;
+    this.pointingZone = 'NONE';
+    this.emitStatus();
+  }
+
   public async toggle(): Promise<void> {
     if (this.enabled || this.status === 'INIT') {
       this.disable();
@@ -242,7 +256,7 @@ export class HandControlController {
         const frame = msg.frame;
         const telemetry = msg.telemetry;
         this.activeGesture = frame.activeGesture;
-        this.dwellProgress = frame.fistDwellProgress;
+        this.dwellProgress = Math.max(frame.fistDwellProgress, frame.recenterDwellProgress ?? 0);
         this.pointingZone = frame.pointingZone;
         this.handsDetected = telemetry.handsDetected;
         if (this.enabled) {

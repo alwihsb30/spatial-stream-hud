@@ -1,5 +1,8 @@
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 import {
+  HAND_LANDMARKER_CONFIDENCE,
+  type HandednessInfo,
+  type HandFrameMetadata,
   HandGestureEngine,
   type HandGestureFrame,
   type HandLandmarkPoint,
@@ -46,6 +49,15 @@ let initializing = false;
 let disposed = false;
 let lastVideoTimestampMs = -1;
 const gestureEngine = new HandGestureEngine();
+const handednessSlotPool: [HandednessInfo, HandednessInfo] = [
+  { label: '', score: 0 },
+  { label: '', score: 0 }
+];
+const handednessScratch: Array<HandednessInfo | null> = [null, null];
+const frameMetaScratch: HandFrameMetadata = {
+  worldLandmarks: undefined,
+  handedness: handednessScratch
+};
 
 function disposeLandmarker(): void {
   if (landmarker) {
@@ -90,9 +102,9 @@ async function initHandLandmarker(wasmBaseUrl?: string, modelAssetPath?: string)
       },
       runningMode: 'VIDEO',
       numHands: 2,
-      minHandDetectionConfidence: 0.55,
-      minHandPresenceConfidence: 0.55,
-      minTrackingConfidence: 0.5
+      minHandDetectionConfidence: HAND_LANDMARKER_CONFIDENCE.minHandDetectionConfidence,
+      minHandPresenceConfidence: HAND_LANDMARKER_CONFIDENCE.minHandPresenceConfidence,
+      minTrackingConfidence: HAND_LANDMARKER_CONFIDENCE.minTrackingConfidence
     });
 
     if (disposed) {
@@ -134,9 +146,24 @@ workerCtx.onmessage = (ev: MessageEvent<HandWorkerInMessage>) => {
         lastVideoTimestampMs = monoTs;
 
         const res = landmarker.detectForVideo(msg.bitmap, monoTs);
+        const rawHandedness = res.handedness ?? res.handednesses;
+        for (let i = 0; i < 2; i++) {
+          const cat = rawHandedness?.[i]?.[0];
+          if (cat && Number.isFinite(cat.score)) {
+            handednessSlotPool[i].label = cat.categoryName || cat.displayName || '';
+            handednessSlotPool[i].score = cat.score;
+            handednessScratch[i] = handednessSlotPool[i];
+          } else {
+            handednessScratch[i] = null;
+          }
+        }
+        frameMetaScratch.worldLandmarks = (res.worldLandmarks ?? undefined) as
+          | HandLandmarkPoint[][]
+          | undefined;
         const { telemetry, ...gestureFrame } = gestureEngine.processFrame(
           (res.landmarks ?? []) as HandLandmarkPoint[][],
-          monoTs
+          monoTs,
+          frameMetaScratch
         );
         const inferenceMs = Math.max(1, Math.round(performance.now() - t0));
         workerCtx.postMessage({ type: 'RESULT', frame: gestureFrame, telemetry, inferenceMs });
