@@ -54,6 +54,8 @@ export const HAND_LANDMARKER_CONFIDENCE = {
 export const HAND_ANATOMY_LIMITS = {
   minPalmScale: 0.042,
   maxPalmScale: 0.85,
+  lockedMinPalmScale: 0.028,
+  lockedMaxPalmScale: 0.94,
   minPalmTriangleAreaNorm: 0.045,
   minPalmTriangleEdgeRatio: 0.22,
   minKnuckleSpanRatio: 0.22,
@@ -61,14 +63,8 @@ export const HAND_ANATOMY_LIMITS = {
   maxWristLegAsymmetry: 2.4,
   minWorldPalmWidthM: 0.042,
   maxWorldPalmWidthM: 0.145,
-  lockedMinPalmTriangleAreaNorm: 0.014,
-  lockedMinPalmTriangleEdgeRatio: 0.1,
-  lockedMinKnuckleSpanRatio: 0.12,
-  lockedMaxWristLegAsymmetry: 3.4,
-  lockedMinWorldPalmWidthM: 0.018,
-  lockedMaxWorldPalmWidthM: 0.26,
   handednessEntryMin: 0.65,
-  handednessLockedPrimaryMin: 0.5,
+  handednessLockedPrimaryMin: 0.25,
   handednessSecondaryMin: 0.65,
   duplicateCenterDistScaleFactor: 0.65,
   duplicateCenterDistMin: 0.055,
@@ -78,12 +74,12 @@ export const HAND_ANATOMY_LIMITS = {
 } as const;
 
 export const HAND_GESTURE_THRESHOLDS = {
-  prePinchEnterRatio: 0.42,
-  prePinchExitRatio: 0.48,
-  prePinchMaxDurationMs: 650,
-  prePinchEscapePx: 48,
-  pinchEnterRatio: 0.32,
-  pinchExitRatio: 0.44,
+  prePinchEnterRatio: 0.46,
+  prePinchExitRatio: 0.54,
+  prePinchMaxDurationMs: 420,
+  prePinchEscapePx: 42,
+  pinchEnterRatio: 0.40,
+  pinchExitRatio: 0.50,
   pinchDeadzone: 0.002,
   pinchMaxStep: 0.18,
   spreadMinSpan: 0.08,
@@ -102,18 +98,19 @@ export const HAND_GESTURE_THRESHOLDS = {
   fistEntryDebounceMs: 25,
   fistDwellMs: 520,
   fistCooldownMs: 950,
-  fistReleaseGraceMs: 90,
-  fistOcclusionGraceMs: 160,
-  trackingDropoutGraceMs: 140,
-  fistDragStartTravelNorm: 0.02,
-  fistDeadzone: 0.0018,
-  fistMaxStep: 0.22,
+  fistOcclusionGraceMs: 45,
+  trackingDropoutGraceMs: 220,
+  fistDragStartTravelNorm: 0.018,
+  fistDeadzone: 0.0012,
+  fistMaxStep: 0.28,
   fistTtsDebounceMs: 25,
   postFistSwipeSuppressMs: 320,
-  openFiveRecenterDwellMs: 650,
-  openFiveRecenterCooldownMs: 1400,
-  openFiveMaxDriftNorm: 0.036,
   handLostResetMs: 180
+} as const;
+
+export const HAND_FIST_ORBIT_GAIN = {
+  yaw: 13.5,
+  pitch: 10.2
 } as const;
 
 export const HAND_SKELETON_CONNECTIONS: ReadonlyArray<readonly [number, number]> = [
@@ -156,21 +153,13 @@ export const HAND_CURSOR_ACTIVE_BOUNDS = {
 } as const;
 
 export const HAND_PINCH_INTERACTION_THRESHOLDS = {
-  dragDistancePx: 20,
-  tapMaxDurationMs: 450,
+  dragDistancePx: 36,
+  tapMaxDurationMs: 550,
   pinchDebounceMs: 25,
   postPinchSwipeSuppressMs: 260,
-  clickCooldownMs: 320,
-  handToggleGuardMs: 2000,
-  handToggleHoverDwellMs: 350,
+  clickCooldownMs: 240,
+  handToggleGuardMs: 1200,
   mouseTakeoverSuppressMs: 1200
-} as const;
-
-export const HAND_EDGE_DEAD_ZONE = {
-  topRatio: 0.10,
-  bottomRatio: 0.12,
-  dwellUnlockMs: 600,
-  maxDwellDriftPx: 34
 } as const;
 
 export const HAND_ORBIT_ERGONOMICS = {
@@ -259,12 +248,12 @@ export interface HandMetrics {
   palmCenterY: number;
   pinchRatio: number;
   curledCount: number;
+  extendedCount: number;
   nonIndexCurledCount: number;
   thumbTucked: boolean;
   isFistEntry: boolean;
   isFistHold: boolean;
   isFistAnatomyDominant: boolean;
-  isOpenFive: boolean;
   meanFourTipPalmNorm: number;
   meanNonIndexPalmNorm: number;
 }
@@ -289,8 +278,6 @@ export interface HandGestureFrame {
   twoHandPanDeltaX?: number;
   twoHandPanDeltaY?: number;
   twoHandTiltDelta?: number;
-  recenterDwellProgress?: number;
-  recenterTriggered?: boolean;
   telemetry?: HandTrackingTelemetry;
 }
 
@@ -1231,7 +1218,7 @@ export function mapHandCursorPoint(
 export function computePinchProximity(rawPinchDistRatio: number): number {
   if (!Number.isFinite(rawPinchDistRatio)) return 0;
   const openRatio = 1.05;
-  const closedRatio = 0.24;
+  const closedRatio = 0.34;
   return clamp((openRatio - rawPinchDistRatio) / (openRatio - closedRatio), 0, 1);
 }
 
@@ -1258,20 +1245,15 @@ export function normalizeHandSkeleton(
 export function canTriggerHandToggleClick(params: {
   nowMs: number;
   handEnabledAtMs: number;
-  hoverEnteredMs: number;
 }): boolean {
-  return (
-    params.nowMs - params.handEnabledAtMs >= HAND_PINCH_INTERACTION_THRESHOLDS.handToggleGuardMs &&
-    params.nowMs - params.hoverEnteredMs >= HAND_PINCH_INTERACTION_THRESHOLDS.handToggleHoverDwellMs
-  );
+  return params.nowMs - params.handEnabledAtMs >= HAND_PINCH_INTERACTION_THRESHOLDS.handToggleGuardMs;
 }
 
 /**
- * Lightweight 3-layer anatomy validator rejecting non-finite landmarks, tiny background
- * palms (< 0.042), degenerate `#0/#5/#17` palm triangles from face/collar ghosts,
- * implausible `worldLandmarks` palm widths, and low handedness scores.
- * Once a hand is locked (`opts.locked === true`), relaxes foreshortened palm triangle
- * and noisy `worldPalmWidthM` hard rejections to eliminate mid-motion dropout flicker.
+ * Lightweight anatomy validator rejecting non-finite landmarks, tiny background palms,
+ * degenerate `#0/#5/#17` palm triangles on entry, implausible entry `worldLandmarks` palm widths,
+ * and low handedness scores. Once locked (`opts.locked === true`), skips foreshortened palm
+ * triangle and noisy `worldPalmWidthM` rejections so visible hands never blink out.
  */
 export function validateHandAnatomy(
   landmarks: readonly HandLandmarkPoint[],
@@ -1306,58 +1288,49 @@ export function validateHandAnatomy(
   const wristToMiddle = dist2D(wrist.x, wrist.y, middleMcp.x, middleMcp.y);
   const knuckleSpan = dist2D(indexMcp.x, indexMcp.y, pinkyMcp.x, pinkyMcp.y);
   const rawPalmScale = Math.max(wristToMiddle, knuckleSpan * 1.15);
+  const locked = Boolean(opts?.locked);
+  const minPalm = locked ? HAND_ANATOMY_LIMITS.lockedMinPalmScale : HAND_ANATOMY_LIMITS.minPalmScale;
+  const maxPalm = locked ? HAND_ANATOMY_LIMITS.lockedMaxPalmScale : HAND_ANATOMY_LIMITS.maxPalmScale;
 
-  if (!Number.isFinite(rawPalmScale) || rawPalmScale < HAND_ANATOMY_LIMITS.minPalmScale) {
+  if (!Number.isFinite(rawPalmScale) || rawPalmScale < minPalm) {
     return { valid: false, rawPalmScale, worldPalmWidthM: null, reason: 'PALM_TOO_SMALL' };
   }
-  if (rawPalmScale > HAND_ANATOMY_LIMITS.maxPalmScale) {
+  if (rawPalmScale > maxPalm) {
     return { valid: false, rawPalmScale, worldPalmWidthM: null, reason: 'PALM_TOO_LARGE' };
   }
 
-  const locked = Boolean(opts?.locked);
-  const legIndex = dist2D(wrist.x, wrist.y, indexMcp.x, indexMcp.y);
-  const legPinky = dist2D(wrist.x, wrist.y, pinkyMcp.x, pinkyMcp.y);
-  const minEdge = Math.min(legIndex, legPinky, knuckleSpan);
-  const maxEdge = Math.max(legIndex, legPinky, knuckleSpan);
-  const triArea =
-    0.5 *
-    Math.abs(
-      (indexMcp.x - wrist.x) * (pinkyMcp.y - wrist.y) -
-        (pinkyMcp.x - wrist.x) * (indexMcp.y - wrist.y)
-    );
-  const areaNorm = triArea / (rawPalmScale * rawPalmScale);
-  const edgeRatio = maxEdge > 1e-6 ? minEdge / maxEdge : 0;
-  const knuckleRatio = knuckleSpan / rawPalmScale;
-  const minLeg = Math.min(legIndex, legPinky);
-  const maxLeg = Math.max(legIndex, legPinky);
-  const legAsymmetry = minLeg > 1e-6 ? maxLeg / minLeg : Infinity;
+  if (!locked) {
+    const legIndex = dist2D(wrist.x, wrist.y, indexMcp.x, indexMcp.y);
+    const legPinky = dist2D(wrist.x, wrist.y, pinkyMcp.x, pinkyMcp.y);
+    const minEdge = Math.min(legIndex, legPinky, knuckleSpan);
+    const maxEdge = Math.max(legIndex, legPinky, knuckleSpan);
+    const triArea =
+      0.5 *
+      Math.abs(
+        (indexMcp.x - wrist.x) * (pinkyMcp.y - wrist.y) -
+          (pinkyMcp.x - wrist.x) * (indexMcp.y - wrist.y)
+      );
+    const areaNorm = triArea / (rawPalmScale * rawPalmScale);
+    const edgeRatio = maxEdge > 1e-6 ? minEdge / maxEdge : 0;
+    const knuckleRatio = knuckleSpan / rawPalmScale;
+    const minLeg = Math.min(legIndex, legPinky);
+    const maxLeg = Math.max(legIndex, legPinky);
+    const legAsymmetry = minLeg > 1e-6 ? maxLeg / minLeg : Infinity;
 
-  const minAreaNorm = locked
-    ? HAND_ANATOMY_LIMITS.lockedMinPalmTriangleAreaNorm
-    : HAND_ANATOMY_LIMITS.minPalmTriangleAreaNorm;
-  const minEdgeRatio = locked
-    ? HAND_ANATOMY_LIMITS.lockedMinPalmTriangleEdgeRatio
-    : HAND_ANATOMY_LIMITS.minPalmTriangleEdgeRatio;
-  const minKnuckleRatio = locked
-    ? HAND_ANATOMY_LIMITS.lockedMinKnuckleSpanRatio
-    : HAND_ANATOMY_LIMITS.minKnuckleSpanRatio;
-  const maxLegAsym = locked
-    ? HAND_ANATOMY_LIMITS.lockedMaxWristLegAsymmetry
-    : HAND_ANATOMY_LIMITS.maxWristLegAsymmetry;
-
-  if (
-    areaNorm < minAreaNorm ||
-    edgeRatio < minEdgeRatio ||
-    knuckleRatio < minKnuckleRatio ||
-    knuckleRatio > HAND_ANATOMY_LIMITS.maxKnuckleSpanRatio ||
-    legAsymmetry > maxLegAsym
-  ) {
-    return {
-      valid: false,
-      rawPalmScale,
-      worldPalmWidthM: null,
-      reason: 'DEGENERATE_PALM_TRIANGLE'
-    };
+    if (
+      areaNorm < HAND_ANATOMY_LIMITS.minPalmTriangleAreaNorm ||
+      edgeRatio < HAND_ANATOMY_LIMITS.minPalmTriangleEdgeRatio ||
+      knuckleRatio < HAND_ANATOMY_LIMITS.minKnuckleSpanRatio ||
+      knuckleRatio > HAND_ANATOMY_LIMITS.maxKnuckleSpanRatio ||
+      legAsymmetry > HAND_ANATOMY_LIMITS.maxWristLegAsymmetry
+    ) {
+      return {
+        valid: false,
+        rawPalmScale,
+        worldPalmWidthM: null,
+        reason: 'DEGENERATE_PALM_TRIANGLE'
+      };
+    }
   }
 
   let worldPalmWidthM: number | null = null;
@@ -1387,16 +1360,11 @@ export function validateHandAnatomy(
       }
     }
     worldPalmWidthM = dist3D(opts.worldLandmarks[5], opts.worldLandmarks[17]);
-    const minWorldW = locked
-      ? HAND_ANATOMY_LIMITS.lockedMinWorldPalmWidthM
-      : HAND_ANATOMY_LIMITS.minWorldPalmWidthM;
-    const maxWorldW = locked
-      ? HAND_ANATOMY_LIMITS.lockedMaxWorldPalmWidthM
-      : HAND_ANATOMY_LIMITS.maxWorldPalmWidthM;
     if (
-      !Number.isFinite(worldPalmWidthM) ||
-      worldPalmWidthM < minWorldW ||
-      worldPalmWidthM > maxWorldW
+      !locked &&
+      (!Number.isFinite(worldPalmWidthM) ||
+        worldPalmWidthM < HAND_ANATOMY_LIMITS.minWorldPalmWidthM ||
+        worldPalmWidthM > HAND_ANATOMY_LIMITS.maxWorldPalmWidthM)
     ) {
       return {
         valid: false,
@@ -1495,16 +1463,21 @@ export function computeHandMetrics(
   const thumbTip = landmarks[4];
   const indexMcp = landmarks[5];
   const indexTip = landmarks[8];
+  const middleMcp = landmarks[9];
   const middlePip = landmarks[10];
+  const pinkyMcp = landmarks[17];
 
   const palmScale = anatomy.rawPalmScale;
-  // Unmirrored Rigid Palm Anchor used for internal landmark distances; mirrored output used for spatial cursor/gestures
+  // Unmirrored Rigid Palm Anchor used for cursor/spatial coordinates; anatomical palm pad center for curl checks
   const rawAnchor = computeRigidPalmAnchor(landmarks, { mirrorX: false });
   const palmAnchorX = opts?.mirrorX ? 1 - rawAnchor.x : rawAnchor.x;
   const palmAnchorY = rawAnchor.y;
+  const palmPadX = 0.4 * wrist.x + 0.2 * indexMcp.x + 0.2 * middleMcp.x + 0.2 * pinkyMcp.x;
+  const palmPadY = 0.4 * wrist.y + 0.2 * indexMcp.y + 0.2 * middleMcp.y + 0.2 * pinkyMcp.y;
   const pinchRatio = dist2D(thumbTip.x, thumbTip.y, indexTip.x, indexTip.y) / palmScale;
 
   let curledCount = 0;
+  let extendedCount = 0;
   let nonIndexCurledCount = 0;
   let fourTipPalmSum = 0;
   let nonIndexPalmSum = 0;
@@ -1515,43 +1488,30 @@ export function computeHandMetrics(
     const pip = landmarks[pipIdx];
     const mcp = landmarks[mcpIdx];
 
-    const tipToPalmNorm = dist2D(tip.x, tip.y, rawAnchor.x, rawAnchor.y) / palmScale;
-    const tipToMcpNorm = dist2D(tip.x, tip.y, mcp.x, mcp.y) / palmScale;
+    const tipToPalmNorm = dist2D(tip.x, tip.y, palmPadX, palmPadY) / palmScale;
+    const pipToPalmNorm = dist2D(pip.x, pip.y, palmPadX, palmPadY) / palmScale;
+    const mcpToPalmNorm = dist2D(mcp.x, mcp.y, palmPadX, palmPadY) / palmScale;
     fourTipPalmSum += tipToPalmNorm;
     if (i > 0) nonIndexPalmSum += tipToPalmNorm;
 
-    const has3D =
-      tip.z !== undefined &&
-      pip.z !== undefined &&
-      mcp.z !== undefined &&
-      wrist.z !== undefined;
-    const tipToWrist = has3D ? dist3D(tip, wrist) : dist2D(tip.x, tip.y, wrist.x, wrist.y);
-    const pipToWrist = has3D ? dist3D(pip, wrist) : dist2D(pip.x, pip.y, wrist.x, wrist.y);
-
-    let cosBend = 1;
-    if (has3D) {
-      const vx1 = pip.x - mcp.x;
-      const vy1 = pip.y - mcp.y;
-      const vz1 = (pip.z ?? 0) - (mcp.z ?? 0);
-      const vx2 = tip.x - pip.x;
-      const vy2 = tip.y - pip.y;
-      const vz2 = (tip.z ?? 0) - (pip.z ?? 0);
-      const len1 = Math.hypot(vx1, vy1, vz1);
-      const len2 = Math.hypot(vx2, vy2, vz2);
-      if (len1 > 1e-5 && len2 > 1e-5) {
-        cosBend = (vx1 * vx2 + vy1 * vy2 + vz1 * vz2) / (len1 * len2);
-      }
-    }
+    const tipToWrist = dist2D(tip.x, tip.y, wrist.x, wrist.y);
+    const pipToWrist = dist2D(pip.x, pip.y, wrist.x, wrist.y);
+    const jointPalmRef = Math.max(pipToPalmNorm, mcpToPalmNorm);
 
     const curled =
-      tipToPalmNorm <= 0.7 ||
-      tipToMcpNorm < 0.56 ||
-      tipToWrist < pipToWrist * 1.06 ||
-      (has3D && cosBend < 0.2 && tipToPalmNorm <= 0.92);
+      tipToPalmNorm <= 0.65 &&
+      tipToPalmNorm < jointPalmRef * 0.94 &&
+      tipToWrist < pipToWrist * 0.96;
+    const extended =
+      tipToWrist > pipToWrist * 1.06 &&
+      tipToPalmNorm > pipToPalmNorm * 1.08;
 
     if (curled) {
       curledCount++;
       if (i > 0) nonIndexCurledCount++;
+    }
+    if (extended) {
+      extendedCount++;
     }
   }
 
@@ -1560,25 +1520,13 @@ export function computeHandMetrics(
 
   const thumbToIndexMcp = dist2D(thumbTip.x, thumbTip.y, indexMcp.x, indexMcp.y) / palmScale;
   const thumbToMiddlePip = dist2D(thumbTip.x, thumbTip.y, middlePip.x, middlePip.y) / palmScale;
-  const thumbToPalmNorm = dist2D(thumbTip.x, thumbTip.y, rawAnchor.x, rawAnchor.y) / palmScale;
+  const thumbToPalmNorm = dist2D(thumbTip.x, thumbTip.y, palmPadX, palmPadY) / palmScale;
   const thumbTucked =
     thumbToIndexMcp < 0.78 || thumbToMiddlePip < 0.84 || thumbToPalmNorm < 0.78;
 
-  const isFistAnatomyDominant =
-    nonIndexCurledCount >= 3 || (nonIndexCurledCount >= 2 && meanNonIndexPalmNorm <= 0.78);
-
-  const isFistEntry =
-    (curledCount === 4 && thumbTucked) || (curledCount === 4 && meanFourTipPalmNorm <= 0.62);
-  const isFistHold =
-    (curledCount >= 3 && (thumbTucked || meanFourTipPalmNorm <= 0.76)) ||
-    (nonIndexCurledCount >= 3 && meanFourTipPalmNorm <= 0.84);
-
-  const isOpenFive =
-    curledCount === 0 &&
-    nonIndexCurledCount === 0 &&
-    pinchRatio >= 0.65 &&
-    thumbToPalmNorm >= 0.72 &&
-    meanFourTipPalmNorm >= 1.0;
+  const isFistAnatomyDominant = nonIndexCurledCount === 3 && meanNonIndexPalmNorm <= 0.65;
+  const isFistEntry = curledCount === 4 && extendedCount === 0 && meanFourTipPalmNorm <= 0.58;
+  const isFistHold = curledCount === 4 && extendedCount === 0 && meanFourTipPalmNorm <= 0.64;
 
   return {
     palmScale,
@@ -1588,12 +1536,12 @@ export function computeHandMetrics(
     palmCenterY: palmAnchorY,
     pinchRatio,
     curledCount,
+    extendedCount,
     nonIndexCurledCount,
     thumbTucked,
     isFistEntry,
     isFistHold,
     isFistAnatomyDominant,
-    isOpenFive,
     meanFourTipPalmNorm,
     meanNonIndexPalmNorm
   };
@@ -1626,13 +1574,11 @@ interface ConfirmedPrimarySnapshot {
 
 /**
  * Pure deterministic state machine converting raw MediaPipe hand landmarks into strictly
- * prioritized spatial channels (`Two-Hand Explore > Fist Spin/Grab > Pinch Tap/Drag > Hover/Recenter/Swipe`)
+ * prioritized spatial channels (`Two-Hand Explore > Fist Globe Spin > Pinch Click/Scroll > Hover/Swipe`)
  * anchored strictly to the Rigid Palm Anchor (`0.25*#0 + 0.30*#5 + 0.30*#9 + 0.15*#17`) with
- * horizontal mirroring, Sub-Box remapping, 3-layer anatomy validation (relaxed once locked),
- * fast 2-frame entry confirmation, 140ms tracking dropout grace, 25ms Fist entry debounce,
- * 160ms Fist occlusion grace, symmetric Log-Z spread, and ±π-wrapped two-palm angle.
- * Emits unfiltered Sub-Box cursor coordinates so the sensor-rate One-Euro filter + 60 FPS display
- * follower run cleanly on the main thread.
+ * horizontal mirroring, Sub-Box remapping, entry anatomy checks (relaxed once locked),
+ * fast 2-frame entry confirmation, 220ms tracking dropout grace, 25ms Fist entry debounce,
+ * immediate open-finger Fist release, symmetric Log-Z spread, and ±π-wrapped two-palm angle.
  */
 export class HandGestureEngine {
   private readonly entryConfirmFrames: number;
@@ -1662,13 +1608,6 @@ export class HandGestureEngine {
   private fistCooldownUntilMs = -Infinity;
   private fistStartAnchor: { x: number; y: number } | null = null;
   private prevFistAnchor: { x: number; y: number } | null = null;
-  private fistGraceUntilMs = -Infinity;
-  private fistGraceAnchor: { x: number; y: number } | null = null;
-
-  private openFiveAnchor: { x: number; y: number } | null = null;
-  private openFiveDwellMs = 0;
-  private openFiveLatched = false;
-  private recenterCooldownUntilMs = -Infinity;
 
   private lastFrameMs = -Infinity;
   private handLostSinceMs: number | null = null;
@@ -1714,8 +1653,6 @@ export class HandGestureEngine {
     this.swipeCooldownUntilMs = -Infinity;
     this.clearFistState(true);
     this.fistCooldownUntilMs = -Infinity;
-    this.clearOpenFive(true);
-    this.recenterCooldownUntilMs = -Infinity;
     this.lastFrameMs = -Infinity;
     this.handLostSinceMs = null;
     this.primaryMissingSinceMs = null;
@@ -1755,18 +1692,8 @@ export class HandGestureEngine {
     this.fistStationaryMs = 0;
     this.fistStartAnchor = null;
     this.prevFistAnchor = null;
-    this.fistGraceUntilMs = -Infinity;
-    this.fistGraceAnchor = null;
     if (resetLatch) {
       this.fistLatched = false;
-    }
-  }
-
-  private clearOpenFive(resetLatch = true): void {
-    this.openFiveAnchor = null;
-    this.openFiveDwellMs = 0;
-    if (resetLatch) {
-      this.openFiveLatched = false;
     }
   }
 
@@ -1843,7 +1770,7 @@ export class HandGestureEngine {
       return false;
     }
     const anchor = computeRigidPalmAnchor(lm, { mirrorX: this.mirrorX });
-    const radius = HAND_ANATOMY_LIMITS.entryMaxMoveRadius * 1.5;
+    const radius = HAND_ANATOMY_LIMITS.entryMaxMoveRadius * 2.75;
     if (
       this.primarySlot.confirmed &&
       this.primarySlot.hasAnchor &&
@@ -1879,7 +1806,7 @@ export class HandGestureEngine {
         mirrorX: this.mirrorX,
         locked: false
       });
-      if (!metrics && this.isNearConfirmedSlot(lm)) {
+      if (!metrics && ((this.primarySlot.confirmed && hands.length === 1) || this.isNearConfirmedSlot(lm))) {
         metrics = computeHandMetrics(lm, {
           worldLandmarks: worldLm,
           handedness,
@@ -1905,7 +1832,10 @@ export class HandGestureEngine {
     }
   }
 
-  private makePrimaryGraceFrame(safeNow: number): HandGestureFrameWithTelemetry {
+  private makePrimaryGraceFrame(
+    safeNow: number,
+    fistReleased = false
+  ): HandGestureFrameWithTelemetry {
     const held = this.lastConfirmedPrimary;
     const isFist = this.fistActive;
     const isPinch = !isFist && this.pinchActive;
@@ -1930,14 +1860,12 @@ export class HandGestureEngine {
       fistDragging: isFist ? this.fistDragging : false,
       fistDragDeltaX: 0,
       fistDragDeltaY: 0,
-      fistReleased: false,
+      fistReleased,
       fistStationaryMs: isFist ? Math.round(this.fistStationaryMs) : 0,
       fistOcclusionGracing: isFist,
       twoHandPanDeltaX: 0,
       twoHandPanDeltaY: 0,
       twoHandTiltDelta: 0,
-      recenterDwellProgress: 0,
-      recenterTriggered: false,
       telemetry: {
         handsDetected: 1,
         primaryCursor: held ? { x: held.cursor.x, y: held.cursor.y } : null,
@@ -1979,8 +1907,6 @@ export class HandGestureEngine {
       twoHandPanDeltaX: 0,
       twoHandPanDeltaY: 0,
       twoHandTiltDelta: 0,
-      recenterDwellProgress: 0,
-      recenterTriggered: false,
       telemetry: {
         handsDetected: 0,
         primaryCursor: null,
@@ -2037,30 +1963,29 @@ export class HandGestureEngine {
       this.rejectedCount += handednessRejected;
     }
 
-    // 140ms tracking dropout grace (160ms for active Fist drag): never wipe confirmed slot,
-    // hide cursor, or cancel active gestures on a 1-2 frame transient landmark miss.
+    // 220ms tracking dropout grace (45ms Fist occlusion limit): never hide cursor on brief misses,
+    // while dropping Fist promptly if occluded.
     if (!primaryCand) {
       if (this.primarySlot.confirmed) {
         if (this.primaryMissingSinceMs === null) {
           this.primaryMissingSinceMs = safeNow;
         }
         const missingMs = Math.max(0, safeNow - this.primaryMissingSinceMs);
-        const maxGraceMs =
-          this.fistActive && this.fistDragging
-            ? HAND_GESTURE_THRESHOLDS.fistOcclusionGraceMs
-            : HAND_GESTURE_THRESHOLDS.trackingDropoutGraceMs;
 
-        if (missingMs <= maxGraceMs) {
+        if (missingMs <= HAND_GESTURE_THRESHOLDS.trackingDropoutGraceMs) {
           this.primaryInGrace = true;
           this.clearSpread();
           this.swipeHistory = [];
-          if (this.fistActive && this.fistGraceUntilMs < 0) {
-            this.fistGraceUntilMs = safeNow + maxGraceMs;
-            if (this.prevFistAnchor) {
-              this.fistGraceAnchor = { x: this.prevFistAnchor.x, y: this.prevFistAnchor.y };
-            }
+          let fistReleased = false;
+          if (this.fistActive && missingMs > HAND_GESTURE_THRESHOLDS.fistOcclusionGraceMs) {
+            this.clearFistState(true);
+            this.swipeCooldownUntilMs = Math.max(
+              this.swipeCooldownUntilMs,
+              safeNow + HAND_GESTURE_THRESHOLDS.postFistSwipeSuppressMs
+            );
+            fistReleased = true;
           }
-          return this.makePrimaryGraceFrame(safeNow);
+          return this.makePrimaryGraceFrame(safeNow, fistReleased);
         }
 
         // Grace window expired -> cleanly wipe confirmed tracking & gestures
@@ -2076,7 +2001,6 @@ export class HandGestureEngine {
         this.lastConfirmedSecondarySkeleton = null;
         this.clearPinch(safeNow);
         this.clearSpread();
-        this.clearOpenFive(true);
         this.swipeHistory = [];
         this.clearFistState(true);
         this.handLostSinceMs = safeNow;
@@ -2097,7 +2021,6 @@ export class HandGestureEngine {
       this.lastConfirmedPrimary = null;
       this.clearPinch(safeNow);
       this.clearSpread();
-      this.clearOpenFive(true);
       this.swipeHistory = [];
       if (this.handLostSinceMs === null) {
         this.handLostSinceMs = safeNow;
@@ -2109,27 +2032,10 @@ export class HandGestureEngine {
     this.primaryMissingSinceMs = null;
     this.primaryInGrace = false;
 
-    // Allow 160ms drag-occlusion recovery if primary fist returns within entry radius
-    const withinDragGrace =
-      this.fistActive &&
-      this.fistDragging &&
-      this.fistGraceAnchor !== null &&
-      safeNow <= this.fistGraceUntilMs;
-    const canGraceConfirmPrimary =
-      resumedPrimaryFromGrace ||
-      (withinDragGrace &&
-        primaryCand.metrics.isFistHold &&
-        dist2D(
-          primaryCand.metrics.palmAnchorX,
-          primaryCand.metrics.palmAnchorY,
-          this.fistGraceAnchor!.x,
-          this.fistGraceAnchor!.y
-        ) <= HAND_ANATOMY_LIMITS.entryMaxMoveRadius);
-
     const primaryConfirmed = this.advanceSlot(
       this.primarySlot,
       primaryCand,
-      canGraceConfirmPrimary
+      resumedPrimaryFromGrace
     );
 
     // Match secondary candidate in parallel so 2-hand entry confirms cleanly
@@ -2216,7 +2122,6 @@ export class HandGestureEngine {
     if (!primaryConfirmed) {
       this.clearPinch(safeNow);
       this.clearSpread();
-      this.clearOpenFive(true);
       this.swipeHistory = [];
       return this.makeEmptyFrame(safeNow);
     }
@@ -2328,8 +2233,6 @@ export class HandGestureEngine {
         twoHandPanDeltaX: 0,
         twoHandPanDeltaY: 0,
         twoHandTiltDelta: 0,
-        recenterDwellProgress: 0,
-        recenterTriggered: false,
         telemetry
       };
     }
@@ -2351,7 +2254,6 @@ export class HandGestureEngine {
         const wasFistActive = this.fistActive;
         this.clearPinch(safeNow);
         this.clearFistState(true);
-        this.clearOpenFive(true);
         this.swipeHistory = [];
 
         const midX = (primary.palmAnchorX + secondary.palmAnchorX) * 0.5;
@@ -2424,8 +2326,6 @@ export class HandGestureEngine {
           twoHandPanDeltaX,
           twoHandPanDeltaY,
           twoHandTiltDelta,
-          recenterDwellProgress: 0,
-          recenterTriggered: false,
           telemetry
         };
       }
@@ -2433,41 +2333,23 @@ export class HandGestureEngine {
 
     this.clearSpread();
 
-    // Priority 2: Dorsal-Safe Fist (25ms Entry Debounce, 160ms Occlusion Grace, Direct 1:1 Globe Orbit, Pull/Dismiss, TTS Barge-In)
-    let fistDirectMatched = false;
+    // Priority 2: Strict 4-Finger Curled Fist (25ms Entry Debounce, Instant Open-Finger Release)
+    let fistMatched = false;
     if (this.fistActive) {
-      fistDirectMatched = primary.isFistHold;
+      fistMatched = primary.isFistHold;
     } else if (primary.isFistEntry || (this.fistPendingSinceMs >= 0 && primary.isFistHold)) {
       if (this.fistPendingSinceMs < 0) {
         this.fistPendingSinceMs = safeNow;
       }
       if (safeNow - this.fistPendingSinceMs >= HAND_GESTURE_THRESHOLDS.fistEntryDebounceMs) {
-        fistDirectMatched = true;
+        fistMatched = true;
       }
     } else {
       this.fistPendingSinceMs = -Infinity;
     }
 
-    let fistOcclusionGracing = false;
-    let fistMatched = fistDirectMatched;
-
-    if (fistDirectMatched) {
-      this.fistGraceUntilMs = -Infinity;
-      this.fistGraceAnchor = null;
-    } else if (this.fistActive) {
-      if (this.fistGraceUntilMs < 0) {
-        this.fistGraceUntilMs = safeNow + HAND_GESTURE_THRESHOLDS.fistOcclusionGraceMs;
-        this.fistGraceAnchor = { x: primary.palmAnchorX, y: primary.palmAnchorY };
-      }
-      if (safeNow <= this.fistGraceUntilMs) {
-        fistMatched = true;
-        fistOcclusionGracing = true;
-      }
-    }
-
     if (fistMatched) {
       this.clearPinch(safeNow);
-      this.clearOpenFive(true);
       this.swipeHistory = [];
       telemetry.pinchRatio = 0;
       telemetry.rawPinchRatio = 1.2;
@@ -2483,10 +2365,10 @@ export class HandGestureEngine {
         this.fistStationaryMs = 0;
         this.fistStartAnchor = { x: primary.palmAnchorX, y: primary.palmAnchorY };
         this.prevFistAnchor = { x: primary.palmAnchorX, y: primary.palmAnchorY };
-      } else if (canGraceConfirmPrimary) {
-        // Recovering from brief occlusion: re-anchor cleanly with zero jump delta
+      } else if (resumedPrimaryFromGrace) {
+        // Recovering from brief dropout: re-anchor cleanly with zero jump delta
         this.prevFistAnchor = { x: primary.palmAnchorX, y: primary.palmAnchorY };
-      } else if (!fistOcclusionGracing) {
+      } else {
         if (this.prevFistAnchor) {
           fistDragDeltaX = applyDeadzoneAndClamp(
             primary.palmAnchorX - this.prevFistAnchor.x,
@@ -2518,9 +2400,6 @@ export class HandGestureEngine {
             this.fistDwellMs += clampedDtMs;
           }
         }
-      } else {
-        // Occlusion gracing: preserve grab without injecting positional jump
-        this.prevFistAnchor = { x: primary.palmAnchorX, y: primary.palmAnchorY };
       }
 
       let fistTriggered = false;
@@ -2559,12 +2438,10 @@ export class HandGestureEngine {
         fistDragDeltaY,
         fistReleased: false,
         fistStationaryMs: Math.round(this.fistStationaryMs),
-        fistOcclusionGracing,
+        fistOcclusionGracing: false,
         twoHandPanDeltaX: 0,
         twoHandPanDeltaY: 0,
         twoHandTiltDelta: 0,
-        recenterDwellProgress: 0,
-        recenterTriggered: false,
         telemetry
       };
     }
@@ -2579,18 +2456,15 @@ export class HandGestureEngine {
       this.clearFistState(true);
     }
 
-    // Priority 3: Pinch Precision (Strictly hard-blocked when fist anatomy is dominant; anchored to Rigid Palm Anchor)
+    // Priority 3: Pinch Precision (Blocked ONLY when all 3 other fingers are curled into a tight fist)
     const canEnterPinch =
       !primary.isFistAnatomyDominant &&
-      primary.pinchRatio < HAND_GESTURE_THRESHOLDS.pinchEnterRatio &&
-      primary.nonIndexCurledCount <= 1;
+      primary.pinchRatio < HAND_GESTURE_THRESHOLDS.pinchEnterRatio;
     const canHoldPinch =
       !primary.isFistAnatomyDominant &&
-      primary.pinchRatio <= HAND_GESTURE_THRESHOLDS.pinchExitRatio &&
-      primary.nonIndexCurledCount <= 2;
+      primary.pinchRatio <= HAND_GESTURE_THRESHOLDS.pinchExitRatio;
 
     if (this.pinchActive ? canHoldPinch : canEnterPinch) {
-      this.clearOpenFive(true);
       this.swipeHistory = [];
       let pinchDeltaX = 0;
       let pinchDeltaY = 0;
@@ -2632,8 +2506,6 @@ export class HandGestureEngine {
         twoHandPanDeltaX: 0,
         twoHandPanDeltaY: 0,
         twoHandTiltDelta: 0,
-        recenterDwellProgress: 0,
-        recenterTriggered: false,
         telemetry
       };
     }
@@ -2647,53 +2519,7 @@ export class HandGestureEngine {
       this.prevPinchAnchor = null;
     }
 
-    // Priority 4A: Steady Open-5 Palm Hold (~650ms) -> Quick Stage Recenter
-    let recenterDwellProgress = 0;
-    let recenterTriggered = false;
-    if (primary.isOpenFive) {
-      if (!this.openFiveAnchor) {
-        this.openFiveAnchor = { x: primary.palmCenterX, y: primary.palmCenterY };
-        this.openFiveDwellMs = 0;
-      } else {
-        const drift = dist2D(
-          primary.palmCenterX,
-          primary.palmCenterY,
-          this.openFiveAnchor.x,
-          this.openFiveAnchor.y
-        );
-        if (drift > HAND_GESTURE_THRESHOLDS.openFiveMaxDriftNorm) {
-          this.openFiveAnchor = { x: primary.palmCenterX, y: primary.palmCenterY };
-          this.openFiveDwellMs = 0;
-          this.openFiveLatched = false;
-        } else if (!this.openFiveLatched && safeNow >= this.recenterCooldownUntilMs) {
-          this.openFiveDwellMs += clampedDtMs;
-        }
-      }
-
-      if (
-        !this.openFiveLatched &&
-        safeNow >= this.recenterCooldownUntilMs &&
-        this.openFiveDwellMs >= HAND_GESTURE_THRESHOLDS.openFiveRecenterDwellMs
-      ) {
-        recenterTriggered = true;
-        this.openFiveLatched = true;
-        this.openFiveDwellMs = 0;
-        this.recenterCooldownUntilMs = safeNow + HAND_GESTURE_THRESHOLDS.openFiveRecenterCooldownMs;
-        recenterDwellProgress = 1;
-      } else if (this.openFiveLatched) {
-        recenterDwellProgress = 1;
-      } else if (safeNow >= this.recenterCooldownUntilMs) {
-        recenterDwellProgress = clamp(
-          this.openFiveDwellMs / HAND_GESTURE_THRESHOLDS.openFiveRecenterDwellMs,
-          0,
-          1
-        );
-      }
-    } else {
-      this.clearOpenFive(true);
-    }
-
-    // Priority 4B: Single-Hand SWIPE (decisive horizontal velocity burst + cooldown)
+    // Priority 4: Single-Hand SWIPE (decisive horizontal velocity burst + cooldown)
     if (safeNow < this.swipeCooldownUntilMs) {
       this.swipeHistory = [];
       return {
@@ -2716,8 +2542,6 @@ export class HandGestureEngine {
         twoHandPanDeltaX: 0,
         twoHandPanDeltaY: 0,
         twoHandTiltDelta: 0,
-        recenterDwellProgress: Number(recenterDwellProgress.toFixed(3)),
-        recenterTriggered,
         telemetry
       };
     }
@@ -2774,8 +2598,6 @@ export class HandGestureEngine {
         twoHandPanDeltaX: 0,
         twoHandPanDeltaY: 0,
         twoHandTiltDelta: 0,
-        recenterDwellProgress: 0,
-        recenterTriggered: false,
         telemetry
       };
     }
@@ -2800,8 +2622,6 @@ export class HandGestureEngine {
       twoHandPanDeltaX: 0,
       twoHandPanDeltaY: 0,
       twoHandTiltDelta: 0,
-      recenterDwellProgress: Number(recenterDwellProgress.toFixed(3)),
-      recenterTriggered,
       telemetry
     };
   }
@@ -2854,11 +2674,11 @@ export interface HandCursorStabilizerOutput {
  * 1. `SensorDisplayFollower2D` — runs `OneEuroFilter2D` strictly ONCE per fresh worker packet
  *    using true inter-packet `sensorDtSec`, then advances a critically damped 60 FPS display
  *    follower (with bounded short-horizon lead and smooth magnetism blend).
- * 2. Target-Only Pre-Pinch Cursor Freeze (`overClickableTarget && rawPinchRatio < 0.42`,
- *    auto-releasing on finger open `>= 0.48`, safety timeout `650ms`, or palm escape `48px`).
- * 3. Active Pinch Anti-Drift Lock (`rawPinchRatio < 0.32`, stays 100% locked at target
- *    until Rigid Palm Anchor deliberately moves beyond `20 px` drag deadzone, or fires
- *    a crisp zero-drift Pinch-Tap on release `> 0.44`).
+ * 2. Minimal Target-Only Pre-Pinch Cursor Freeze (`overClickableTarget && rawPinchRatio < 0.46`,
+ *    auto-releasing on finger open `>= 0.54`, safety timeout `420ms`, or palm escape `42px`).
+ * 3. Active Pinch Anti-Drift Lock (`rawPinchRatio < 0.40`, stays locked at target
+ *    until Rigid Palm Anchor moves beyond `36 px` drag deadzone, or fires
+ *    a crisp zero-drift Pinch-Tap on release `> 0.50`).
  */
 export class HandCursorStabilizer {
   private readonly follower: SensorDisplayFollower2D;
@@ -3124,22 +2944,16 @@ export class HandCursorStabilizer {
       if (!isPinchActive) {
         const holdX = this.lockedX;
         const holdY = this.lockedY;
-        if (overTarget && rawPinch < HAND_GESTURE_THRESHOLDS.prePinchExitRatio) {
-          this.prePinchEnteredMs = curNowMs;
-          this.prePinchStartPalmX = sensorPalmX;
-          this.prePinchStartPalmY = sensorPalmY;
-          this.freezeState = 'PRE_PINCH_FROZEN';
-        } else {
-          this.follower.snapDisplayTo(holdX, holdY);
-          this.freezeState = 'FREE';
-        }
+        this.freezeState = 'FREE';
+        this.awaitingOpenRelease = rawPinch < HAND_GESTURE_THRESHOLDS.prePinchExitRatio;
+        this.follower.snapDisplayTo(holdX, holdY);
         return this.buildOutput({
           renderX: holdX,
           renderY: holdY,
           livePalmX,
           livePalmY,
-          freezeState: this.freezeState,
-          prePinchRingActive: this.freezeState !== 'FREE',
+          freezeState: 'FREE',
+          prePinchRingActive: false,
           palmTravelPx
         });
       }
@@ -3214,9 +3028,9 @@ export interface PinchInteractionInput {
   palmY?: number;
   hoveredTargetKey: string | null;
   canStartDrag: boolean;
+  canClickEmptyCanvas?: boolean;
   mouseActive: boolean;
   viewLocked: boolean;
-  edgeBlocked?: boolean;
 }
 
 export interface PinchInteractionOutput {
@@ -3235,8 +3049,8 @@ export interface PinchInteractionOutput {
 }
 
 /**
- * Arbitrates crisp zero-drift Pinch-Taps (>= 25ms debounce, <= 20px palm travel, < 450ms)
- * against precision Pinch-Drags (> 20px Rigid Palm Anchor travel, e.g., Inspector Pod scrolling).
+ * Arbitrates crisp zero-drift Pinch-Taps (>= 25ms debounce, <= 36px palm travel, < 550ms)
+ * against precision Pinch-Drags (> 36px Rigid Palm Anchor travel, e.g., Inspector Pod scrolling).
  * Never steals macro 3D globe orbit from Fist.
  */
 export class PinchInteractionClassifier {
@@ -3249,6 +3063,7 @@ export class PinchInteractionClassifier {
   private maxTravelPx = 0;
   private targetKeyAtDown: string | null = null;
   private canDragSession = false;
+  private canClickEmptyAtDown = false;
   private lastPinchReleaseMs = -Infinity;
   private lastClickMs = -Infinity;
 
@@ -3262,6 +3077,7 @@ export class PinchInteractionClassifier {
     this.maxTravelPx = 0;
     this.targetKeyAtDown = null;
     this.canDragSession = false;
+    this.canClickEmptyAtDown = false;
     this.lastPinchReleaseMs = -Infinity;
     this.lastClickMs = -Infinity;
   }
@@ -3275,6 +3091,7 @@ export class PinchInteractionClassifier {
     this.maxTravelPx = 0;
     this.targetKeyAtDown = null;
     this.canDragSession = false;
+    this.canClickEmptyAtDown = false;
   }
 
   private isSwipeSuppressed(nowMs: number): boolean {
@@ -3334,6 +3151,7 @@ export class PinchInteractionClassifier {
         this.maxTravelPx = 0;
         this.targetKeyAtDown = input.hoveredTargetKey;
         this.canDragSession = input.canStartDrag;
+        this.canClickEmptyAtDown = Boolean(input.canClickEmptyCanvas);
 
         return {
           phase: 'PINCH_PENDING',
@@ -3380,8 +3198,7 @@ export class PinchInteractionClassifier {
         dragDeltaX: isDragging && !justEnteredDrag ? dx : 0,
         dragDeltaY: isDragging && !justEnteredDrag ? dy : 0,
         allowOrbitFeed: false,
-        allowPrecisionDrag:
-          isDragging && this.canDragSession && !input.viewLocked && !input.edgeBlocked,
+        allowPrecisionDrag: isDragging && this.canDragSession && !input.viewLocked,
         debounceConfirmed,
         suppressSwipe: true,
         holdDurationMs,
@@ -3404,7 +3221,6 @@ export class PinchInteractionClassifier {
       if (
         prevPhase === 'PINCH_PENDING' &&
         input.activeGesture === 'NONE' &&
-        !input.edgeBlocked &&
         debounceConfirmed &&
         finalTravel <= HAND_PINCH_INTERACTION_THRESHOLDS.dragDistancePx &&
         holdDurationMs < HAND_PINCH_INTERACTION_THRESHOLDS.tapMaxDurationMs &&
@@ -3416,6 +3232,10 @@ export class PinchInteractionClassifier {
           clickTriggered = true;
           clickTargetKey = resolved;
           this.lastClickMs = safeNow;
+        } else if (this.canClickEmptyAtDown || input.canClickEmptyCanvas) {
+          clickTriggered = true;
+          clickTargetKey = null;
+          this.lastClickMs = safeNow;
         }
       }
 
@@ -3424,6 +3244,7 @@ export class PinchInteractionClassifier {
       this.maxTravelPx = 0;
       this.targetKeyAtDown = null;
       this.canDragSession = false;
+      this.canClickEmptyAtDown = false;
 
       return {
         phase: 'IDLE',
@@ -3458,329 +3279,17 @@ export class PinchInteractionClassifier {
   }
 }
 
-export type EdgeDeadZoneRegion = 'TOP' | 'BOTTOM' | null;
-
-export interface EdgeDeadZoneState {
-  zone: EdgeDeadZoneRegion;
-  inDeadZone: boolean;
-  unlocked: boolean;
-  dwellProgress: number;
-  suppressGestureActions: boolean;
-}
-
-export function classifyEdgeDeadZone(cursorNormY: number): EdgeDeadZoneRegion {
-  if (!Number.isFinite(cursorNormY)) return null;
-  if (cursorNormY <= HAND_EDGE_DEAD_ZONE.topRatio) return 'TOP';
-  if (cursorNormY >= 1 - HAND_EDGE_DEAD_ZONE.bottomRatio) return 'BOTTOM';
-  return null;
-}
-
-/**
- * Protects top toolbar (~10%) and bottom CMD:// bar (~12%) from accidental hand clicks/drags
- * while raising/lowering hands; requires a steady ~600ms dwell-hold to unlock hand actions inside edges.
- */
-export class EdgeDeadZoneGuard {
-  private activeZone: EdgeDeadZoneRegion = null;
-  private enteredMs = -Infinity;
-  private anchorX = 0;
-  private anchorY = 0;
-  private unlocked = false;
-
-  public reset(): void {
-    this.activeZone = null;
-    this.enteredMs = -Infinity;
-    this.anchorX = 0;
-    this.anchorY = 0;
-    this.unlocked = false;
-  }
-
-  public update(params: {
-    nowMs: number;
-    cursorX: number;
-    cursorY: number;
-    viewportH: number;
-    handActive: boolean;
-    mouseActive: boolean;
-  }): EdgeDeadZoneState {
-    if (!params.handActive || params.mouseActive || !Number.isFinite(params.viewportH) || params.viewportH <= 0) {
-      this.reset();
-      return {
-        zone: null,
-        inDeadZone: false,
-        unlocked: false,
-        dwellProgress: 0,
-        suppressGestureActions: false
-      };
-    }
-
-    const safeNow = Number.isFinite(params.nowMs) ? params.nowMs : 0;
-    const normY = clamp(params.cursorY / params.viewportH, 0, 1);
-    const zone = classifyEdgeDeadZone(normY);
-
-    if (!zone) {
-      this.reset();
-      return {
-        zone: null,
-        inDeadZone: false,
-        unlocked: false,
-        dwellProgress: 0,
-        suppressGestureActions: false
-      };
-    }
-
-    if (zone !== this.activeZone) {
-      this.activeZone = zone;
-      this.enteredMs = safeNow;
-      this.anchorX = params.cursorX;
-      this.anchorY = params.cursorY;
-      this.unlocked = false;
-    } else if (!this.unlocked) {
-      const drift = Math.hypot(params.cursorX - this.anchorX, params.cursorY - this.anchorY);
-      if (drift > HAND_EDGE_DEAD_ZONE.maxDwellDriftPx) {
-        this.enteredMs = safeNow;
-        this.anchorX = params.cursorX;
-        this.anchorY = params.cursorY;
-      } else if (safeNow - this.enteredMs >= HAND_EDGE_DEAD_ZONE.dwellUnlockMs) {
-        this.unlocked = true;
-      }
-    }
-
-    const dwellProgress = this.unlocked
-      ? 1
-      : clamp((safeNow - this.enteredMs) / HAND_EDGE_DEAD_ZONE.dwellUnlockMs, 0, 1);
-
-    return {
-      zone,
-      inDeadZone: true,
-      unlocked: this.unlocked,
-      dwellProgress: Number(dwellProgress.toFixed(3)),
-      suppressGestureActions: !this.unlocked
-    };
-  }
-}
-
-export type FistDragMode = 'IDLE' | 'CORE_ORBIT' | 'NODE_PULL' | 'POD_DISMISS';
-
-export interface FistDragInput {
-  nowMs: number;
-  activeGesture: HandGestureKind;
-  fistDragging: boolean;
-  fistReleased: boolean;
-  fistOcclusionGracing: boolean;
-  handsDetected: number;
-  cursorX: number;
-  cursorY: number;
-  coreX: number;
-  coreY: number;
-  hoveredNodeId: OrbitalNodeId | null;
-  openPodNodeId: OrbitalNodeId | null;
-  isOverOpenPod: boolean;
-  edgeBlocked: boolean;
-  mouseActive: boolean;
-  viewLocked: boolean;
-  modalBlocking: boolean;
-}
-
-export interface FistDragOutput {
-  mode: FistDragMode;
-  active: boolean;
-  grabbedNodeId: OrbitalNodeId | null;
-  action: 'NONE' | 'OPEN_NODE' | 'DISMISS_POD';
-  actionNodeId: OrbitalNodeId | null;
-  allowCoreOrbitFeed: boolean;
-  suppressSwipe: boolean;
-  tetherTargetKind: 'NONE' | 'CORE' | 'NODE';
-}
-
-/**
- * Arbitrates Priority 2 Fist grabs across Core/Hologram inertial orbit, pulling an orbital
- * satellite node toward Core center to focus & open its Pod, and flinging outward to dismiss.
- */
-export class FistDragController {
-  private mode: FistDragMode = 'IDLE';
-  private grabbedNodeId: OrbitalNodeId | null = null;
-  private startCursorX = 0;
-  private startCursorY = 0;
-  private startDistToCore = 0;
-  private prevCursorX = 0;
-  private prevCursorY = 0;
-  private prevMs = -Infinity;
-  private actionFired = false;
-  private lastReleaseMs = -Infinity;
-
-  public reset(): void {
-    this.mode = 'IDLE';
-    this.grabbedNodeId = null;
-    this.startCursorX = 0;
-    this.startCursorY = 0;
-    this.startDistToCore = 0;
-    this.prevCursorX = 0;
-    this.prevCursorY = 0;
-    this.prevMs = -Infinity;
-    this.actionFired = false;
-    this.lastReleaseMs = -Infinity;
-  }
-
-  public cancel(nowMs?: number): void {
-    if (this.mode !== 'IDLE' && nowMs !== undefined && Number.isFinite(nowMs)) {
-      this.lastReleaseMs = nowMs;
-    }
-    this.mode = 'IDLE';
-    this.grabbedNodeId = null;
-    this.actionFired = false;
-  }
-
-  private isSwipeSuppressed(nowMs: number): boolean {
-    return (
-      this.mode !== 'IDLE' ||
-      (this.lastReleaseMs >= 0 &&
-        nowMs - this.lastReleaseMs < HAND_GESTURE_THRESHOLDS.postFistSwipeSuppressMs)
-    );
-  }
-
-  public update(input: FistDragInput): FistDragOutput {
-    const safeNow = Number.isFinite(input.nowMs) ? input.nowMs : 0;
-
-    if (input.mouseActive || input.modalBlocking || input.activeGesture === 'SPREAD') {
-      this.cancel(safeNow);
-      return {
-        mode: 'IDLE',
-        active: false,
-        grabbedNodeId: null,
-        action: 'NONE',
-        actionNodeId: null,
-        allowCoreOrbitFeed: false,
-        suppressSwipe: this.isSwipeSuppressed(safeNow),
-        tetherTargetKind: 'NONE'
-      };
-    }
-
-    // Preserve active grab smoothly across 160-180ms brief occlusion
-    if (input.fistOcclusionGracing && this.mode !== 'IDLE') {
-      return {
-        mode: this.mode,
-        active: true,
-        grabbedNodeId: this.grabbedNodeId,
-        action: 'NONE',
-        actionNodeId: null,
-        allowCoreOrbitFeed: this.mode === 'CORE_ORBIT' && !input.viewLocked && !input.edgeBlocked,
-        suppressSwipe: true,
-        tetherTargetKind: this.mode === 'CORE_ORBIT' ? 'CORE' : 'NODE'
-      };
-    }
-
-    if (input.activeGesture !== 'FIST' || input.fistReleased || input.handsDetected === 0) {
-      if (this.mode !== 'IDLE') {
-        this.cancel(safeNow);
-      }
-      return {
-        mode: 'IDLE',
-        active: false,
-        grabbedNodeId: null,
-        action: 'NONE',
-        actionNodeId: null,
-        allowCoreOrbitFeed: false,
-        suppressSwipe: this.isSwipeSuppressed(safeNow),
-        tetherTargetKind: 'NONE'
-      };
-    }
-
-    if (this.mode === 'IDLE') {
-      if (input.edgeBlocked) {
-        return {
-          mode: 'IDLE',
-          active: false,
-          grabbedNodeId: null,
-          action: 'NONE',
-          actionNodeId: null,
-          allowCoreOrbitFeed: false,
-          suppressSwipe: true,
-          tetherTargetKind: 'NONE'
-        };
-      }
-
-      if (input.hoveredNodeId && input.hoveredNodeId !== input.openPodNodeId) {
-        this.mode = 'NODE_PULL';
-        this.grabbedNodeId = input.hoveredNodeId;
-      } else if (
-        input.openPodNodeId &&
-        (input.isOverOpenPod || input.hoveredNodeId === input.openPodNodeId)
-      ) {
-        this.mode = 'POD_DISMISS';
-        this.grabbedNodeId = input.openPodNodeId;
-      } else {
-        this.mode = 'CORE_ORBIT';
-        this.grabbedNodeId = null;
-      }
-      this.startCursorX = input.cursorX;
-      this.startCursorY = input.cursorY;
-      this.startDistToCore = Math.hypot(input.cursorX - input.coreX, input.cursorY - input.coreY);
-      this.prevCursorX = input.cursorX;
-      this.prevCursorY = input.cursorY;
-      this.prevMs = safeNow;
-      this.actionFired = false;
-    }
-
-    const dtSec = Math.max(0.012, (safeNow - this.prevMs) / 1000);
-    const curDistToCore = Math.hypot(input.cursorX - input.coreX, input.cursorY - input.coreY);
-    const prevDistToCore = Math.hypot(this.prevCursorX - input.coreX, this.prevCursorY - input.coreY);
-    const outwardVelPxPerSec = (curDistToCore - prevDistToCore) / dtSec;
-    this.prevCursorX = input.cursorX;
-    this.prevCursorY = input.cursorY;
-    this.prevMs = safeNow;
-
-    let action: 'NONE' | 'OPEN_NODE' | 'DISMISS_POD' = 'NONE';
-    let actionNodeId: OrbitalNodeId | null = null;
-
-    if (this.mode === 'NODE_PULL' && !this.actionFired && this.grabbedNodeId) {
-      const inwardPull = this.startDistToCore - curDistToCore;
-      const pullThreshold = clamp(this.startDistToCore * 0.28, 38, 72);
-      const downPull = input.cursorY - this.startCursorY;
-      if (inwardPull >= pullThreshold || (this.startDistToCore < 90 && downPull >= 48)) {
-        this.actionFired = true;
-        action = 'OPEN_NODE';
-        actionNodeId = this.grabbedNodeId;
-      }
-    } else if (this.mode === 'POD_DISMISS' && !this.actionFired && input.openPodNodeId) {
-      const outwardPush = curDistToCore - this.startDistToCore;
-      const dragTravel = Math.hypot(input.cursorX - this.startCursorX, input.cursorY - this.startCursorY);
-      if (
-        outwardPush >= 64 ||
-        (outwardPush >= 36 && outwardVelPxPerSec >= 380) ||
-        (dragTravel >= 76 && outwardVelPxPerSec >= 240)
-      ) {
-        this.actionFired = true;
-        action = 'DISMISS_POD';
-        actionNodeId = input.openPodNodeId;
-      }
-    }
-
-    return {
-      mode: this.mode,
-      active: true,
-      grabbedNodeId: this.grabbedNodeId,
-      action,
-      actionNodeId,
-      allowCoreOrbitFeed: this.mode === 'CORE_ORBIT' && !input.viewLocked && !input.edgeBlocked,
-      suppressSwipe: true,
-      tetherTargetKind: this.mode === 'CORE_ORBIT' ? 'CORE' : 'NODE'
-    };
-  }
-}
-
 export function shouldTriggerFistTtsInterrupt(params: {
   ttsSpeaking: boolean;
   activeGesture: HandGestureKind;
   fistDragging: boolean;
   fistStationaryMs: number;
-  edgeBlocked: boolean;
   alreadyLatched: boolean;
 }): boolean {
   return (
     params.ttsSpeaking &&
     params.activeGesture === 'FIST' &&
     !params.fistDragging &&
-    !params.edgeBlocked &&
     !params.alreadyLatched &&
     params.fistStationaryMs >= HAND_GESTURE_THRESHOLDS.fistTtsDebounceMs
   );
@@ -3812,10 +3321,9 @@ export interface OrbitalMagnetSelection {
 export function computeOrbitalTimeDilation(params: {
   distancePx: number;
   cardHit: boolean;
-  inEdgeDeadZone: boolean;
   active: boolean;
 }): number {
-  if (!params.active || params.inEdgeDeadZone) return 1.0;
+  if (!params.active) return 1.0;
   if (params.cardHit || params.distancePx <= HAND_ORBIT_ERGONOMICS.innerRadiusPx) {
     return HAND_ORBIT_ERGONOMICS.timeDilationMin;
   }
@@ -3834,17 +3342,15 @@ export function computeOrbitalTimeDilation(params: {
 
 /**
  * Computes screen-space orbital magnetism & time-dilation speed scaling with strict
- * front-hemisphere Z-bias (foreground satellites always beat small back-hemisphere nodes
- * passing behind the Core; zero DOM layout reads).
+ * front-hemisphere Z-bias for magnets while always honoring direct visible card hits.
  */
 export function selectOrbitalMagneticTarget(params: {
   cursorX: number;
   cursorY: number;
   candidates: readonly OrbitalMagnetCandidate[];
-  inEdgeDeadZone: boolean;
   active: boolean;
 }): OrbitalMagnetSelection {
-  if (!params.active || params.inEdgeDeadZone || params.candidates.length === 0) {
+  if (!params.active || params.candidates.length === 0) {
     return {
       targetNodeId: null,
       magnetX: params.cursorX,
@@ -3864,8 +3370,6 @@ export function selectOrbitalMagneticTarget(params: {
 
   for (let i = 0; i < params.candidates.length; i++) {
     const c = params.candidates[i];
-    if (c.behind || c.behindCore || c.occlusion > 0.72) continue;
-
     let cardHit = false;
     let cardCenterDist = Infinity;
     let cardAnchorX = c.x;
@@ -3873,14 +3377,15 @@ export function selectOrbitalMagneticTarget(params: {
     if (c.cardRect) {
       const r = c.cardRect;
       cardHit =
-        params.cursorX >= r.left - 8 &&
-        params.cursorX <= r.left + r.width + 8 &&
-        params.cursorY >= r.top - 8 &&
-        params.cursorY <= r.top + r.height + 8;
+        params.cursorX >= r.left - 10 &&
+        params.cursorX <= r.left + r.width + 10 &&
+        params.cursorY >= r.top - 10 &&
+        params.cursorY <= r.top + r.height + 10;
       cardAnchorX = r.left + r.width * 0.5;
       cardAnchorY = r.top + r.height * 0.5;
       cardCenterDist = Math.hypot(params.cursorX - cardAnchorX, params.cursorY - cardAnchorY);
     }
+    if (!cardHit && (c.behind || c.behindCore || c.occlusion > 0.72)) continue;
 
     const beaconDist = Math.hypot(params.cursorX - c.x, params.cursorY - c.y);
     const rawDist = Math.min(beaconDist, cardCenterDist);
@@ -3917,7 +3422,6 @@ export function selectOrbitalMagneticTarget(params: {
   const timeDilationFactor = computeOrbitalTimeDilation({
     distancePx: bestRawDist,
     cardHit: bestCardHit,
-    inEdgeDeadZone: false,
     active: true
   });
 
@@ -3962,21 +3466,17 @@ export function resolveFistAction(params: {
 
 /**
  * Resolves the exact frame routed into the 3D globe motion smoother.
- * Crucially, during `fistOcclusionGracing` when Core orbit is allowed, passes a `FIST`
- * hold frame with `0, 0` delta instead of `activeGesture: 'NONE'` so `HandMotionSmoother`
- * preserves the active Fist hold without prematurely launching release coasting.
+ * Allows Fist-Drag & 2-Hand Explore to spin the 3D globe freely even when a Pod is open
+ * (releasing macro satellite camera focus into free 360° orbit without closing the Pod).
  */
 export function resolveHandGlobeFeedFrame(params: {
   frame: HandGestureFrame;
   handsDetected: number;
   mouseActive: boolean;
   modalBlocking: boolean;
-  edgeBlocked: boolean;
-  fistDragMode: FistDragMode;
-  allowCoreOrbitFeed: boolean;
 }): {
   frame: HandGestureFrame;
-  allowFocusedSatelliteOrbit: boolean;
+  releaseSatelliteFocus: boolean;
 } {
   const { frame } = params;
   const neutralizedFrame: HandGestureFrame = {
@@ -3992,19 +3492,15 @@ export function resolveHandGlobeFeedFrame(params: {
     twoHandTiltDelta: 0
   };
 
-  if (params.mouseActive || params.modalBlocking || params.edgeBlocked) {
-    return { frame: neutralizedFrame, allowFocusedSatelliteOrbit: false };
+  if (params.mouseActive || params.modalBlocking) {
+    return { frame: neutralizedFrame, releaseSatelliteFocus: false };
   }
 
   if (frame.activeGesture === 'SPREAD' && params.handsDetected >= 2) {
-    return { frame, allowFocusedSatelliteOrbit: false };
+    return { frame, releaseSatelliteFocus: true };
   }
 
   if (frame.activeGesture === 'FIST') {
-    const coreOrbitAllowed = params.fistDragMode === 'IDLE' || params.allowCoreOrbitFeed;
-    if (!coreOrbitAllowed) {
-      return { frame: neutralizedFrame, allowFocusedSatelliteOrbit: false };
-    }
     if (frame.fistOcclusionGracing) {
       return {
         frame: {
@@ -4015,22 +3511,26 @@ export function resolveHandGlobeFeedFrame(params: {
           fistReleased: false,
           fistOcclusionGracing: true
         },
-        allowFocusedSatelliteOrbit: false
+        releaseSatelliteFocus: false
       };
     }
-    return { frame, allowFocusedSatelliteOrbit: true };
+    const hasMove =
+      Boolean(frame.fistDragging) ||
+      Math.abs(frame.fistDragDeltaX ?? 0) > 0 ||
+      Math.abs(frame.fistDragDeltaY ?? 0) > 0;
+    return { frame, releaseSatelliteFocus: hasMove };
   }
 
   return {
     frame: frame.activeGesture === 'PINCH' ? neutralizedFrame : frame,
-    allowFocusedSatelliteOrbit: false
+    releaseSatelliteFocus: false
   };
 }
 
 /**
  * 60 FPS decoupled 3D globe motion controller bridging variable-rate worker gesture deltas into:
- * - Rate-adaptive, evenly paced 1:1 Fist-Drag globe orbit (matched to `avgWorkerIntervalSec`,
- *   zero sawtooth impulse dumps) + smooth release inertial coasting.
+ * - Rate-adaptive, high-responsiveness Fist-Drag globe spin (~3.5× gain matched to `avgWorkerIntervalSec`)
+ *   + smooth release inertial coasting.
  * - Two-Hand Free 3D Globe Exploration: symmetric Log-Z zoom, clamped parallel 2-palm pan,
  *   and ±π-wrapped two-palm line angle rotation.
  * Pinch never steals macro 3D globe orbit from Fist.
@@ -4150,9 +3650,9 @@ export class HandMotionSmoother {
       this.lastFistMoveMs >= 0 &&
       frameTsMs - this.lastFistMoveMs <= Math.max(160, this.avgWorkerIntervalSec * 2600);
     if (recentMove) {
-      this.coastYawVel = clamp(this.trackedFistYawVel * 0.84, -5.8, 5.8);
-      this.coastPitchVel = clamp(this.trackedFistPitchVel * 0.72, -4.0, 4.0);
-      this.coastCoreSpinVel = clamp(this.trackedFistYawVel * 1.08, -6.2, 6.2);
+      this.coastYawVel = clamp(this.trackedFistYawVel * 0.78, -8.5, 8.5);
+      this.coastPitchVel = clamp(this.trackedFistPitchVel * 0.65, -5.2, 5.2);
+      this.coastCoreSpinVel = clamp(this.trackedFistYawVel * 0.95, -9.0, 9.0);
     }
     this.trackedFistYawVel = 0;
     this.trackedFistPitchVel = 0;
@@ -4271,14 +3771,14 @@ export class HandMotionSmoother {
       const dx = frame.fistDragDeltaX ?? 0;
       const dy = frame.fistDragDeltaY ?? 0;
       if (Math.abs(dx) > 0 || Math.abs(dy) > 0) {
-        const yawDelta = dx * 4.4;
-        const pitchDelta = dy * 3.4;
-        this.pendingDirectYaw = clamp(this.pendingDirectYaw + yawDelta, -1.2, 1.2);
-        this.pendingDirectPitch = clamp(this.pendingDirectPitch + pitchDelta, -0.9, 0.9);
+        const yawDelta = dx * HAND_FIST_ORBIT_GAIN.yaw;
+        const pitchDelta = dy * HAND_FIST_ORBIT_GAIN.pitch;
+        this.pendingDirectYaw = clamp(this.pendingDirectYaw + yawDelta, -2.8, 2.8);
+        this.pendingDirectPitch = clamp(this.pendingDirectPitch + pitchDelta, -1.8, 1.8);
         this.directPaceRemainingSec = clamp(this.avgWorkerIntervalSec * 1.15, 0.036, 0.16);
 
-        const instYawVel = clamp(yawDelta / gestureDtSec, -6.5, 6.5);
-        const instPitchVel = clamp(pitchDelta / gestureDtSec, -4.5, 4.5);
+        const instYawVel = clamp(yawDelta / gestureDtSec, -11.5, 11.5);
+        const instPitchVel = clamp(pitchDelta / gestureDtSec, -7.5, 7.5);
         this.trackedFistYawVel = this.trackedFistYawVel * 0.4 + instYawVel * 0.6;
         this.trackedFistPitchVel = this.trackedFistPitchVel * 0.4 + instPitchVel * 0.6;
         this.lastFistMoveMs = nowMs;
@@ -4375,7 +3875,7 @@ export class HandMotionSmoother {
     let coreInertiaSpinVel = 0;
 
     if (this.fistHolding) {
-      coreInertiaSpinVel = clamp((directYawStep / clampedDt) * 1.15, -6.2, 6.2);
+      coreInertiaSpinVel = clamp((directYawStep / clampedDt) * 1.15, -9.0, 9.0);
     } else {
       coastYawStep = this.coastYawVel * clampedDt;
       coastPitchStep = this.coastPitchVel * clampedDt;

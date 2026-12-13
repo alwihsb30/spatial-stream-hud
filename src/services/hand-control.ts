@@ -364,7 +364,7 @@ export class HandControlController {
         const frame = msg.frame;
         const telemetry = msg.telemetry;
         this.activeGesture = frame.activeGesture;
-        this.dwellProgress = Math.max(frame.fistDwellProgress, frame.recenterDwellProgress ?? 0);
+        this.dwellProgress = frame.fistDwellProgress;
         this.pointingZone = frame.pointingZone;
         this.handsDetected = telemetry.handsDetected;
         if (this.enabled) {

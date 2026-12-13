@@ -79,10 +79,6 @@ import {
   type CursorFreezeState,
   cycleHologramPreset,
   cycleOrbitalNode,
-  EdgeDeadZoneGuard,
-  type EdgeDeadZoneState,
-  FistDragController,
-  type FistDragOutput,
   HAND_CAPTURE_RESOLUTION,
   HAND_CURSOR_ACTIVE_BOUNDS,
   HAND_DEFAULT_FPS_CAP,
@@ -401,27 +397,7 @@ class AegisApp {
   private lastHandSpanBadgeTransform = '';
   private handPinchClassifier = new PinchInteractionClassifier();
   private handPinchPhase: PinchInteractionPhase = 'IDLE';
-  private handEdgeGuard = new EdgeDeadZoneGuard();
-  private handLastEdgeState: EdgeDeadZoneState = {
-    zone: null,
-    inDeadZone: false,
-    unlocked: false,
-    dwellProgress: 0,
-    suppressGestureActions: false
-  };
-  private handFistDragController = new FistDragController();
-  private handFistDragState: FistDragOutput = {
-    mode: 'IDLE',
-    active: false,
-    grabbedNodeId: null,
-    action: 'NONE',
-    actionNodeId: null,
-    allowCoreOrbitFeed: false,
-    suppressSwipe: false,
-    tetherTargetKind: 'NONE'
-  };
   private handFistTtsLatched = false;
-  private handLatestRecenterProgress = 0;
   private handDisplayX = window.innerWidth * 0.5;
   private handDisplayY = window.innerHeight * 0.5;
   private hand2DisplayX = window.innerWidth * 0.5;
@@ -432,7 +408,6 @@ class AegisApp {
   private lastRealMouseX = -1;
   private lastRealMouseY = -1;
   private handEnabledAtMs = 0;
-  private handHoverEnteredMs = 0;
   private lastHandHoverAudioMs = 0;
   private handClickFlashTimer: number | null = null;
   private handHitRefreshTimer: number | null = null;
@@ -679,7 +654,7 @@ class AegisApp {
       recenterBtn.id = 'btn-hand-recenter';
       recenterBtn.className = 'hand-hud-recenter-btn';
       recenterBtn.textContent = '[RECENTER]';
-      recenterBtn.title = 'Recenter 3D Globe & Stage Orientation (/hands reset or Open-5 hold)';
+      recenterBtn.title = 'Recenter 3D Globe & Stage Orientation (/hands reset)';
       recenterBtn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         this.recenterHandStage(true);
@@ -1750,8 +1725,6 @@ class AegisApp {
               this.handSecondaryFollower.reset();
               this.handCursorFreezeState = 'FREE';
               this.handPinchClassifier.cancel(nowMs);
-              this.handFistDragController.cancel(nowMs);
-              this.handEdgeGuard.reset();
               this.handFistTtsLatched = false;
               this.core3D.setHandOrbitTimeScale(1.0);
               this.handPinchPhase = 'IDLE';
@@ -1832,8 +1805,6 @@ class AegisApp {
         this.handSecondaryFollower.reset();
         this.handCursorFreezeState = 'FREE';
         this.handPinchClassifier.cancel(nowMs);
-        this.handFistDragController.cancel(nowMs);
-        this.handEdgeGuard.reset();
         this.handFistTtsLatched = false;
         this.core3D.setHandOrbitTimeScale(1.0);
         this.handPinchPhase = 'IDLE';
@@ -2580,27 +2551,7 @@ class AegisApp {
     this.handCursorFreezeState = 'FREE';
     this.handPrePinchRingActive = false;
     this.handCursorFrozen = false;
-    this.handFistDragController.reset();
-    this.handEdgeGuard.reset();
-    this.handLastEdgeState = {
-      zone: null,
-      inDeadZone: false,
-      unlocked: false,
-      dwellProgress: 0,
-      suppressGestureActions: false
-    };
     this.handFistTtsLatched = false;
-    this.handLatestRecenterProgress = 0;
-    this.handFistDragState = {
-      mode: 'IDLE',
-      active: false,
-      grabbedNodeId: null,
-      action: 'NONE',
-      actionNodeId: null,
-      allowCoreOrbitFeed: false,
-      suppressSwipe: false,
-      tetherTargetKind: 'NONE'
-    };
     if (announce) {
       audioEngine.unlock();
       audioEngine.playCoreResonanceTap(0);
@@ -2639,8 +2590,7 @@ class AegisApp {
         : (incoming.twoHandTiltDelta ?? 0),
       swipeEvent: incoming.swipeEvent ?? existing.swipeEvent,
       fistTriggered: existing.fistTriggered || incoming.fistTriggered,
-      fistReleased: existing.fistReleased || incoming.fistReleased,
-      recenterTriggered: Boolean(existing.recenterTriggered || incoming.recenterTriggered)
+      fistReleased: existing.fistReleased || incoming.fistReleased
     };
   }
 
@@ -2656,17 +2606,15 @@ class AegisApp {
     this.handLatestFrame = frame;
     this.handSensorPacketSeq++;
     this.handLastSensorTsMs = frame.timestampMs;
-    this.handLatestRecenterProgress = frame.recenterDwellProgress ?? 0;
     this.handPendingGlobeFrame = this.mergePendingHandFrame(this.handPendingGlobeFrame, frame);
     this.handPendingActionFrame = this.mergePendingHandFrame(this.handPendingActionFrame, frame);
     this.handRadarDirty = true;
   }
 
   /**
-   * Consumes freshly buffered worker 3D globe deltas immediately after same-frame
-   * `handEdgeGuard` and `handFistDragController` arbitration and right before `core3D.updateAndRender(dt)`
-   * so Fist-Drag 1:1 orbit, `fistOcclusionGracing` hold preservation, and Two-Hand Explore
-   * render on the exact same frame with zero 1-frame ordering mismatch.
+   * Consumes freshly buffered worker 3D globe deltas right before `core3D.updateAndRender(dt)`,
+   * releasing macro satellite focus on Fist-Drag / 2-Hand Explore so the 3D globe spins freely
+   * even while an Inspector Pod remains open.
    */
   private feedPendingHandGlobeMotion(nowMs: number): void {
     const frame = this.handPendingGlobeFrame;
@@ -2688,25 +2636,12 @@ class AegisApp {
       frame,
       handsDetected: this.handLatestTelemetry.handsDetected,
       mouseActive,
-      modalBlocking,
-      edgeBlocked: this.handLastEdgeState.suppressGestureActions,
-      fistDragMode: this.handFistDragState.mode,
-      allowCoreOrbitFeed: this.handFistDragState.allowCoreOrbitFeed
+      modalBlocking
     });
 
-    if (
-      resolved.allowFocusedSatelliteOrbit &&
-      this.core3D.hasActiveSatelliteFocus() &&
-      this.readout.getOpenNodeId()
-    ) {
-      const { shouldDismiss } = this.core3D.addFocusedOrbitDelta(
-        (resolved.frame.fistDragDeltaX ?? 0) * this.viewportW,
-        (resolved.frame.fistDragDeltaY ?? 0) * this.viewportH
-      );
-      if (shouldDismiss) {
-        this.dismissFocusedPodByCameraDeparture(0.45);
-      }
-      return;
+    if (resolved.releaseSatelliteFocus && this.core3D.hasActiveSatelliteFocus()) {
+      this.director.engageManualOverride();
+      this.core3D.releaseFocusToFreeCamera(0.6);
     }
 
     this.core3D.applyHandGestureFrame(resolved.frame);
@@ -3105,14 +3040,16 @@ class AegisApp {
 
     const hitCandidates: OrbitalMagnetCandidate[] = [];
     for (const id of HAND_ORBITAL_NODE_ORDER) {
+      const btnEl = this.orbitalNodeButtons.get(id);
+      if (btnEl?.closest('.orbital-node-anchor')?.classList.contains('is-quieted')) continue;
       const cardRect = this.visorFx.getNodeVisualRect(id);
       if (!cardRect) continue;
       const callout = callouts.find((c) => c.id === id);
       const cardHit =
-        cx >= cardRect.left - 8 &&
-        cx <= cardRect.left + cardRect.width + 8 &&
-        cy >= cardRect.top - 8 &&
-        cy <= cardRect.top + cardRect.height + 8;
+        cx >= cardRect.left - 10 &&
+        cx <= cardRect.left + cardRect.width + 10 &&
+        cy >= cardRect.top - 10 &&
+        cy <= cardRect.top + cardRect.height + 10;
 
       let beaconHit = false;
       if (callout && !callout.behind && !callout.behindCore) {
@@ -3141,7 +3078,6 @@ class AegisApp {
       cursorX: cx,
       cursorY: cy,
       candidates: hitCandidates,
-      inEdgeDeadZone: false,
       active: hitCandidates.length > 0
     }).targetNodeId;
 
@@ -3201,7 +3137,6 @@ class AegisApp {
 
     if (nextKey !== prevKey) {
       this.handHoveredTarget = next;
-      this.handHoverEnteredMs = next ? nowMs : 0;
       if (next && nowMs - this.lastHandHoverAudioMs >= 120) {
         this.lastHandHoverAudioMs = nowMs;
         audioEngine.playHoverLock();
@@ -3249,8 +3184,7 @@ class AegisApp {
         target.isHandToggle &&
         !canTriggerHandToggleClick({
           nowMs,
-          handEnabledAtMs: this.handEnabledAtMs,
-          hoverEnteredMs: this.handHoverEnteredMs
+          handEnabledAtMs: this.handEnabledAtMs
         })
       ) {
         return;
@@ -3302,27 +3236,7 @@ class AegisApp {
     this.handRenderActiveGesture = 'NONE';
     this.handRenderHasSecondary = false;
     this.handPinchClassifier.reset();
-    this.handFistDragController.reset();
-    this.handEdgeGuard.reset();
-    this.handLastEdgeState = {
-      zone: null,
-      inDeadZone: false,
-      unlocked: false,
-      dwellProgress: 0,
-      suppressGestureActions: false
-    };
-    this.handFistDragState = {
-      mode: 'IDLE',
-      active: false,
-      grabbedNodeId: null,
-      action: 'NONE',
-      actionNodeId: null,
-      allowCoreOrbitFeed: false,
-      suppressSwipe: false,
-      tetherTargetKind: 'NONE'
-    };
     this.handFistTtsLatched = false;
-    this.handLatestRecenterProgress = 0;
     this.core3D.setHandOrbitTimeScale(1.0);
     this.handPinchPhase = 'IDLE';
     this.handCursorVisible = false;
@@ -3344,9 +3258,7 @@ class AegisApp {
 
   /**
    * Phase 1 (Pre-Render) 60 FPS hand cursor & channel arbitration step.
-   * Runs strictly BEFORE `core3D.updateAndRender(dt)` so `handLastEdgeState`,
-   * `handFistDragController`, and `feedPendingHandGlobeMotion` share the exact same frame
-   * with zero 1-frame ordering lag, while `OneEuroFilter2D` runs strictly once per fresh packet.
+   * Runs strictly BEFORE `core3D.updateAndRender(dt)` while `OneEuroFilter2D` runs once per fresh packet.
    */
   private updateHandInteractionPreRender(dt: number, nowMs: number): void {
     const diag = this.handControl.getDiagnostics();
@@ -3372,8 +3284,6 @@ class AegisApp {
 
     const prevProjection = this.lastCoreProjection;
     const callouts = prevProjection?.callouts ?? [];
-    const coreX = prevProjection?.coreX ?? this.viewportW * 0.5;
-    const coreY = prevProjection?.coreY ?? this.viewportH * 0.5;
     const podSnap = this.lastPodSnap;
 
     if (!shouldShow || !telemetry.primaryCursor) {
@@ -3386,41 +3296,10 @@ class AegisApp {
       this.handCursorFreezeState = 'FREE';
       this.handPrePinchRingActive = false;
       this.handCursorFrozen = false;
-      this.handEdgeGuard.reset();
-      this.handLastEdgeState = {
-        zone: null,
-        inDeadZone: false,
-        unlocked: false,
-        dwellProgress: 0,
-        suppressGestureActions: false
-      };
       this.handPinchClassifier.cancel(nowMs);
       this.handPinchPhase = 'IDLE';
-
-      const gracingFist = Boolean(actionFrame?.fistOcclusionGracing);
-      if (!gracingFist) {
-        this.handFistDragState = this.handFistDragController.update({
-          nowMs,
-          activeGesture: actionFrame?.activeGesture ?? 'NONE',
-          fistDragging: Boolean(actionFrame?.fistDragging),
-          fistReleased: Boolean(actionFrame?.fistReleased),
-          fistOcclusionGracing: false,
-          handsDetected: 0,
-          cursorX: this.handDisplayX,
-          cursorY: this.handDisplayY,
-          coreX,
-          coreY,
-          hoveredNodeId: null,
-          openPodNodeId: this.readout.getOpenNodeId(),
-          isOverOpenPod: false,
-          edgeBlocked: false,
-          mouseActive: mouseBusy,
-          viewLocked: this.handControl.isViewLocked(),
-          modalBlocking
-        });
-        if (!actionFrame || actionFrame.activeGesture !== 'FIST' || actionFrame.fistReleased) {
-          this.handFistTtsLatched = false;
-        }
+      if (!actionFrame || actionFrame.activeGesture !== 'FIST' || actionFrame.fistReleased) {
+        this.handFistTtsLatched = false;
       }
 
       this.setHandHoveredTarget(null, nowMs);
@@ -3432,7 +3311,6 @@ class AegisApp {
     const activeGesture =
       actionFrame?.activeGesture ?? this.handLatestFrame?.activeGesture ?? diag.activeGesture;
     const magnetCandidates = this.buildOrbitalMagnetCandidates(callouts);
-    let edgeState = this.handLastEdgeState;
     let timeDilationFactor = 1.0;
 
     // Target-Only Pre-Pinch Freeze: only allow freeze when hovering an active clickable target
@@ -3456,19 +3334,10 @@ class AegisApp {
       handsDetected: telemetry.handsDetected,
       mouseActive: mouseBusy,
       magnetize: (x, y) => {
-        edgeState = this.handEdgeGuard.update({
-          nowMs,
-          cursorX: x,
-          cursorY: y,
-          viewportH: this.viewportH,
-          handActive: true,
-          mouseActive: mouseBusy
-        });
         const magnet = selectOrbitalMagneticTarget({
           cursorX: x,
           cursorY: y,
           candidates: magnetCandidates,
-          inEdgeDeadZone: edgeState.inDeadZone,
           active:
             activeGesture !== 'FIST' &&
             activeGesture !== 'SPREAD' &&
@@ -3480,19 +3349,10 @@ class AegisApp {
     });
 
     if (stabilized.frozen) {
-      edgeState = this.handEdgeGuard.update({
-        nowMs,
-        cursorX: stabilized.renderX,
-        cursorY: stabilized.renderY,
-        viewportH: this.viewportH,
-        handActive: true,
-        mouseActive: mouseBusy
-      });
       const frozenMagnet = selectOrbitalMagneticTarget({
         cursorX: stabilized.renderX,
         cursorY: stabilized.renderY,
         candidates: magnetCandidates,
-        inEdgeDeadZone: edgeState.inDeadZone,
         active: true
       });
       timeDilationFactor = frozenMagnet.timeDilationFactor;
@@ -3501,18 +3361,9 @@ class AegisApp {
       activeGesture === 'SPREAD' ||
       telemetry.handsDetected >= 2
     ) {
-      edgeState = this.handEdgeGuard.update({
-        nowMs,
-        cursorX: stabilized.renderX,
-        cursorY: stabilized.renderY,
-        viewportH: this.viewportH,
-        handActive: true,
-        mouseActive: mouseBusy
-      });
       timeDilationFactor = 1.0;
     }
 
-    this.handLastEdgeState = edgeState;
     this.handCursorFreezeState = stabilized.freezeState;
     this.handPrePinchRingActive = stabilized.prePinchRingActive;
     this.handCursorFrozen = stabilized.frozen;
@@ -3566,167 +3417,100 @@ class AegisApp {
       this.handFistTtsLatched = false;
     }
 
-    // Channel Arbitration: Priority 1 (Two-Hand Explore) > Priority 2 (Fist) > Priority 3 (Pinch) > Priority 4 (Hover/Recenter/Swipe)
+    // Channel Arbitration: Priority 1 (Two-Hand Explore) > Priority 2 (Fist) > Priority 3 (Pinch) > Priority 4 (Swipe)
     if (activeGesture === 'SPREAD' && telemetry.handsDetected >= 2) {
       this.handPinchClassifier.cancel(nowMs);
       this.handPinchPhase = 'IDLE';
-      this.handFistDragState = this.handFistDragController.update({
-        nowMs,
-        activeGesture,
-        fistDragging: false,
-        fistReleased: false,
-        fistOcclusionGracing: false,
-        handsDetected: telemetry.handsDetected,
-        cursorX: this.handDisplayX,
-        cursorY: this.handDisplayY,
-        coreX,
-        coreY,
-        hoveredNodeId: hit?.kind === 'NODE' ? hit.nodeId ?? null : null,
-        openPodNodeId,
-        isOverOpenPod,
-        edgeBlocked: edgeState.suppressGestureActions,
-        mouseActive: mouseBusy,
-        viewLocked: this.handControl.isViewLocked(),
-        modalBlocking
-      });
-    } else {
+    } else if (activeGesture === 'FIST') {
+      this.handPinchClassifier.cancel(nowMs);
+      this.handPinchPhase = 'IDLE';
+
       const latestFistDragging = Boolean(
         actionFrame?.fistDragging ?? this.handLatestFrame?.fistDragging
       );
-      const latestFistReleased = Boolean(actionFrame?.fistReleased);
-      const latestFistGracing = Boolean(
-        actionFrame?.fistOcclusionGracing ?? this.handLatestFrame?.fistOcclusionGracing
-      );
-
-      const fistDragOut = this.handFistDragController.update({
-        nowMs,
-        activeGesture,
-        fistDragging: latestFistDragging,
-        fistReleased: latestFistReleased,
-        fistOcclusionGracing: latestFistGracing,
-        handsDetected: telemetry.handsDetected,
-        cursorX: this.handDisplayX,
-        cursorY: this.handDisplayY,
-        coreX,
-        coreY,
-        hoveredNodeId: hit?.kind === 'NODE' ? hit.nodeId ?? null : null,
-        openPodNodeId,
-        isOverOpenPod,
-        edgeBlocked: edgeState.suppressGestureActions,
-        mouseActive: mouseBusy,
-        viewLocked: this.handControl.isViewLocked(),
-        modalBlocking
-      });
-      this.handFistDragState = fistDragOut;
-
-      if (activeGesture === 'FIST') {
-        this.handPinchClassifier.cancel(nowMs);
-        this.handPinchPhase = 'IDLE';
-
-        const ttsSpeaking = audioEngine.hasPendingOrActiveSpeech() || this.corePulse.isActive();
-        const fistStationaryMs =
-          actionFrame?.fistStationaryMs ?? this.handLatestFrame?.fistStationaryMs ?? 0;
-        if (
-          shouldTriggerFistTtsInterrupt({
-            ttsSpeaking,
-            activeGesture,
-            fistDragging: latestFistDragging,
-            fistStationaryMs,
-            edgeBlocked: edgeState.suppressGestureActions,
-            alreadyLatched: this.handFistTtsLatched
-          })
-        ) {
-          this.handFistTtsLatched = true;
-          audioEngine.cancelSpeech();
-          this.corePulse.clear();
-          this.speechGateOpen = false;
-          this.gatedTtsBuffer = '';
-          this.gatedSpeechFlush = false;
-          if (!this.activeRequestId) {
-            this.presentationActive = false;
-            this.readout.setTurnPresentationActive(false);
-            if (this.demoActive || this.sandboxInteractiveActive) {
-              this.stopDemo({ returnDirector: true });
-            } else {
-              if (this.state === 'SYNTHESIS_STREAM' || this.state === 'COGNITION_STREAM') {
-                this.setState('STANDBY');
-              }
-              if (!this.director.isManualOverride()) {
-                this.director.returnToIdle();
-              }
+      const ttsSpeaking = audioEngine.hasPendingOrActiveSpeech() || this.corePulse.isActive();
+      const fistStationaryMs =
+        actionFrame?.fistStationaryMs ?? this.handLatestFrame?.fistStationaryMs ?? 0;
+      if (
+        shouldTriggerFistTtsInterrupt({
+          ttsSpeaking,
+          activeGesture,
+          fistDragging: latestFistDragging,
+          fistStationaryMs,
+          alreadyLatched: this.handFistTtsLatched
+        })
+      ) {
+        this.handFistTtsLatched = true;
+        audioEngine.cancelSpeech();
+        this.corePulse.clear();
+        this.speechGateOpen = false;
+        this.gatedTtsBuffer = '';
+        this.gatedSpeechFlush = false;
+        if (!this.activeRequestId) {
+          this.presentationActive = false;
+          this.readout.setTurnPresentationActive(false);
+          if (this.demoActive || this.sandboxInteractiveActive) {
+            this.stopDemo({ returnDirector: true });
+          } else {
+            if (this.state === 'SYNTHESIS_STREAM' || this.state === 'COGNITION_STREAM') {
+              this.setState('STANDBY');
+            }
+            if (!this.director.isManualOverride()) {
+              this.director.returnToIdle();
             }
           }
-          audioEngine.unlock();
-          audioEngine.playCoreResonanceTap(this.lastCorePanX);
-          this.showSnapshotStatusHint('HANDS // TTS SPEECH INTERRUPTED');
-          this.logRuntimeEvent('MODE', 'HAND_FIST_TTS_BARGE_IN');
         }
+        audioEngine.unlock();
+        audioEngine.playCoreResonanceTap(this.lastCorePanX);
+        this.showSnapshotStatusHint('HANDS // TTS SPEECH INTERRUPTED');
+        this.logRuntimeEvent('MODE', 'HAND_FIST_TTS_BARGE_IN');
+      }
 
-        if (fistDragOut.action === 'OPEN_NODE' && fistDragOut.actionNodeId) {
-          audioEngine.unlock();
-          audioEngine.playClickPulse();
-          this.core3D.triggerShockwave(this.handDisplayX, this.handDisplayY);
-          this.tactileHud.triggerShockwave(this.handDisplayX, this.handDisplayY);
-          this.readout.openPod(fistDragOut.actionNodeId, { source: 'manual' });
-          this.triggerHandCursorClickFlash();
-          this.scheduleHandHitTargetCacheRefresh(380);
-        } else if (fistDragOut.action === 'DISMISS_POD') {
-          audioEngine.unlock();
-          audioEngine.playClickPulse();
-          this.dismissFocusedPodByCameraDeparture(0.45);
-          this.triggerHandCursorClickFlash();
-          this.scheduleHandHitTargetCacheRefresh(380);
-        }
-
-        if (
-          actionFrame?.fistTriggered &&
-          !latestFistDragging &&
-          !ttsSpeaking &&
-          !this.handFistTtsLatched &&
-          !edgeState.suppressGestureActions &&
-          !modalBlocking
-        ) {
-          const routing = resolveFistAction({
-            ttsSpeaking: false,
-            viewLocked: this.handControl.isViewLocked()
-          });
-          this.handControl.setViewLocked(routing.nextViewLocked);
-          this.core3D.setHandViewLocked(routing.nextViewLocked);
-          audioEngine.unlock();
-          audioEngine.playCoreMagneticBrake(routing.nextViewLocked ? 0.65 : 0.4, this.lastCorePanX);
-          this.showSnapshotStatusHint(
-            routing.nextViewLocked
-              ? 'HANDS // VIEW ORIENTATION LOCKED'
-              : 'HANDS // VIEW ORIENTATION UNLOCKED'
-          );
-          this.logRuntimeEvent(
-            'MODE',
-            routing.nextViewLocked ? 'HAND_VIEW_LOCKED' : 'HAND_VIEW_UNLOCKED'
-          );
-        }
-      } else {
-        // Priority 3: Pinch Tap / Precision Pod Scroll
-        const pinchOut = this.handPinchClassifier.update({
-          nowMs,
-          activeGesture,
-          handsDetected: telemetry.handsDetected,
-          cursorX: stabilized.renderX,
-          cursorY: stabilized.renderY,
-          palmX: stabilized.livePalmX,
-          palmY: stabilized.livePalmY,
-          hoveredTargetKey: hit?.key ?? null,
-          canStartDrag: isOverOpenPod && !modalBlocking && !edgeState.inDeadZone,
-          mouseActive: mouseBusy,
-          viewLocked: this.handControl.isViewLocked(),
-          edgeBlocked: edgeState.suppressGestureActions
+      if (
+        actionFrame?.fistTriggered &&
+        !latestFistDragging &&
+        !ttsSpeaking &&
+        !this.handFistTtsLatched &&
+        !modalBlocking
+      ) {
+        const routing = resolveFistAction({
+          ttsSpeaking: false,
+          viewLocked: this.handControl.isViewLocked()
         });
-        this.handPinchPhase = pinchOut.phase;
+        this.handControl.setViewLocked(routing.nextViewLocked);
+        this.core3D.setHandViewLocked(routing.nextViewLocked);
+        audioEngine.unlock();
+        audioEngine.playCoreMagneticBrake(routing.nextViewLocked ? 0.65 : 0.4, this.lastCorePanX);
+        this.showSnapshotStatusHint(
+          routing.nextViewLocked
+            ? 'HANDS // VIEW ORIENTATION LOCKED'
+            : 'HANDS // VIEW ORIENTATION UNLOCKED'
+        );
+        this.logRuntimeEvent(
+          'MODE',
+          routing.nextViewLocked ? 'HAND_VIEW_LOCKED' : 'HAND_VIEW_UNLOCKED'
+        );
+      }
+    } else {
+      // Priority 3: Pinch Tap Everywhere / Precision Pod Scroll
+      const pinchOut = this.handPinchClassifier.update({
+        nowMs,
+        activeGesture,
+        handsDetected: telemetry.handsDetected,
+        cursorX: stabilized.renderX,
+        cursorY: stabilized.renderY,
+        palmX: stabilized.livePalmX,
+        palmY: stabilized.livePalmY,
+        hoveredTargetKey: hit?.key ?? null,
+        canStartDrag: isOverOpenPod && !modalBlocking,
+        canClickEmptyCanvas: Boolean(openPodNodeId && !isOverOpenPod && !modalBlocking),
+        mouseActive: mouseBusy,
+        viewLocked: this.handControl.isViewLocked()
+      });
+      this.handPinchPhase = pinchOut.phase;
 
-        if (
-          pinchOut.clickTriggered &&
-          pinchOut.clickTargetKey &&
-          !edgeState.suppressGestureActions
-        ) {
+      if (pinchOut.clickTriggered) {
+        if (pinchOut.clickTargetKey) {
           const clickTarget =
             hit?.key === pinchOut.clickTargetKey
               ? hit
@@ -3734,58 +3518,53 @@ class AegisApp {
           if (clickTarget) {
             this.executeHandPinchClick(clickTarget, stabilized.renderX, stabilized.renderY, nowMs);
           }
+        } else if (!isOverOpenPod && openPodNodeId) {
+          audioEngine.unlock();
+          audioEngine.playClickPulse();
+          this.core3D.triggerShockwave(stabilized.renderX, stabilized.renderY);
+          this.tactileHud.triggerShockwave(stabilized.renderX, stabilized.renderY);
+          this.readout.closePod({ source: 'manual' });
+          this.triggerHandCursorClickFlash();
+          this.scheduleHandHitTargetCacheRefresh(60);
         }
+      }
 
-        if (activeGesture === 'PINCH' && pinchOut.allowPrecisionDrag) {
-          this.scrollActivePodByHandDelta(pinchOut.dragDeltaY);
-        }
+      if (activeGesture === 'PINCH' && pinchOut.allowPrecisionDrag) {
+        this.scrollActivePodByHandDelta(pinchOut.dragDeltaY);
+      }
 
-        // Priority 4A: Steady Open-5 Hold (~650ms while idle) -> Instant Stage Recenter
-        if (
-          actionFrame?.recenterTriggered &&
-          !edgeState.inDeadZone &&
-          hit === null &&
-          !isOverOpenPod
-        ) {
-          this.recenterHandStage(true);
-        }
-
-        // Priority 4B: Lowest-priority Swipe
-        if (
-          actionFrame?.swipeEvent &&
-          !this.handControl.isViewLocked() &&
-          !pinchOut.suppressSwipe &&
-          !fistDragOut.suppressSwipe &&
-          !edgeState.inDeadZone &&
-          hit === null &&
-          !isOverOpenPod
-        ) {
-          const holoDiag = this.core3D.getHologramDiagnostics();
-          if (holoDiag.active) {
-            const nextPreset = cycleHologramPreset(holoDiag.label, actionFrame.swipeEvent);
-            audioEngine.unlock();
-            audioEngine.playClickPulse();
-            void this.applyMorphHologramCommand(
-              validateMorphHologramArgs({ mode: 'preset', preset: nextPreset })
-            ).then((res) => {
-              if (!res.superseded) {
-                this.showSnapshotStatusHint(
-                  `HANDS // HOLOGRAM -> ${String(res.label ?? nextPreset)}`
-                );
-              }
-            });
-          } else {
-            const nextNode = cycleOrbitalNode(this.readout.getOpenNodeId(), actionFrame.swipeEvent);
-            audioEngine.unlock();
-            audioEngine.playClickPulse();
-            this.readout.openPod(nextNode, { source: 'manual' });
-            this.showSnapshotStatusHint(`HANDS // NODE -> ${nextNode}`);
-          }
+      // Priority 4: Lowest-priority Swipe
+      if (
+        actionFrame?.swipeEvent &&
+        !this.handControl.isViewLocked() &&
+        !pinchOut.suppressSwipe &&
+        hit === null &&
+        !isOverOpenPod
+      ) {
+        const holoDiag = this.core3D.getHologramDiagnostics();
+        if (holoDiag.active) {
+          const nextPreset = cycleHologramPreset(holoDiag.label, actionFrame.swipeEvent);
+          audioEngine.unlock();
+          audioEngine.playClickPulse();
+          void this.applyMorphHologramCommand(
+            validateMorphHologramArgs({ mode: 'preset', preset: nextPreset })
+          ).then((res) => {
+            if (!res.superseded) {
+              this.showSnapshotStatusHint(
+                `HANDS // HOLOGRAM -> ${String(res.label ?? nextPreset)}`
+              );
+            }
+          });
+        } else {
+          const nextNode = cycleOrbitalNode(this.readout.getOpenNodeId(), actionFrame.swipeEvent);
+          audioEngine.unlock();
+          audioEngine.playClickPulse();
+          this.readout.openPod(nextNode, { source: 'manual' });
+          this.showSnapshotStatusHint(`HANDS // NODE -> ${nextNode}`);
         }
       }
     }
 
-    // Feed 3D globe motion immediately using fresh same-frame edgeState & handFistDragState
     this.feedPendingHandGlobeMotion(nowMs);
   }
 
@@ -3824,7 +3603,6 @@ class AegisApp {
     }
 
     const activeGesture = this.handRenderActiveGesture;
-    const edgeState = this.handLastEdgeState;
     const hit = this.handHoveredTarget;
 
     const nextCursorTransform = `translate3d(${this.handDisplayX.toFixed(1)}px, ${this.handDisplayY.toFixed(1)}px, 0)`;
@@ -3855,13 +3633,12 @@ class AegisApp {
 
     if (this.handAirCursorDwellArc) {
       const dwellCircumference = 175.93;
-      const dwellFill = edgeState.inDeadZone
-        ? edgeState.dwellProgress
-        : diag.status === 'LOCKED'
+      const dwellFill =
+        diag.status === 'LOCKED'
           ? 1
           : activeGesture === 'FIST'
             ? Math.max(0, Math.min(1, diag.dwellProgress))
-            : Math.max(0, Math.min(1, this.handLatestRecenterProgress));
+            : 0;
       const nextOffset = (dwellCircumference * (1 - dwellFill)).toFixed(2);
       if (nextOffset !== this.lastHandDwellOffset) {
         this.lastHandDwellOffset = nextOffset;
@@ -3871,49 +3648,30 @@ class AegisApp {
 
     const targetLock = hit ? '1' : '0';
     const handLocked = diag.viewLocked ? '1' : '0';
-    const fistDragAttr = this.handFistDragState.active ? '1' : '0';
+    const fistDragAttr = activeGesture === 'FIST' ? '1' : '0';
     const prePinchAttr = this.handPrePinchRingActive ? '1' : '0';
     const cursorFrozenAttr = this.handCursorFrozen ? '1' : '0';
-    const edgeZoneAttr = edgeState.zone ?? 'NONE';
-    const edgeUnlockedAttr = edgeState.unlocked ? '1' : '0';
-    const recenterDwellAttr =
-      !edgeState.inDeadZone &&
-      activeGesture === 'NONE' &&
-      this.handLatestRecenterProgress > 0.04
-        ? '1'
-        : '0';
 
-    const tagText = edgeState.inDeadZone
-      ? edgeState.unlocked
-        ? hit
-          ? hit.label
-          : 'EDGE OK'
-        : 'EDGE LOCK'
-      : diag.status === 'LOCKED'
+    const tagText =
+      diag.status === 'LOCKED'
         ? 'LOCKED'
-        : this.handFistDragState.active
-          ? this.handFistDragState.grabbedNodeId
-            ? `GRAB ${this.handFistDragState.grabbedNodeId.slice(0, 3)}`
-            : 'ORBIT GLOBE'
-          : activeGesture === 'FIST'
-            ? 'HOLD'
-            : telemetry.handsDetected === 2 || activeGesture === 'SPREAD'
-              ? 'EXPLORE 3D'
-              : this.handPinchPhase === 'PINCH_DRAG'
-                ? 'SCROLL'
-                : this.handPinchPhase === 'PINCH_PENDING'
-                  ? 'PINCH LOCK'
-                  : this.handCursorFreezeState === 'PRE_PINCH_FROZEN'
-                    ? hit
-                      ? `LOCK ${hit.label.slice(0, 6)}`
-                      : 'AIM LOCK'
-                    : recenterDwellAttr === '1'
-                      ? 'RECENTER'
-                      : hit
-                        ? hit.label
-                        : 'AIR';
+        : activeGesture === 'FIST'
+          ? 'ORBIT GLOBE'
+          : telemetry.handsDetected === 2 || activeGesture === 'SPREAD'
+            ? 'EXPLORE 3D'
+            : this.handPinchPhase === 'PINCH_DRAG'
+              ? 'SCROLL'
+              : this.handPinchPhase === 'PINCH_PENDING'
+                ? 'PINCH LOCK'
+                : this.handCursorFreezeState === 'PRE_PINCH_FROZEN'
+                  ? hit
+                    ? `LOCK ${hit.label.slice(0, 6)}`
+                    : 'AIM LOCK'
+                  : hit
+                    ? hit.label
+                    : 'AIR';
 
-    const attrKey = `${activeGesture}|${this.handPinchPhase}|${fistDragAttr}|${prePinchAttr}|${cursorFrozenAttr}|${edgeZoneAttr}|${edgeUnlockedAttr}|${recenterDwellAttr}|${targetLock}|${handLocked}|${tagText}`;
+    const attrKey = `${activeGesture}|${this.handPinchPhase}|${fistDragAttr}|${prePinchAttr}|${cursorFrozenAttr}|${targetLock}|${handLocked}|${tagText}`;
     if (attrKey !== this.lastAirCursorAttrKey) {
       this.lastAirCursorAttrKey = attrKey;
       this.handAirCursor.dataset.gesture = activeGesture;
@@ -3921,9 +3679,6 @@ class AegisApp {
       this.handAirCursor.dataset.fistDrag = fistDragAttr;
       this.handAirCursor.dataset.prePinch = prePinchAttr;
       this.handAirCursor.dataset.cursorFrozen = cursorFrozenAttr;
-      this.handAirCursor.dataset.edgeZone = edgeZoneAttr;
-      this.handAirCursor.dataset.edgeUnlocked = edgeUnlockedAttr;
-      this.handAirCursor.dataset.recenterDwell = recenterDwellAttr;
       this.handAirCursor.dataset.targetLock = targetLock;
       this.handAirCursor.dataset.handLocked = handLocked;
       if (this.handAirCursorTag) {
@@ -4007,14 +3762,9 @@ class AegisApp {
         if (this.handAirSpanBadge) this.handAirSpanBadge.hidden = true;
       }
 
-      if (this.handFistDragState.active && activeGesture === 'FIST' && !edgeState.inDeadZone) {
-        const grabbedCallout =
-          this.handFistDragState.tetherTargetKind === 'NODE' &&
-          this.handFistDragState.grabbedNodeId
-            ? projection.callouts.find((c) => c.id === this.handFistDragState.grabbedNodeId)
-            : null;
-        const anchorX = grabbedCallout ? grabbedCallout.x : projection.coreX;
-        const anchorY = grabbedCallout ? grabbedCallout.y : projection.coreY;
+      if (activeGesture === 'FIST') {
+        const anchorX = projection.coreX;
+        const anchorY = projection.coreY;
         const x1 = this.handDisplayX.toFixed(1);
         const y1 = this.handDisplayY.toFixed(1);
         const x2 = anchorX.toFixed(1);
