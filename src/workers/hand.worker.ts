@@ -1,10 +1,14 @@
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 import {
+  computeCompactCaptureDimensions,
+  createHandLandmarkerWithFallback,
+  HAND_CAPTURE_MAX_EDGE,
   HAND_LANDMARKER_CONFIDENCE,
   type HandednessInfo,
   type HandFrameMetadata,
   HandGestureEngine,
   type HandGestureFrame,
+  type HandLandmarkerDelegate,
   type HandLandmarkPoint,
   type HandTrackingTelemetry
 } from '../utils/hand-gestures';
@@ -29,7 +33,7 @@ export type HandWorkerInMessage =
   | { type: 'DISPOSE' };
 
 export type HandWorkerOutMessage =
-  | { type: 'READY'; delegate: 'CPU' }
+  | { type: 'READY'; delegate: HandLandmarkerDelegate }
   | {
       type: 'RESULT';
       frame: HandGestureFrame;
@@ -45,10 +49,18 @@ const workerCtx = self as unknown as {
 };
 
 let landmarker: HandLandmarker | null = null;
+let activeDelegate: HandLandmarkerDelegate = 'CPU';
+let cachedVision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>> | null = null;
+let cachedModelAssetPath = DEFAULT_HAND_MODEL_URL;
 let initializing = false;
+let recoveringToCpu = false;
 let disposed = false;
 let lastVideoTimestampMs = -1;
-const gestureEngine = new HandGestureEngine();
+let downscaleCanvas: OffscreenCanvas | null = null;
+let downscaleCtx: OffscreenCanvasRenderingContext2D | null = null;
+
+// Mirror raw unmirrored webcam coordinates mathematically inside HandGestureEngine (zero canvas flip)
+const gestureEngine = new HandGestureEngine({ mirrorX: true });
 const handednessSlotPool: [HandednessInfo, HandednessInfo] = [
   { label: '', score: 0 },
   { label: '', score: 0 }
@@ -59,7 +71,7 @@ const frameMetaScratch: HandFrameMetadata = {
   handedness: handednessScratch
 };
 
-function disposeLandmarker(): void {
+function disposeLandmarker(clearVision = true): void {
   if (landmarker) {
     try {
       landmarker.close();
@@ -68,8 +80,54 @@ function disposeLandmarker(): void {
     }
     landmarker = null;
   }
+  if (clearVision) {
+    cachedVision = null;
+  }
+  downscaleCtx = null;
+  downscaleCanvas = null;
   gestureEngine.reset();
   lastVideoTimestampMs = -1;
+}
+
+async function buildLandmarker(
+  vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>,
+  modelAssetPath: string,
+  delegate: HandLandmarkerDelegate
+): Promise<HandLandmarker> {
+  return HandLandmarker.createFromOptions(vision, {
+    baseOptions: {
+      modelAssetPath,
+      delegate
+    },
+    runningMode: 'VIDEO',
+    numHands: 2,
+    minHandDetectionConfidence: HAND_LANDMARKER_CONFIDENCE.minHandDetectionConfidence,
+    minHandPresenceConfidence: HAND_LANDMARKER_CONFIDENCE.minHandPresenceConfidence,
+    minTrackingConfidence: HAND_LANDMARKER_CONFIDENCE.minTrackingConfidence
+  });
+}
+
+function prepareCompactInferenceSource(bitmap: ImageBitmap): ImageBitmap | OffscreenCanvas {
+  if (bitmap.width <= HAND_CAPTURE_MAX_EDGE && bitmap.height <= HAND_CAPTURE_MAX_EDGE) {
+    return bitmap;
+  }
+  if (typeof OffscreenCanvas === 'undefined') {
+    return bitmap;
+  }
+  const { width, height } = computeCompactCaptureDimensions(
+    bitmap.width,
+    bitmap.height,
+    HAND_CAPTURE_MAX_EDGE
+  );
+  if (!downscaleCanvas || downscaleCanvas.width !== width || downscaleCanvas.height !== height) {
+    downscaleCanvas = new OffscreenCanvas(width, height);
+    downscaleCtx = downscaleCanvas.getContext('2d', { alpha: false });
+  }
+  if (!downscaleCtx) {
+    return bitmap;
+  }
+  downscaleCtx.drawImage(bitmap, 0, 0, width, height);
+  return downscaleCanvas;
 }
 
 async function initHandLandmarker(wasmBaseUrl?: string, modelAssetPath?: string): Promise<void> {
@@ -95,29 +153,27 @@ async function initHandLandmarker(wasmBaseUrl?: string, modelAssetPath?: string)
     );
     if (disposed) return;
 
-    const created = await HandLandmarker.createFromOptions(vision, {
-      baseOptions: {
-        modelAssetPath: modelAssetPath || DEFAULT_HAND_MODEL_URL,
-        delegate: 'CPU'
-      },
-      runningMode: 'VIDEO',
-      numHands: 2,
-      minHandDetectionConfidence: HAND_LANDMARKER_CONFIDENCE.minHandDetectionConfidence,
-      minHandPresenceConfidence: HAND_LANDMARKER_CONFIDENCE.minHandPresenceConfidence,
-      minTrackingConfidence: HAND_LANDMARKER_CONFIDENCE.minTrackingConfidence
-    });
+    const resolvedModelPath = modelAssetPath || DEFAULT_HAND_MODEL_URL;
+    cachedVision = vision;
+    cachedModelAssetPath = resolvedModelPath;
+
+    const initRes = await createHandLandmarkerWithFallback(
+      (delegate) => buildLandmarker(vision, resolvedModelPath, delegate),
+      { preferGpu: true }
+    );
 
     if (disposed) {
-      created.close();
+      initRes.landmarker.close();
       return;
     }
 
-    landmarker = created;
+    landmarker = initRes.landmarker;
+    activeDelegate = initRes.delegate;
     gestureEngine.reset();
     lastVideoTimestampMs = -1;
-    workerCtx.postMessage({ type: 'READY', delegate: 'CPU' });
+    workerCtx.postMessage({ type: 'READY', delegate: activeDelegate });
   } catch (err) {
-    disposeLandmarker();
+    disposeLandmarker(true);
     workerCtx.postMessage({
       type: 'ERROR',
       reason: 'MEDIAPIPE_INIT_FAILED',
@@ -125,6 +181,33 @@ async function initHandLandmarker(wasmBaseUrl?: string, modelAssetPath?: string)
     });
   } finally {
     initializing = false;
+  }
+}
+
+async function fallbackRuntimeGpuToCpu(): Promise<void> {
+  if (recoveringToCpu || disposed || !cachedVision) return;
+  recoveringToCpu = true;
+  try {
+    disposeLandmarker(false);
+    const created = await buildLandmarker(cachedVision, cachedModelAssetPath, 'CPU');
+    if (disposed) {
+      created.close();
+      return;
+    }
+    landmarker = created;
+    activeDelegate = 'CPU';
+    gestureEngine.reset();
+    lastVideoTimestampMs = -1;
+    workerCtx.postMessage({ type: 'READY', delegate: 'CPU' });
+  } catch (err) {
+    disposeLandmarker(true);
+    workerCtx.postMessage({
+      type: 'ERROR',
+      reason: 'INFERENCE_ERROR',
+      message: err instanceof Error ? err.message : 'Hand tracking CPU fallback failed.'
+    });
+  } finally {
+    recoveringToCpu = false;
   }
 }
 
@@ -140,12 +223,13 @@ workerCtx.onmessage = (ev: MessageEvent<HandWorkerInMessage>) => {
     case 'FRAME': {
       const t0 = performance.now();
       try {
-        if (!landmarker || disposed) return;
+        if (!landmarker || disposed || recoveringToCpu) return;
         const rawTs = Number.isFinite(msg.timestampMs) ? Math.round(msg.timestampMs) : Math.round(t0);
         const monoTs = Math.max(lastVideoTimestampMs + 1, rawTs);
         lastVideoTimestampMs = monoTs;
 
-        const res = landmarker.detectForVideo(msg.bitmap, monoTs);
+        const source = prepareCompactInferenceSource(msg.bitmap);
+        const res = landmarker.detectForVideo(source as ImageBitmap, monoTs);
         const rawHandedness = res.handedness ?? res.handednesses;
         for (let i = 0; i < 2; i++) {
           const cat = rawHandedness?.[i]?.[0];
@@ -168,11 +252,24 @@ workerCtx.onmessage = (ev: MessageEvent<HandWorkerInMessage>) => {
         const inferenceMs = Math.max(1, Math.round(performance.now() - t0));
         workerCtx.postMessage({ type: 'RESULT', frame: gestureFrame, telemetry, inferenceMs });
       } catch (err) {
-        workerCtx.postMessage({
-          type: 'ERROR',
-          reason: 'INFERENCE_ERROR',
-          message: err instanceof Error ? err.message : 'Hand tracking inference failed.'
-        });
+        if (activeDelegate === 'GPU' && cachedVision && !disposed) {
+          // Silent runtime recovery from GPU delegate failure to CPU delegate
+          const empty = gestureEngine.processFrame([], Math.max(lastVideoTimestampMs + 1, Math.round(t0)));
+          const { telemetry, ...gestureFrame } = empty;
+          workerCtx.postMessage({
+            type: 'RESULT',
+            frame: gestureFrame,
+            telemetry,
+            inferenceMs: Math.max(1, Math.round(performance.now() - t0))
+          });
+          void fallbackRuntimeGpuToCpu();
+        } else {
+          workerCtx.postMessage({
+            type: 'ERROR',
+            reason: 'INFERENCE_ERROR',
+            message: err instanceof Error ? err.message : 'Hand tracking inference failed.'
+          });
+        }
       } finally {
         msg.bitmap.close();
       }
@@ -186,7 +283,7 @@ workerCtx.onmessage = (ev: MessageEvent<HandWorkerInMessage>) => {
 
     case 'DISPOSE':
       disposed = true;
-      disposeLandmarker();
+      disposeLandmarker(true);
       break;
   }
 };

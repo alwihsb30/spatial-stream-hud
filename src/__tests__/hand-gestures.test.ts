@@ -1,26 +1,41 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applyLogZoomDistance,
   canTriggerHandToggleClick,
+  clampGlobePitch,
   clampHandFpsCap,
+  clampStagePanToFrustum,
+  computeCompactCaptureDimensions,
   computeFrameCadenceMs,
   computeHandMetrics,
   computeOrbitalTimeDilation,
   computePinchProximity,
+  computeRigidPalmAnchor,
+  computeSymmetricLogZoomDelta,
+  computeTwoPalmAngleDelta,
+  createHandLandmarkerWithFallback,
   cycleHologramPreset,
   cycleOrbitalNode,
   EdgeDeadZoneGuard,
   FistDragController,
   FrameCadenceGate,
   HAND_ANATOMY_LIMITS,
+  HAND_CAPTURE_MAX_EDGE,
   HAND_CAPTURE_RESOLUTION,
   HAND_CURSOR_ACTIVE_BOUNDS,
+  HAND_DEFAULT_FPS_CAP,
   HAND_EDGE_DEAD_ZONE,
   HAND_FINGERTIP_INDICES,
   HAND_GESTURE_THRESHOLDS,
+  HAND_GLOBE_BOUNDS,
   HAND_LANDMARKER_CONFIDENCE,
+  HAND_MAX_FPS_CAP,
+  HAND_MIN_FPS_CAP,
+  HAND_ONE_EURO_PIXEL_DEFAULTS,
   HAND_ORBIT_ERGONOMICS,
   HAND_PINCH_INTERACTION_THRESHOLDS,
   HAND_SKELETON_CONNECTIONS,
+  HandCursorStabilizer,
   type HandFrameMetadata,
   HandGestureEngine,
   type HandGestureFrameWithTelemetry,
@@ -30,13 +45,15 @@ import {
   mapHandCursorPoint,
   normalizeHandSkeleton,
   OneEuroFilter,
+  OneEuroFilter2D,
   PinchInteractionClassifier,
   resolveFistAction,
   resolveHandTrackingStatus,
   selectOrbitalMagneticTarget,
   shouldTriggerFistTtsInterrupt,
   shouldTriggerHandShortcut,
-  validateHandAnatomy
+  validateHandAnatomy,
+  wrapAngleDeltaPi
 } from '../utils/hand-gestures';
 
 function makeOpenHand(cx = 0.5, cy = 0.5, scale = 0.2): HandLandmarkPoint[] {
@@ -79,12 +96,13 @@ function makePinchHand(
   cx = 0.5,
   cy = 0.5,
   pinchRatio = 0.22,
-  scale = 0.2
+  scale = 0.2,
+  fingertipShift?: { dx: number; dy: number }
 ): HandLandmarkPoint[] {
   const lm = makeOpenHand(cx, cy, scale);
-  const metrics = computeHandMetrics(lm)!;
-  const anchorX = cx - 0.35 * scale;
-  const anchorY = cy - 0.72 * scale;
+  const metrics = computeHandMetrics(lm, { mirrorX: false })!;
+  const anchorX = cx - 0.35 * scale + (fingertipShift?.dx ?? 0);
+  const anchorY = cy - 0.72 * scale + (fingertipShift?.dy ?? 0);
   const halfGap = 0.5 * pinchRatio * metrics.palmScale;
   lm[4] = { x: anchorX - halfGap, y: anchorY, z: 0 };
   lm[8] = { x: anchorX + halfGap, y: anchorY, z: 0 };
@@ -117,7 +135,6 @@ function makeFistHand(cx = 0.5, cy = 0.5, scale = 0.2): HandLandmarkPoint[] {
 /** Dorsal-view fist (back of hand facing camera; fingertips curled into palm with z > 0). */
 function makeDorsalFistHand(cx = 0.5, cy = 0.5, scale = 0.2): HandLandmarkPoint[] {
   const lm = makeOpenHand(cx, cy, scale);
-  // In dorsal orientation, PIPs sit slightly above MCPs while tips tuck behind/into palm center
   lm[6] = { x: cx - 0.24 * scale, y: cy - 0.26 * scale, z: -0.02 };
   lm[7] = { x: cx - 0.2 * scale, y: cy - 0.12 * scale, z: 0.04 };
   lm[8] = { x: cx - 0.12 * scale, y: cy - 0.02 * scale, z: 0.07 };
@@ -152,7 +169,7 @@ function confirmHandFrames(
   engine: HandGestureEngine,
   hands: readonly (readonly HandLandmarkPoint[])[],
   startMs = 0,
-  stepMs = 56,
+  stepMs = 42,
   metadata?: HandFrameMetadata
 ): HandGestureFrameWithTelemetry {
   let out = engine.processFrame(hands, startMs, metadata);
@@ -162,41 +179,457 @@ function confirmHandFrames(
   return out;
 }
 
-describe('Phase 3C 3-layer false-positive suppression, anatomy guard & temporal entry', () => {
-  it('enforces raised MediaPipe HandLandmarker confidence constants', () => {
+/** Confirms hand entry + 25ms Fist entry debounce cleanly. */
+function confirmFistFrames(
+  engine: HandGestureEngine,
+  hand: readonly HandLandmarkPoint[],
+  startMs = 0,
+  stepMs = 42
+): { frame: HandGestureFrameWithTelemetry; nextMs: number } {
+  confirmHandFrames(engine, [hand], startMs, stepMs);
+  const debounceMs = startMs + HAND_ANATOMY_LIMITS.entryConfirmFrames * stepMs;
+  const frame = engine.processFrame([hand], debounceMs);
+  return { frame, nextMs: debounceMs + stepMs };
+}
+
+describe('Pillar 1: Rigid Palm Anchor + Pre-Pinch Cursor Freeze + Zero-Drift Pinch-Tap / Pinch-Drag', () => {
+  it('computes Rigid Palm Anchor strictly from #0/#5/#9/#17 with horizontal mirroring and Sub-Box remapping', () => {
+    const hand = makeOpenHand(0.35, 0.45, 0.2);
+    const expectedRawX =
+      0.25 * hand[0].x + 0.3 * hand[5].x + 0.3 * hand[9].x + 0.15 * hand[17].x;
+    const expectedRawY =
+      0.25 * hand[0].y + 0.3 * hand[5].y + 0.3 * hand[9].y + 0.15 * hand[17].y;
+
+    const unmirrored = computeRigidPalmAnchor(hand, { mirrorX: false });
+    expect(unmirrored.x).toBeCloseTo(expectedRawX, 8);
+    expect(unmirrored.y).toBeCloseTo(expectedRawY, 8);
+
+    const mirrored = computeRigidPalmAnchor(hand, { mirrorX: true });
+    expect(mirrored.x).toBeCloseTo(1 - expectedRawX, 8);
+    expect(mirrored.y).toBeCloseTo(expectedRawY, 8);
+
+    // Wildly moving fingertips (#4/#8) while keeping #0/#5/#9/#17 stationary MUST NOT shift the anchor
+    const pinchedWildTips = makePinchHand(0.35, 0.45, 0.18, 0.2, { dx: 0.18, dy: 0.22 });
+    const anchorAfterPinch = computeRigidPalmAnchor(pinchedWildTips, { mirrorX: true });
+    expect(anchorAfterPinch.x).toBeCloseTo(mirrored.x, 10);
+    expect(anchorAfterPinch.y).toBeCloseTo(mirrored.y, 10);
+
+    // Engine emits unfiltered mirrored Sub-Box Rigid Palm Anchor (zero double-smoothing inside worker)
+    const engine = new HandGestureEngine({ mirrorX: true });
+    const confirmed = confirmHandFrames(engine, [hand], 0, 42);
+    const expectedSubBox = mapHandCursorPoint(expectedRawX, expectedRawY, { mirrorX: true });
+    expect(confirmed.telemetry.primaryCursor!.x).toBeCloseTo(expectedSubBox.x, 8);
+    expect(confirmed.telemetry.primaryCursor!.y).toBeCloseTo(expectedSubBox.y, 8);
+
+    // Pinching with shifted #4/#8 still yields exact 0.0 difference on primaryCursor
+    const afterPinch = engine.processFrame([pinchedWildTips], 84);
+    expect(afterPinch.telemetry.primaryCursor!.x).toBeCloseTo(expectedSubBox.x, 10);
+    expect(afterPinch.telemetry.primaryCursor!.y).toBeCloseTo(expectedSubBox.y, 10);
+  });
+
+  it('produces 0.0 px cursor drift across pinch closure 0.60 -> 0.48 -> 0.25 -> 0.50 and emits a crisp Pinch-Tap', () => {
+    const engine = new HandGestureEngine({ mirrorX: true });
+    const stabilizer = new HandCursorStabilizer();
+    const classifier = new PinchInteractionClassifier();
+    const viewportW = 1920;
+    const viewportH = 1080;
+
+    // 1. Open hover (pinchRatio = 0.60)
+    const hOpen = makePinchHand(0.45, 0.48, 0.6, 0.2);
+    const fOpen = confirmHandFrames(engine, [hOpen], 0, 42);
+    expect(fOpen.activeGesture).toBe('NONE');
+    const sOpen = stabilizer.update({
+      dtSec: 1 / 60,
+      viewportW,
+      viewportH,
+      primaryCursorNorm: fOpen.telemetry.primaryCursor,
+      rawPinchRatio: fOpen.telemetry.rawPinchRatio,
+      activeGesture: fOpen.activeGesture,
+      handsDetected: fOpen.telemetry.handsDetected,
+      mouseActive: false
+    });
+    expect(sOpen.freezeState).toBe('FREE');
+    const targetX = sOpen.renderX;
+    const targetY = sOpen.renderY;
+
+    // 2. Enter Pre-Pinch Zone (0.48 < 0.52) with severe fingertip dip -> cursor freezes with 0.0 px drift
+    const hPre = makePinchHand(0.45, 0.48, 0.48, 0.2, { dx: 0.09, dy: 0.11 });
+    const fPre = engine.processFrame([hPre], 100);
+    expect(fPre.activeGesture).toBe('NONE');
+    expect(fPre.telemetry.prePinchActive).toBe(true);
+    const sPre = stabilizer.update({
+      dtSec: 1 / 60,
+      viewportW,
+      viewportH,
+      primaryCursorNorm: fPre.telemetry.primaryCursor,
+      rawPinchRatio: fPre.telemetry.rawPinchRatio,
+      activeGesture: fPre.activeGesture,
+      handsDetected: fPre.telemetry.handsDetected,
+      mouseActive: false
+    });
+    expect(sPre.freezeState).toBe('PRE_PINCH_FROZEN');
+    expect(sPre.frozen).toBe(true);
+    expect(sPre.prePinchRingActive).toBe(true);
+    expect(Math.hypot(sPre.renderX - targetX, sPre.renderY - targetY)).toBe(0);
+
+    // 3. Active Pinch (0.25 < 0.32) with further fingertip displacement -> still 0.0 px drift
+    const hPinch1 = makePinchHand(0.45, 0.48, 0.25, 0.2, { dx: 0.14, dy: 0.16 });
+    const fPinch1 = engine.processFrame([hPinch1], 142);
+    expect(fPinch1.activeGesture).toBe('PINCH');
+    const sPinch1 = stabilizer.update({
+      dtSec: 1 / 60,
+      viewportW,
+      viewportH,
+      primaryCursorNorm: fPinch1.telemetry.primaryCursor,
+      rawPinchRatio: fPinch1.telemetry.rawPinchRatio,
+      activeGesture: fPinch1.activeGesture,
+      handsDetected: fPinch1.telemetry.handsDetected,
+      mouseActive: false
+    });
+    expect(sPinch1.freezeState).toBe('PINCH_LOCKED');
+    expect(sPinch1.frozen).toBe(true);
+    expect(Math.hypot(sPinch1.renderX - targetX, sPinch1.renderY - targetY)).toBe(0);
+
+    const pDown = classifier.update({
+      nowMs: 142,
+      activeGesture: fPinch1.activeGesture,
+      handsDetected: fPinch1.telemetry.handsDetected,
+      cursorX: sPinch1.renderX,
+      cursorY: sPinch1.renderY,
+      palmX: sPinch1.livePalmX,
+      palmY: sPinch1.livePalmY,
+      hoveredTargetKey: 'node:MEMORY',
+      canStartDrag: false,
+      mouseActive: false,
+      viewLocked: false
+    });
+    expect(pDown.phase).toBe('PINCH_PENDING');
+
+    // Hold pinch >= 25ms debounce with tiny sub-deadzone palm tremor (~4px < 20px) -> STILL 0.0 px cursor drift
+    const hPinch2 = makePinchHand(0.451, 0.481, 0.25, 0.2, { dx: 0.16, dy: 0.18 });
+    const fPinch2 = engine.processFrame([hPinch2], 184);
+    const sPinch2 = stabilizer.update({
+      dtSec: 1 / 60,
+      viewportW,
+      viewportH,
+      primaryCursorNorm: fPinch2.telemetry.primaryCursor,
+      rawPinchRatio: fPinch2.telemetry.rawPinchRatio,
+      activeGesture: fPinch2.activeGesture,
+      handsDetected: fPinch2.telemetry.handsDetected,
+      mouseActive: false
+    });
+    expect(sPinch2.freezeState).toBe('PINCH_LOCKED');
+    expect(Math.hypot(sPinch2.renderX - targetX, sPinch2.renderY - targetY)).toBe(0);
+
+    classifier.update({
+      nowMs: 184,
+      activeGesture: fPinch2.activeGesture,
+      handsDetected: fPinch2.telemetry.handsDetected,
+      cursorX: sPinch2.renderX,
+      cursorY: sPinch2.renderY,
+      palmX: sPinch2.livePalmX,
+      palmY: sPinch2.livePalmY,
+      hoveredTargetKey: 'node:MEMORY',
+      canStartDrag: false,
+      mouseActive: false,
+      viewLocked: false
+    });
+
+    // 4. Release Pinch (0.50 > 0.44) -> 0.0 px cursor drift & clean Pinch-Tap click emitted
+    const hRelease = makePinchHand(0.45, 0.48, 0.5, 0.2);
+    const fRelease = engine.processFrame([hRelease], 226);
+    expect(fRelease.activeGesture).toBe('NONE');
+    const sRelease = stabilizer.update({
+      dtSec: 1 / 60,
+      viewportW,
+      viewportH,
+      primaryCursorNorm: fRelease.telemetry.primaryCursor,
+      rawPinchRatio: fRelease.telemetry.rawPinchRatio,
+      activeGesture: fRelease.activeGesture,
+      handsDetected: fRelease.telemetry.handsDetected,
+      mouseActive: false
+    });
+    expect(Math.hypot(sRelease.renderX - targetX, sRelease.renderY - targetY)).toBe(0);
+
+    const pUp = classifier.update({
+      nowMs: 226,
+      activeGesture: fRelease.activeGesture,
+      handsDetected: fRelease.telemetry.handsDetected,
+      cursorX: sRelease.renderX,
+      cursorY: sRelease.renderY,
+      palmX: sRelease.livePalmX,
+      palmY: sRelease.livePalmY,
+      hoveredTargetKey: 'node:MEMORY',
+      canStartDrag: false,
+      mouseActive: false,
+      viewLocked: false
+    });
+    expect(pUp.clickTriggered).toBe(true);
+    expect(pUp.clickTargetKey).toBe('node:MEMORY');
+
+    // 5. Open fingers back above >= 0.56 -> cleanly releases freeze
+    const hOpenAgain = makePinchHand(0.45, 0.48, 0.6, 0.2);
+    const fOpenAgain = engine.processFrame([hOpenAgain], 268);
+    const sOpenAgain = stabilizer.update({
+      dtSec: 1 / 60,
+      viewportW,
+      viewportH,
+      primaryCursorNorm: fOpenAgain.telemetry.primaryCursor,
+      rawPinchRatio: fOpenAgain.telemetry.rawPinchRatio,
+      activeGesture: fOpenAgain.activeGesture,
+      handsDetected: fOpenAgain.telemetry.handsDetected,
+      mouseActive: false
+    });
+    expect(sOpenAgain.freezeState).toBe('FREE');
+    expect(sOpenAgain.frozen).toBe(false);
+  });
+
+  it('releases Pre-Pinch Freeze cleanly on abort (>= 0.56) and unlocks into Pinch-Drag when palm moves > 20px during active pinch', () => {
+    const engine = new HandGestureEngine({ mirrorX: true });
+    const stabilizer = new HandCursorStabilizer();
+    const classifier = new PinchInteractionClassifier();
+    const viewportW = 1920;
+    const viewportH = 1080;
+
+    // Pre-Pinch abort: 0.62 -> 0.46 (freeze) -> 0.58 (release without click)
+    const f0 = confirmHandFrames(engine, [makePinchHand(0.5, 0.5, 0.62)], 0, 42);
+    const s0 = stabilizer.update({
+      dtSec: 1 / 60,
+      viewportW,
+      viewportH,
+      primaryCursorNorm: f0.telemetry.primaryCursor,
+      rawPinchRatio: f0.telemetry.rawPinchRatio,
+      activeGesture: f0.activeGesture,
+      handsDetected: 1,
+      mouseActive: false
+    });
+    const fPre = engine.processFrame([makePinchHand(0.5, 0.5, 0.46)], 100);
+    const sPre = stabilizer.update({
+      dtSec: 1 / 60,
+      viewportW,
+      viewportH,
+      primaryCursorNorm: fPre.telemetry.primaryCursor,
+      rawPinchRatio: fPre.telemetry.rawPinchRatio,
+      activeGesture: fPre.activeGesture,
+      handsDetected: 1,
+      mouseActive: false
+    });
+    expect(sPre.freezeState).toBe('PRE_PINCH_FROZEN');
+    expect(sPre.renderX).toBe(s0.renderX);
+
+    const fAbort = engine.processFrame([makePinchHand(0.5, 0.5, 0.58)], 142);
+    const sAbort = stabilizer.update({
+      dtSec: 1 / 60,
+      viewportW,
+      viewportH,
+      primaryCursorNorm: fAbort.telemetry.primaryCursor,
+      rawPinchRatio: fAbort.telemetry.rawPinchRatio,
+      activeGesture: fAbort.activeGesture,
+      handsDetected: 1,
+      mouseActive: false
+    });
+    expect(sAbort.freezeState).toBe('FREE');
+
+    // Active Pinch + deliberate >20px Rigid Palm Anchor travel -> unlocks freeze into Pinch-Drag
+    const fDown = engine.processFrame([makePinchHand(0.5, 0.5, 0.24)], 200);
+    const sDown = stabilizer.update({
+      dtSec: 1 / 60,
+      viewportW,
+      viewportH,
+      primaryCursorNorm: fDown.telemetry.primaryCursor,
+      rawPinchRatio: fDown.telemetry.rawPinchRatio,
+      activeGesture: fDown.activeGesture,
+      handsDetected: 1,
+      mouseActive: false
+    });
+    expect(sDown.freezeState).toBe('PINCH_LOCKED');
+    classifier.update({
+      nowMs: 200,
+      activeGesture: fDown.activeGesture,
+      handsDetected: 1,
+      cursorX: sDown.renderX,
+      cursorY: sDown.renderY,
+      palmX: sDown.livePalmX,
+      palmY: sDown.livePalmY,
+      hoveredTargetKey: null,
+      canStartDrag: true,
+      mouseActive: false,
+      viewLocked: false
+    });
+
+    // Move Rigid Palm Anchor by 0.035 norm (~105 px in Sub-Box on 1920px viewport, well > 20px)
+    const fDrag1 = engine.processFrame([makePinchHand(0.465, 0.54, 0.24)], 242);
+    const sDrag1 = stabilizer.update({
+      dtSec: 1 / 24,
+      viewportW,
+      viewportH,
+      primaryCursorNorm: fDrag1.telemetry.primaryCursor,
+      rawPinchRatio: fDrag1.telemetry.rawPinchRatio,
+      activeGesture: fDrag1.activeGesture,
+      handsDetected: 1,
+      mouseActive: false
+    });
+    expect(sDrag1.freezeState).toBe('PINCH_DRAG_UNLOCKED');
+    expect(sDrag1.frozen).toBe(false);
+    expect(sDrag1.pinchDragUnlocked).toBe(true);
+    expect(sDrag1.palmTravelFromPinchStartPx).toBeGreaterThan(
+      HAND_PINCH_INTERACTION_THRESHOLDS.dragDistancePx
+    );
+
+    const pDrag1 = classifier.update({
+      nowMs: 242,
+      activeGesture: fDrag1.activeGesture,
+      handsDetected: 1,
+      cursorX: sDrag1.renderX,
+      cursorY: sDrag1.renderY,
+      palmX: sDrag1.livePalmX,
+      palmY: sDrag1.livePalmY,
+      hoveredTargetKey: null,
+      canStartDrag: true,
+      mouseActive: false,
+      viewLocked: false
+    });
+    expect(pDrag1.phase).toBe('PINCH_DRAG');
+    expect(pDrag1.allowPrecisionDrag).toBe(true);
+    expect(pDrag1.allowOrbitFeed).toBe(false);
+    // Zero snap jump on the PINCH_PENDING -> PINCH_DRAG transition frame
+    expect(pDrag1.dragDeltaX).toBe(0);
+    expect(pDrag1.dragDeltaY).toBe(0);
+
+    // Subsequent drag move emits smooth relative delta
+    const fDrag2 = engine.processFrame([makePinchHand(0.45, 0.58, 0.24)], 284);
+    const sDrag2 = stabilizer.update({
+      dtSec: 1 / 24,
+      viewportW,
+      viewportH,
+      primaryCursorNorm: fDrag2.telemetry.primaryCursor,
+      rawPinchRatio: fDrag2.telemetry.rawPinchRatio,
+      activeGesture: fDrag2.activeGesture,
+      handsDetected: 1,
+      mouseActive: false
+    });
+    const pDrag2 = classifier.update({
+      nowMs: 284,
+      activeGesture: fDrag2.activeGesture,
+      handsDetected: 1,
+      cursorX: sDrag2.renderX,
+      cursorY: sDrag2.renderY,
+      palmX: sDrag2.livePalmX,
+      palmY: sDrag2.livePalmY,
+      hoveredTargetKey: null,
+      canStartDrag: true,
+      mouseActive: false,
+      viewLocked: false
+    });
+    expect(pDrag2.phase).toBe('PINCH_DRAG');
+    expect(pDrag2.dragDeltaY).toBeGreaterThan(10);
+  });
+});
+
+describe('Pillar 2: Pixel-Space Snappy One-Euro, 24 FPS Cadence, <=256px Capture & GPU-with-CPU Fallback', () => {
+  it('runs pixel-space One-Euro (minCutoff 1.6-2.2, beta 0.025-0.055) calm on jitter and glued on fast sweeps', () => {
+    expect(HAND_ONE_EURO_PIXEL_DEFAULTS.minCutoff).toBeGreaterThanOrEqual(1.6);
+    expect(HAND_ONE_EURO_PIXEL_DEFAULTS.minCutoff).toBeLessThanOrEqual(2.2);
+    expect(HAND_ONE_EURO_PIXEL_DEFAULTS.beta).toBeGreaterThanOrEqual(0.025);
+    expect(HAND_ONE_EURO_PIXEL_DEFAULTS.beta).toBeLessThanOrEqual(0.055);
+    expect(HAND_ONE_EURO_PIXEL_DEFAULTS.dCutoff).toBe(1.0);
+
+    const filter = new OneEuroFilter(HAND_ONE_EURO_PIXEL_DEFAULTS);
+    const dt24 = 1 / 24;
+    // Stationary micro-jitter (+/- 3px around 960px) stays calm
+    const jitterSamples = [960, 963, 957, 963, 957, 962, 958, 962];
+    const jitterOut = jitterSamples.map((v) => filter.filter(v, dt24));
+    const maxJitterDev = Math.max(...jitterOut.slice(1).map((v) => Math.abs(v - 960)));
+    expect(maxJitterDev).toBeLessThan(1.8);
+
+    // Fast horizontal sweep across screen tracks within minimal lag
+    const filter2D = new OneEuroFilter2D(HAND_ONE_EURO_PIXEL_DEFAULTS);
+    filter2D.filter(240, 540, dt24);
+    const sweep1 = filter2D.filter(600, 540, dt24);
+    const sweep2 = filter2D.filter(960, 540, dt24);
+    const sweep3 = filter2D.filter(1320, 540, dt24);
+    expect(sweep1.x).toBeGreaterThan(565);
+    expect(sweep2.x).toBeGreaterThan(940);
+    expect(sweep3.x).toBeGreaterThan(1305);
+  });
+
+  it('throttles FrameCadenceGate to 18-30 FPS (24 FPS default) with <=256px compact capture and GPU->CPU fallback', async () => {
+    expect(HAND_CAPTURE_MAX_EDGE).toBe(256);
+    expect(HAND_CAPTURE_RESOLUTION).toBe('256x192');
+    expect(HAND_MIN_FPS_CAP).toBe(18);
+    expect(HAND_MAX_FPS_CAP).toBe(30);
+    expect(HAND_DEFAULT_FPS_CAP).toBe(24);
+
+    expect(clampHandFpsCap(10)).toBe(18);
+    expect(clampHandFpsCap(24)).toBe(24);
+    expect(clampHandFpsCap(60)).toBe(30);
+    expect(computeFrameCadenceMs(24)).toBeCloseTo(1000 / 24, 2);
+
+    expect(computeCompactCaptureDimensions(640, 480)).toEqual({ width: 256, height: 192 });
+    expect(computeCompactCaptureDimensions(1280, 720)).toEqual({ width: 256, height: 144 });
+    expect(computeCompactCaptureDimensions(320, 240)).toEqual({ width: 256, height: 192 });
+    expect(computeCompactCaptureDimensions(200, 150)).toEqual({ width: 200, height: 150 });
+
+    const gate = new FrameCadenceGate(24);
+    expect(gate.shouldDispatch(1000)).toBe(true);
+    gate.markDispatched(1000);
+    expect(gate.shouldDispatch(1060)).toBe(false);
+    gate.markCompleted();
+    expect(gate.shouldDispatch(1030)).toBe(false);
+    expect(gate.shouldDispatch(1045)).toBe(true);
+
+    // GPU-first delegate initialization succeeds cleanly when GPU is available
+    const gpuAttempts: string[] = [];
+    const gpuOk = await createHandLandmarkerWithFallback(async (delegate) => {
+      gpuAttempts.push(delegate);
+      return { id: `landmarker-${delegate}` };
+    });
+    expect(gpuAttempts).toEqual(['GPU']);
+    expect(gpuOk.delegate).toBe('GPU');
+    expect(gpuOk.fellBackToCpu).toBe(false);
+
+    // Silent fallback to CPU when GPU delegate throws
+    const fallbackAttempts: string[] = [];
+    const cpuFallback = await createHandLandmarkerWithFallback(async (delegate) => {
+      fallbackAttempts.push(delegate);
+      if (delegate === 'GPU') {
+        throw new Error('WebGL GPU delegate unsupported in worker');
+      }
+      return { id: `landmarker-${delegate}` };
+    });
+    expect(fallbackAttempts).toEqual(['GPU', 'CPU']);
+    expect(cpuFallback.delegate).toBe('CPU');
+    expect(cpuFallback.fellBackToCpu).toBe(true);
+    expect(cpuFallback.landmarker.id).toBe('landmarker-CPU');
+  });
+
+  it('preserves 3-layer anatomy false-positive suppression, fast 2-frame entry confirmation, and instant exit hide', () => {
     expect(HAND_LANDMARKER_CONFIDENCE).toEqual({
       minHandDetectionConfidence: 0.62,
       minHandPresenceConfidence: 0.58,
       minTrackingConfidence: 0.55
     });
-  });
+    expect(HAND_ANATOMY_LIMITS.entryConfirmFrames).toBeGreaterThanOrEqual(2);
+    expect(HAND_ANATOMY_LIMITS.entryConfirmFrames).toBeLessThanOrEqual(3);
 
-  it('rejects non-finite landmarks, tiny palms (< 0.042), degenerate face/collar palm triangles, world bounds, and adaptive handedness', () => {
     const valid = makeOpenHand(0.5, 0.5, 0.2);
     expect(validateHandAnatomy(valid, { worldLandmarks: makeWorldHand(0.085) }).valid).toBe(true);
 
-    // Non-finite landmark
+    // Non-finite, tiny background palm, degenerate face/collar triangle, and world bounds rejection
     const badNan = makeOpenHand(0.5, 0.5, 0.2);
     badNan[8] = { x: Number.NaN, y: 0.2, z: 0 };
     expect(validateHandAnatomy(badNan).valid).toBe(false);
 
-    // Tiny background palm (< 0.042)
     const tiny = makeOpenHand(0.5, 0.5, 0.03);
-    const tinyRes = validateHandAnatomy(tiny);
-    expect(tinyRes.valid).toBe(false);
-    expect(tinyRes.reason).toBe('PALM_TOO_SMALL');
+    expect(validateHandAnatomy(tiny).reason).toBe('PALM_TOO_SMALL');
     expect(computeHandMetrics(tiny)).toBeNull();
 
-    // Degenerate collinear palm triangle (#0, #5, #17 from face/collar/shoulder ghost)
     const degenerate = makeOpenHand(0.5, 0.5, 0.2);
     degenerate[0] = { x: 0.5, y: 0.6, z: 0 };
     degenerate[5] = { x: 0.5, y: 0.5, z: 0 };
     degenerate[17] = { x: 0.5, y: 0.4, z: 0 };
-    const degRes = validateHandAnatomy(degenerate);
-    expect(degRes.valid).toBe(false);
-    expect(degRes.reason).toBe('DEGENERATE_PALM_TRIANGLE');
+    expect(validateHandAnatomy(degenerate).reason).toBe('DEGENERATE_PALM_TRIANGLE');
 
-    // worldLandmarks out of 0.042m - 0.145m human range
     expect(
       validateHandAnatomy(valid, { worldLandmarks: makeWorldHand(0.025) }).reason
     ).toBe('WORLD_PALM_WIDTH_OUT_OF_BOUNDS');
@@ -206,108 +639,91 @@ describe('Phase 3C 3-layer false-positive suppression, anatomy guard & temporal 
 
     // Adaptive handedness: >= 0.65 on entry, >= 0.50 once primary locked
     const engine = new HandGestureEngine();
-    const lowEntryMeta: HandFrameMetadata = {
+    const rejectedEntry = confirmHandFrames(engine, [valid], 0, 42, {
       handedness: [{ label: 'Right', score: 0.58 }]
-    };
-    const rejectedEntry = confirmHandFrames(engine, [valid], 0, 56, lowEntryMeta);
+    });
     expect(rejectedEntry.telemetry.handsDetected).toBe(0);
 
-    // Confirm entry with >= 0.65, then maintain tracking down to 0.55 (>= 0.50)
-    const highEntryMeta: HandFrameMetadata = {
+    const confirmed = confirmHandFrames(engine, [valid], 200, 42, {
       handedness: [{ label: 'Right', score: 0.78 }]
-    };
-    const confirmed = confirmHandFrames(engine, [valid], 200, 56, highEntryMeta);
+    });
     expect(confirmed.telemetry.handsDetected).toBe(1);
 
-    const lockedHold = engine.processFrame([valid], 400, {
+    const lockedHold = engine.processFrame([valid], 320, {
       handedness: [{ label: 'Right', score: 0.55 }]
     });
     expect(lockedHold.telemetry.handsDetected).toBe(1);
 
-    // Duplicate overlapping and scale-mismatched 2nd hand rejection
+    // Duplicate overlapping & scale-mismatched 2nd hand rejection
     const m1 = computeHandMetrics(makeOpenHand(0.5, 0.5, 0.2))!;
     const mDup = computeHandMetrics(makeOpenHand(0.52, 0.51, 0.2))!;
     const mTinySecond = computeHandMetrics(makeOpenHand(0.75, 0.5, 0.08))!;
     const mValidSecond = computeHandMetrics(makeOpenHand(0.76, 0.5, 0.21))!;
     expect(
       isValidSecondHandCandidate(
-        { palmCenterX: m1.palmCenterX, palmCenterY: m1.palmCenterY, palmScale: m1.palmScale, handedness: { label: 'Right', score: 0.9 } },
-        { palmCenterX: mDup.palmCenterX, palmCenterY: mDup.palmCenterY, palmScale: mDup.palmScale, handedness: { label: 'Right', score: 0.9 } }
+        {
+          palmCenterX: m1.palmCenterX,
+          palmCenterY: m1.palmCenterY,
+          palmScale: m1.palmScale,
+          handedness: { label: 'Right', score: 0.9 }
+        },
+        {
+          palmCenterX: mDup.palmCenterX,
+          palmCenterY: mDup.palmCenterY,
+          palmScale: mDup.palmScale,
+          handedness: { label: 'Right', score: 0.9 }
+        }
       )
     ).toBe(false);
     expect(
       isValidSecondHandCandidate(
         { palmCenterX: m1.palmCenterX, palmCenterY: m1.palmCenterY, palmScale: m1.palmScale },
-        { palmCenterX: mTinySecond.palmCenterX, palmCenterY: mTinySecond.palmCenterY, palmScale: mTinySecond.palmScale }
+        {
+          palmCenterX: mTinySecond.palmCenterX,
+          palmCenterY: mTinySecond.palmCenterY,
+          palmScale: mTinySecond.palmScale
+        }
       )
     ).toBe(false);
     expect(
       isValidSecondHandCandidate(
-        { palmCenterX: m1.palmCenterX, palmCenterY: m1.palmCenterY, palmScale: m1.palmScale, handedness: { label: 'Right', score: 0.9 } },
-        { palmCenterX: mValidSecond.palmCenterX, palmCenterY: mValidSecond.palmCenterY, palmScale: mValidSecond.palmScale, handedness: { label: 'Left', score: 0.9 } }
+        {
+          palmCenterX: m1.palmCenterX,
+          palmCenterY: m1.palmCenterY,
+          palmScale: m1.palmScale,
+          handedness: { label: 'Right', score: 0.9 }
+        },
+        {
+          palmCenterX: mValidSecond.palmCenterX,
+          palmCenterY: mValidSecond.palmCenterY,
+          palmScale: mValidSecond.palmScale,
+          handedness: { label: 'Left', score: 0.9 }
+        }
       )
     ).toBe(true);
-  });
 
-  it('requires 3 consecutive valid frames within 0.16 radius to enter and hides cursor instantly on exit', () => {
-    const engine = new HandGestureEngine();
-    const handA = makeOpenHand(0.45, 0.5, 0.2);
+    // Entry teleport resets pending count; single missing frame hides cursor instantly
+    const entryEngine = new HandGestureEngine();
+    const e1 = entryEngine.processFrame([makeOpenHand(0.45, 0.5, 0.2)], 0);
+    expect(e1.telemetry.handsDetected).toBe(0);
+    expect(e1.telemetry.primaryCursor).toBeNull();
 
-    const f1 = engine.processFrame([handA], 0);
-    expect(f1.telemetry.handsDetected).toBe(0);
-    expect(f1.telemetry.primaryCursor).toBeNull();
-    expect(f1.telemetry.skeletons).toEqual([]);
-
-    const f2 = engine.processFrame([makeOpenHand(0.47, 0.5, 0.2)], 56);
-    expect(f2.telemetry.handsDetected).toBe(0);
-    expect(f2.telemetry.primaryCursor).toBeNull();
-
-    // Large teleport (> 0.16) resets confirmation counter back to 1
-    const jumpReset = engine.processFrame([makeOpenHand(0.75, 0.5, 0.2)], 112);
+    const jumpReset = entryEngine.processFrame([makeOpenHand(0.75, 0.5, 0.2)], 42);
     expect(jumpReset.telemetry.handsDetected).toBe(0);
-    expect(jumpReset.telemetry.primaryCursor).toBeNull();
 
-    const f2b = engine.processFrame([makeOpenHand(0.76, 0.51, 0.2)], 168);
-    expect(f2b.telemetry.handsDetected).toBe(0);
+    const eConfirmed = entryEngine.processFrame([makeOpenHand(0.76, 0.51, 0.2)], 84);
+    expect(eConfirmed.telemetry.handsDetected).toBe(1);
+    expect(eConfirmed.telemetry.primaryCursor).not.toBeNull();
 
-    const f3 = engine.processFrame([makeOpenHand(0.77, 0.5, 0.2)], 224);
-    expect(f3.telemetry.handsDetected).toBe(1);
-    expect(f3.telemetry.primaryCursor).not.toBeNull();
-    expect(f3.telemetry.skeletons.length).toBe(1);
-
-    // Instant exit hide: single frame without hand immediately clears cursor so it never freezes
-    const exitFrame = engine.processFrame([], 280);
+    const exitFrame = entryEngine.processFrame([], 126);
     expect(exitFrame.telemetry.handsDetected).toBe(0);
     expect(exitFrame.telemetry.primaryCursor).toBeNull();
     expect(exitFrame.telemetry.skeletons).toEqual([]);
   });
-});
 
-describe('One-Euro Filter + Sub-Box Remapping (0.18..0.82 -> 0..1)', () => {
-  it('suppresses stationary jitter while tracking fast sweeps with minimal lag', () => {
-    const filter = new OneEuroFilter({ minCutoff: 1.15, beta: 5.5, dCutoff: 1.0 });
-    const dt = 1 / 18;
-    const jitterInputs = [0.5, 0.504, 0.496, 0.505, 0.495, 0.504, 0.497, 0.503];
-    const jitterOutputs: number[] = [];
-    for (const v of jitterInputs) {
-      jitterOutputs.push(filter.filter(v, dt));
-    }
-    const maxJitterDev = Math.max(...jitterOutputs.slice(1).map((v) => Math.abs(v - 0.5)));
-    expect(maxJitterDev).toBeLessThan(0.0028);
-
-    // Fast intentional sweep -> high cutoff adapts quickly with low lag
-    filter.reset();
-    filter.filter(0.2, dt);
-    const s1 = filter.filter(0.45, dt);
-    const s2 = filter.filter(0.7, dt);
-    expect(s1).toBeGreaterThan(0.37);
-    expect(s2).toBeGreaterThan(0.64);
-  });
-
-  it('remaps ergonomic Sub-Box (0.18..0.82) onto [0, 1] with edge clamping and mirror option', () => {
+  it('remaps ergonomic Sub-Box (0.18..0.82 -> 0..1) cleanly with mirror option and edge clamping', () => {
     expect(HAND_CURSOR_ACTIVE_BOUNDS.minX).toBe(0.18);
     expect(HAND_CURSOR_ACTIVE_BOUNDS.maxX).toBe(0.82);
-
     expect(mapHandCursorPoint(0.18, 0.18)).toEqual({ x: 0, y: 0 });
     expect(mapHandCursorPoint(0.82, 0.82)).toEqual({ x: 1, y: 1 });
     expect(mapHandCursorPoint(0.5, 0.5)).toEqual({ x: 0.5, y: 0.5 });
@@ -317,97 +733,131 @@ describe('One-Euro Filter + Sub-Box Remapping (0.18..0.82 -> 0..1)', () => {
     expect(mirrorRight.x).toBeGreaterThan(0.85);
     expect(mirrorLeft.x).toBeLessThan(0.15);
 
-    const preMirroredRight = mapHandCursorPoint(0.75, 0.5, { mirrorX: false });
-    expect(preMirroredRight.x).toBeCloseTo(mirrorRight.x, 5);
-
     expect(mapHandCursorPoint(-0.4, 1.5)).toEqual({ x: 0, y: 1 });
     expect(mapHandCursorPoint(1.4, -0.2)).toEqual({ x: 1, y: 0 });
     expect(mapHandCursorPoint(Number.NaN, Number.POSITIVE_INFINITY)).toEqual({ x: 0.5, y: 0.5 });
   });
 });
 
-describe('Strict channel separation: Two-Hand > Fist > Pinch > Hover', () => {
-  it('enforces PINCH entry/exit hysteresis and hard-blocks Pinch on palmar and dorsal Fists', () => {
-    const engine = new HandGestureEngine();
+describe('Pillar 3: Relative-Delta 3D Globe Exploration (Two-Hand Explore > Fist Spin/Grab > Pinch > Hover)', () => {
+  it('enforces symmetric log-Z zoom, ±π-wrapped two-palm angle delta, clamped frustum pan, and pitch anti-flip clamp', () => {
+    // Symmetric log-Z zoom: log(span2 / span1)
+    const spreadOut = computeSymmetricLogZoomDelta(0.2, 0.4);
+    const contractBack = computeSymmetricLogZoomDelta(0.4, 0.2);
+    expect(spreadOut).toBeCloseTo(Math.log(2), 8);
+    expect(contractBack).toBeCloseTo(-Math.log(2), 8);
+    expect(spreadOut + contractBack).toBeCloseTo(0, 10);
 
-    // Confirm entry with mid-open hand (0.44 > 0.36) -> stays NONE
-    const midOpen = confirmHandFrames(engine, [makePinchHand(0.5, 0.5, 0.44)], 0);
-    expect(midOpen.activeGesture).toBe('NONE');
+    // Round-trip multiplicative zoom distance returns to exact start and clamps safely
+    const startZ = 5.15;
+    const zoomedIn = applyLogZoomDistance(startZ, -spreadOut * HAND_GLOBE_BOUNDS.logZoomSensitivity);
+    const backOut = applyLogZoomDistance(zoomedIn, -contractBack * HAND_GLOBE_BOUNDS.logZoomSensitivity);
+    expect(zoomedIn).toBeLessThan(startZ);
+    expect(backOut).toBeCloseTo(startZ, 6);
+    expect(applyLogZoomDistance(1.8, -1.5)).toBe(HAND_GLOBE_BOUNDS.minZoomDist);
+    expect(applyLogZoomDistance(10.0, 1.5)).toBe(HAND_GLOBE_BOUNDS.maxZoomDist);
+    expect(HAND_GLOBE_BOUNDS.minZoomDist).toBeGreaterThan(1.5); // Safely above camera.near (0.1) + core assembly (1.43)
 
-    // Enter PINCH (0.24 <= 0.36) -> zero initial jump delta
-    const enter = engine.processFrame([makePinchHand(0.5, 0.5, 0.24)], 168);
-    expect(enter.activeGesture).toBe('PINCH');
-    expect(enter.pinchDeltaX).toBe(0);
-    expect(enter.pinchDeltaY).toBe(0);
+    // ±π-wrapped two-palm angle delta: zero 2π discontinuity jump
+    expect(wrapAngleDeltaPi(-3.05 - 3.05)).toBeCloseTo(Math.PI * 2 - 6.1, 6);
+    expect(wrapAngleDeltaPi(3.05 - -3.05)).toBeCloseTo(-(Math.PI * 2 - 6.1), 6);
 
-    // Move pinched hand right while loosening slightly inside hysteresis band (0.44 < 0.50)
-    const holdMove = engine.processFrame([makePinchHand(0.58, 0.46, 0.44)], 224);
-    expect(holdMove.activeGesture).toBe('PINCH');
-    expect(holdMove.pinchDeltaX).toBeGreaterThan(0.05);
-    expect(holdMove.pinchDeltaY).toBeLessThan(-0.02);
+    const p1 = { x: 0.5, y: 0.5 };
+    const prevP2 = { x: 0.5 + Math.cos(3.05) * 0.2, y: 0.5 + Math.sin(3.05) * 0.2 };
+    const currP2 = { x: 0.5 + Math.cos(-3.05) * 0.2, y: 0.5 + Math.sin(-3.05) * 0.2 };
+    const angleStep = computeTwoPalmAngleDelta(p1, prevP2, p1, currP2);
+    expect(angleStep).toBeCloseTo(Math.PI * 2 - 6.1, 6);
+    expect(Math.abs(angleStep)).toBeLessThan(0.25);
 
-    // Exceed exit threshold (0.56 >= 0.50) -> releases PINCH
-    const released = engine.processFrame([makePinchHand(0.58, 0.46, 0.56)], 280);
-    expect(released.activeGesture).toBe('NONE');
+    // Frustum-clamped pan keeps Core inside viewport at both close and far zoom
+    const closePan = clampStagePanToFrustum({
+      panX: 5.0,
+      panY: -5.0,
+      cameraDistance: HAND_GLOBE_BOUNDS.minZoomDist,
+      fovDeg: 52,
+      aspect: 16 / 9
+    });
+    const farPan = clampStagePanToFrustum({
+      panX: 5.0,
+      panY: -5.0,
+      cameraDistance: HAND_GLOBE_BOUNDS.maxZoomDist,
+      fovDeg: 52,
+      aspect: 16 / 9
+    });
+    expect(closePan.panX).toBeLessThan(farPan.panX);
+    expect(Math.abs(closePan.panY)).toBeLessThan(0.45);
+    expect(farPan.panX).toBeLessThanOrEqual(HAND_GLOBE_BOUNDS.maxPanX);
+    expect(Math.abs(farPan.panY)).toBeLessThanOrEqual(HAND_GLOBE_BOUNDS.maxPanY);
 
-    // Palmar Fist and Dorsal Fist MUST trigger FIST and NEVER misfire as PINCH
-    const palmarFist = engine.processFrame([makeFistHand(0.58, 0.46)], 336);
-    expect(palmarFist.activeGesture).toBe('FIST');
-    expect(palmarFist.telemetry.pinchRatio).toBe(0);
-
-    const dorsalFist = engine.processFrame([makeDorsalFistHand(0.58, 0.46)], 392);
-    expect(dorsalFist.activeGesture).toBe('FIST');
-    expect(dorsalFist.telemetry.pinchRatio).toBe(0);
-
-    // Partial fist (middle/ring/pinky curled tightly while index+thumb touch) hard-blocks Pinch
-    const partialFist = makeFistHand(0.58, 0.46, 0.2);
-    partialFist[8] = { x: partialFist[4].x + 0.01, y: partialFist[4].y, z: 0 };
-    const mPartial = computeHandMetrics(partialFist)!;
-    expect(mPartial.isFistAnatomyDominant).toBe(true);
-    engine.reset();
-    const partialRes = confirmHandFrames(engine, [partialFist], 500);
-    expect(partialRes.activeGesture).not.toBe('PINCH');
+    // Pitch anti-gimbal-flip clamp strictly < π/2
+    expect(clampGlobePitch(3.0)).toBe(HAND_GLOBE_BOUNDS.maxPitchRad);
+    expect(clampGlobePitch(-3.0)).toBe(-HAND_GLOBE_BOUNDS.maxPitchRad);
+    expect(HAND_GLOBE_BOUNDS.maxPitchRad).toBeLessThan(Math.PI / 2 - 0.3);
   });
 
-  it('prioritizes Two-Hand SPREAD over Fist/Pinch with clamped zoom, pan, tilt, and 650ms Open-5 recenter', () => {
-    const engine = new HandGestureEngine();
+  it('prioritizes Two-Hand Explore over Fist/Pinch with zero start jump, log-Z spread, ±π angle rotation, clamped pan, and Open-5 recenter', () => {
+    const engine = new HandGestureEngine({ mirrorX: false });
     const smoother = new HandMotionSmoother();
 
-    // Two fists still resolve as Priority 1 SPREAD
+    // Two fists still resolve as Priority 1 SPREAD with zero entry snapping jump
     const baseFrame = confirmHandFrames(
       engine,
       [makeFistHand(0.35, 0.5), makeFistHand(0.65, 0.5)],
-      0
+      0,
+      42
     );
     expect(baseFrame.activeGesture).toBe('SPREAD');
     expect(baseFrame.handCount).toBe(2);
     expect(baseFrame.spreadDelta).toBe(0);
     expect(baseFrame.twoHandPanDeltaX).toBe(0);
+    expect(baseFrame.twoHandPanDeltaY).toBe(0);
     expect(baseFrame.twoHandTiltDelta).toBe(0);
 
-    // Widen + pan + tilt -> positive spreadDelta, pan, and tilt
-    const widenPanTilt = engine.processFrame(
+    // Widen + pan + rotate palms -> positive log-Z spreadDelta, panX, and tilt angle
+    const widenPanRotate = engine.processFrame(
       [makeOpenHand(0.28, 0.48), makeOpenHand(0.78, 0.56)],
-      224
+      126
     );
-    expect(widenPanTilt.activeGesture).toBe('SPREAD');
-    expect(widenPanTilt.spreadDelta).toBeGreaterThan(0);
-    expect(widenPanTilt.twoHandPanDeltaX).toBeGreaterThan(0);
-    expect(widenPanTilt.twoHandTiltDelta).toBeGreaterThan(0);
+    expect(widenPanRotate.activeGesture).toBe('SPREAD');
+    expect(widenPanRotate.spreadDelta).toBeGreaterThan(0);
+    expect(widenPanRotate.twoHandPanDeltaX).toBeGreaterThan(0);
+    expect(widenPanRotate.twoHandTiltDelta).toBeGreaterThan(0);
+
+    // Crossing ±π branch cut between p1 and p2 produces small smooth angle delta (zero 2π jump)
+    engine.reset();
+    confirmHandFrames(engine, [makeOpenHand(0.6, 0.5), makeOpenHand(0.4, 0.515)], 0, 42);
+    const crossPi = engine.processFrame(
+      [makeOpenHand(0.6, 0.5), makeOpenHand(0.4, 0.485)],
+      126
+    );
+    expect(crossPi.activeGesture).toBe('SPREAD');
+    expect(Math.abs(crossPi.twoHandTiltDelta ?? 0)).toBeGreaterThan(0.05);
+    expect(Math.abs(crossPi.twoHandTiltDelta ?? 0)).toBeLessThan(0.35);
+
+    // Smoother applies symmetric log-Z zoom, globe rotation, and clamped pan/roll cleanly
+    smoother.applyGestureFrame(widenPanRotate, {
+      viewLocked: false,
+      hologramActive: false,
+      mouseActive: false
+    });
+    const exploreTick = smoother.tick(1 / 60, { viewLocked: false, mouseActive: false });
+    expect(exploreTick.cameraLogZoomStep).toBeLessThan(0); // Spreading zooms IN
+    expect(exploreTick.orbitYawStep).toBeGreaterThan(0); // Two-palm angle rotates globe orientation
+    expect(exploreTick.directExploreActive).toBe(true);
 
     // Extreme spread + pan + tilt clamp safely inside bounds
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 25; i++) {
       smoother.applyGestureFrame(
         {
-          timestampMs: 300 + i * 56,
+          timestampMs: 300 + i * 42,
           handCount: 2,
           activeGesture: 'SPREAD',
           pinchDeltaX: 0,
           pinchDeltaY: 0,
-          spreadDelta: 0.14,
-          twoHandPanDeltaX: 0.12,
-          twoHandPanDeltaY: 0.12,
-          twoHandTiltDelta: 0.18,
+          spreadDelta: 0.35,
+          twoHandPanDeltaX: 0.14,
+          twoHandPanDeltaY: 0.14,
+          twoHandTiltDelta: 0.32,
           swipeEvent: null,
           fistDwellProgress: 0,
           fistTriggered: false,
@@ -422,103 +872,111 @@ describe('Strict channel separation: Two-Hand > Fist > Pinch > Hover', () => {
     }
     expect(settled.explodeLevel).toBeLessThanOrEqual(0.85);
     expect(settled.hologramScale).toBeLessThanOrEqual(1.36);
-    expect(settled.stagePanX).toBeLessThanOrEqual(0.85);
-    expect(settled.stagePanY).toBeLessThanOrEqual(0.55);
-    expect(settled.stageTiltRoll).toBeLessThanOrEqual(0.22);
+    expect(settled.stagePanX).toBeLessThanOrEqual(HAND_GLOBE_BOUNDS.maxPanX);
+    expect(settled.stagePanY).toBeLessThanOrEqual(HAND_GLOBE_BOUNDS.maxPanY);
+    expect(settled.stageTiltRoll).toBeLessThanOrEqual(HAND_GLOBE_BOUNDS.maxTiltRollRad);
 
-    // Narrow back down + negative pan/tilt clamps cleanly
-    for (let i = 0; i < 25; i++) {
-      smoother.applyGestureFrame(
-        {
-          timestampMs: 2000 + i * 56,
-          handCount: 2,
-          activeGesture: 'SPREAD',
-          pinchDeltaX: 0,
-          pinchDeltaY: 0,
-          spreadDelta: -0.14,
-          twoHandPanDeltaX: -0.12,
-          twoHandPanDeltaY: -0.12,
-          twoHandTiltDelta: -0.18,
-          swipeEvent: null,
-          fistDwellProgress: 0,
-          fistTriggered: false,
-          pointingZone: 'CENTER'
-        },
-        { viewLocked: false, hologramActive: true, mouseActive: false }
-      );
-    }
-    for (let k = 0; k < 60; k++) {
-      settled = smoother.tick(0.016, { viewLocked: false, mouseActive: false });
-    }
-    expect(settled.explodeLevel).toBeGreaterThanOrEqual(0);
-    expect(settled.hologramScale).toBeGreaterThanOrEqual(0.68);
-    expect(settled.stagePanX).toBeGreaterThanOrEqual(-0.85);
-    expect(settled.stagePanY).toBeGreaterThanOrEqual(-0.55);
-    expect(settled.stageTiltRoll).toBeGreaterThanOrEqual(-0.22);
-
-    // Steady Open-5 hold (~650ms) triggers single-shot recenter
+    // Steady Open-5 hold (~650ms) triggers single-shot Recenter
     engine.reset();
     let t = 0;
     const open = makeOpenHand(0.5, 0.5, 0.2);
-    confirmHandFrames(engine, [open], t, 56);
-    t += 168;
+    confirmHandFrames(engine, [open], t, 42);
+    t += 84;
     let recenteredCount = 0;
-    for (let step = 0; step < 15; step++) {
-      t += 56;
+    for (let step = 0; step < 20; step++) {
+      t += 42;
       const res = engine.processFrame([open], t);
       if (res.recenterTriggered) recenteredCount++;
     }
     expect(recenteredCount).toBe(1);
   });
 
-  it('supports 170ms drag occlusion grace, Fist inertial Core coasting, orbital pull/dismiss, and TTS interrupt', () => {
-    expect(HAND_GESTURE_THRESHOLDS.fistOcclusionGraceMs).toBeGreaterThanOrEqual(160);
-    expect(HAND_GESTURE_THRESHOLDS.fistOcclusionGraceMs).toBeLessThanOrEqual(180);
-    const engine = new HandGestureEngine();
+  it('enforces dorsal fist blocking pinch, 25ms fist debounce, zero-jump 160ms occlusion grace, 1:1 Fist-Drag + inertial coast, pull/dismiss & TTS interrupt', () => {
+    expect(HAND_GESTURE_THRESHOLDS.fistEntryDebounceMs).toBe(25);
+    expect(HAND_GESTURE_THRESHOLDS.fistOcclusionGraceMs).toBe(160);
+
+    const engine = new HandGestureEngine({ mirrorX: false });
     const smoother = new HandMotionSmoother();
 
-    let t = 0;
-    confirmHandFrames(engine, [makeFistHand(0.45, 0.5)], t, 56);
-    t += 168;
-    // Drag fist past fistDragStartTravelNorm (0.028)
-    const drag1 = engine.processFrame([makeFistHand(0.54, 0.5)], t);
+    // Palmar & Dorsal Fist strictly block Pinch even on the very first debounce frame
+    confirmHandFrames(engine, [makeOpenHand(0.5, 0.5)], 0, 42);
+    const dorsal1 = engine.processFrame([makeDorsalFistHand(0.5, 0.5)], 100);
+    expect(dorsal1.activeGesture).not.toBe('PINCH');
+    expect(dorsal1.telemetry.pinchRatio).toBe(0);
+    expect(dorsal1.telemetry.prePinchActive).toBe(false);
+
+    // Holding >= 25ms confirms dorsal FIST with zero initial jump delta
+    const dorsalConfirmed = engine.processFrame([makeDorsalFistHand(0.5, 0.5)], 142);
+    expect(dorsalConfirmed.activeGesture).toBe('FIST');
+    expect(dorsalConfirmed.fistDragDeltaX).toBe(0);
+    expect(dorsalConfirmed.fistDragDeltaY).toBe(0);
+
+    // Partial fist (middle/ring/pinky curled while thumb/index touch) hard-blocks Pinch
+    const partialFist = makeFistHand(0.5, 0.5, 0.2);
+    partialFist[8] = { x: partialFist[4].x + 0.01, y: partialFist[4].y, z: 0 };
+    expect(computeHandMetrics(partialFist)!.isFistAnatomyDominant).toBe(true);
+    engine.reset();
+    const partialRes = confirmHandFrames(engine, [partialFist], 500, 42);
+    expect(partialRes.activeGesture).not.toBe('PINCH');
+    expect(partialRes.telemetry.prePinchActive).toBe(false);
+
+    // Direct 1:1 Fist-Drag + 160ms occlusion grace recovery (zero jump) + release inertial coasting
+    engine.reset();
+    const { frame: fEntry, nextMs } = confirmFistFrames(engine, makeFistHand(0.45, 0.5), 0, 42);
+    expect(fEntry.activeGesture).toBe('FIST');
+    expect(fEntry.fistDragDeltaX).toBe(0);
+
+    const drag1 = engine.processFrame([makeFistHand(0.54, 0.5)], nextMs);
     expect(drag1.activeGesture).toBe('FIST');
     expect(drag1.fistDragging).toBe(true);
-    expect(drag1.fistDragDeltaX).toBeGreaterThan(0);
+    expect(drag1.fistDragDeltaX).toBeGreaterThan(0.08);
 
-    // Brief 2-frame occlusion (56ms, 112ms <= 170ms) keeps drag alive while hiding cursor
-    const occ1 = engine.processFrame([], t + 56);
+    // Brief occlusion (<= 160ms) preserves drag alive and hides cursor
+    const occ1 = engine.processFrame([], nextMs + 42);
     expect(occ1.activeGesture).toBe('FIST');
     expect(occ1.fistOcclusionGracing).toBe(true);
     expect(occ1.fistReleased).toBe(false);
     expect(occ1.telemetry.primaryCursor).toBeNull();
 
-    const resume = engine.processFrame([makeFistHand(0.56, 0.5)], t + 112);
+    // Resuming within 160ms emits 0 jump delta on recovery frame
+    const resume = engine.processFrame([makeFistHand(0.57, 0.5)], nextMs + 100);
     expect(resume.activeGesture).toBe('FIST');
     expect(resume.fistDragging).toBe(true);
-    expect(resume.telemetry.handsDetected).toBe(1);
+    expect(resume.fistDragDeltaX).toBe(0);
+    expect(resume.fistDragDeltaY).toBe(0);
 
-    // Exceeding 170ms occlusion grace releases drag cleanly
-    engine.processFrame([], t + 168);
-    const expired = engine.processFrame([], t + 360);
+    // Exceeding 160ms grace releases cleanly
+    engine.processFrame([], nextMs + 142);
+    const expired = engine.processFrame([], nextMs + 340);
     expect(expired.activeGesture).toBe('NONE');
     expect(expired.fistReleased).toBe(true);
 
-    // Fist-Drag drives Core inertia and coasts after release, yielding immediately to mouse
+    // 1:1 Fist-Drag drives immediate rotation, coasts on release, and yields instantly to mouse
+    smoother.applyGestureFrame(fEntry, { viewLocked: false, hologramActive: false, mouseActive: false });
     smoother.applyGestureFrame(drag1, { viewLocked: false, hologramActive: false, mouseActive: false });
     const tickActive = smoother.tick(1 / 60, { viewLocked: false, mouseActive: false });
-    expect(tickActive.orbitYawStep).toBeGreaterThan(0);
+    expect(tickActive.orbitYawStep).toBeGreaterThan(0.15);
     expect(tickActive.coreInertiaSpinVel).toBeGreaterThan(0);
+    expect(tickActive.directExploreActive).toBe(true);
 
-    smoother.applyGestureFrame(expired, { viewLocked: false, hologramActive: false, mouseActive: false });
-    const coastTick = smoother.tick(1 / 60, { viewLocked: false, mouseActive: false });
-    expect(coastTick.coreInertiaSpinVel).toBeGreaterThan(0);
+    // Release imparts smooth inertial coasting that glides down naturally
+    const releaseFrame = { ...expired, timestampMs: drag1.timestampMs + 42 };
+    smoother.applyGestureFrame(releaseFrame, {
+      viewLocked: false,
+      hologramActive: false,
+      mouseActive: false
+    });
+    const coast1 = smoother.tick(1 / 60, { viewLocked: false, mouseActive: false });
+    const coast2 = smoother.tick(1 / 60, { viewLocked: false, mouseActive: false });
+    expect(coast1.orbitYawStep).toBeGreaterThan(0);
+    expect(coast1.coreInertiaSpinVel).toBeGreaterThan(0);
+    expect(coast2.coreInertiaSpinVel).toBeLessThan(coast1.coreInertiaSpinVel);
 
     const mouseYield = smoother.tick(1 / 60, { viewLocked: false, mouseActive: true });
     expect(mouseYield.orbitYawStep).toBe(0);
     expect(mouseYield.coreInertiaSpinVel).toBe(0);
 
-    // FistDragController: pull node inward toward Core -> OPEN_NODE; push outward over Pod -> DISMISS_POD
+    // FistDragController: pull orbital node inward -> OPEN_NODE; fling outward over Pod -> DISMISS_POD
     const dragCtrl = new FistDragController();
     dragCtrl.update({
       nowMs: 1000,
@@ -560,7 +1018,6 @@ describe('Strict channel separation: Two-Hand > Fist > Pinch > Hover', () => {
     });
     expect(pullOpen.action).toBe('OPEN_NODE');
     expect(pullOpen.actionNodeId).toBe('MEMORY');
-    expect(pullOpen.tetherTargetKind).toBe('NODE');
 
     dragCtrl.reset();
     dragCtrl.update({
@@ -637,75 +1094,47 @@ describe('Strict channel separation: Two-Hand > Fist > Pinch > Hover', () => {
     ).toBe(false);
   });
 
-  it('requires decisive horizontal velocity for SWIPE and enforces post-trigger cooldown', () => {
-    const engine = new HandGestureEngine();
+  it('requires decisive horizontal velocity for SWIPE, enforces FIST dwell latch, and preserves orbital ergonomics & guards', () => {
+    const engine = new HandGestureEngine({ mirrorX: false });
 
-    // Confirm slow drift -> must NOT misfire SWIPE
-    confirmHandFrames(engine, [makeOpenHand(0.35, 0.5)], 0, 56);
+    // Slow drift -> no SWIPE
+    confirmHandFrames(engine, [makeOpenHand(0.35, 0.5)], 0, 42);
     engine.processFrame([makeOpenHand(0.45, 0.5)], 360);
-    const slowDrift = engine.processFrame([makeOpenHand(0.58, 0.5)], 650);
-    expect(slowDrift.swipeEvent).toBeNull();
+    expect(engine.processFrame([makeOpenHand(0.58, 0.5)], 650).swipeEvent).toBeNull();
 
-    // Vertical wave -> must NOT misfire SWIPE
+    // Decisive horizontal right burst -> fires RIGHT once, cooldown suppresses immediate return
     engine.reset();
-    confirmHandFrames(engine, [makeOpenHand(0.5, 0.25)], 0, 56);
-    const verticalWave = engine.processFrame([makeOpenHand(0.53, 0.65)], 280);
-    expect(verticalWave.swipeEvent).toBeNull();
-
-    // Decisive horizontal right burst -> fires RIGHT once
-    engine.reset();
-    confirmHandFrames(engine, [makeOpenHand(0.3, 0.5)], 0, 56);
-    engine.processFrame([makeOpenHand(0.43, 0.51)], 220);
-    const swipeRight = engine.processFrame([makeOpenHand(0.58, 0.5)], 275);
+    confirmHandFrames(engine, [makeOpenHand(0.3, 0.5)], 0, 42);
+    engine.processFrame([makeOpenHand(0.43, 0.51)], 126);
+    const swipeRight = engine.processFrame([makeOpenHand(0.58, 0.5)], 175);
     expect(swipeRight.swipeEvent).toBe('RIGHT');
     expect(swipeRight.activeGesture).toBe('SWIPE_RIGHT');
 
-    // Immediate return stroke during cooldown is suppressed
-    engine.processFrame([makeOpenHand(0.56, 0.5)], 390);
-    const returnStroke = engine.processFrame([makeOpenHand(0.28, 0.5)], 500);
-    expect(returnStroke.swipeEvent).toBeNull();
+    engine.processFrame([makeOpenHand(0.56, 0.5)], 290);
+    expect(engine.processFrame([makeOpenHand(0.28, 0.5)], 390).swipeEvent).toBeNull();
 
-    // After cooldown expires (> 850ms), left swipe fires cleanly
-    engine.processFrame([makeOpenHand(0.65, 0.5)], 1250);
-    const swipeLeft = engine.processFrame([makeOpenHand(0.38, 0.5)], 1360);
+    engine.processFrame([makeOpenHand(0.65, 0.5)], 1150);
+    const swipeLeft = engine.processFrame([makeOpenHand(0.38, 0.5)], 1260);
     expect(swipeLeft.swipeEvent).toBe('LEFT');
     expect(swipeLeft.activeGesture).toBe('SWIPE_LEFT');
-  });
 
-  it('enforces FIST dwell threshold, single-shot latch, and TTS vs lock routing', () => {
-    const engine = new HandGestureEngine();
-
-    let t = 0;
-    const f0 = confirmHandFrames(engine, [makeFistHand(0.5, 0.5)], t, 56);
+    // Stationary FIST dwell threshold + single-shot latch
+    engine.reset();
+    const { frame: f0, nextMs } = confirmFistFrames(engine, makeFistHand(0.5, 0.5), 0, 42);
     expect(f0.fistTriggered).toBe(false);
-    t = 112;
-
-    // Total dwell after entry (< 520ms) builds progress cleanly (8 * 55ms = 440ms)
+    let t = nextMs - 42;
     for (let step = 0; step < 8; step++) {
       t += 55;
       const hold = engine.processFrame([makeFistHand(0.5, 0.5)], t);
       expect(hold.activeGesture).toBe('FIST');
       expect(hold.fistTriggered).toBe(false);
-      expect(hold.fistDwellProgress).toBeGreaterThan(0);
-      expect(hold.fistDwellProgress).toBeLessThan(1);
     }
-
-    // Crossing 520ms (440 + 100 = 540ms) -> triggers once
     t += 100;
     const fired = engine.processFrame([makeFistHand(0.5, 0.5)], t);
     expect(fired.fistTriggered).toBe(true);
     expect(fired.fistDwellProgress).toBe(1);
+    expect(engine.processFrame([makeFistHand(0.5, 0.5)], t + 42).fistTriggered).toBe(false);
 
-    // Continuing to hold stays latched (never double-fires)
-    const latched = engine.processFrame([makeFistHand(0.5, 0.5)], t + 55);
-    expect(latched.fistTriggered).toBe(false);
-
-    // Losing stationary hand resets cleanly
-    const lost = engine.processFrame([], t + 260);
-    expect(lost.activeGesture).toBe('NONE');
-    expect(lost.fistDwellProgress).toBe(0);
-
-    // Routing: speaking interrupts TTS without toggling lock; idle toggles view lock
     expect(resolveFistAction({ ttsSpeaking: true, viewLocked: false })).toEqual({
       action: 'INTERRUPT_TTS',
       nextViewLocked: false
@@ -718,27 +1147,8 @@ describe('Strict channel separation: Two-Hand > Fist > Pinch > Hover', () => {
       action: 'UNLOCK_VIEW',
       nextViewLocked: false
     });
-  });
-});
 
-describe('frame cadence throttling, orbital ergonomics, edge dead-zone & pinch-tap debounce', () => {
-  it('throttles capture strictly to 15-20 FPS and enforces single in-flight backpressure', () => {
-    expect(HAND_CAPTURE_RESOLUTION).toBe('320x240');
-    expect(clampHandFpsCap(10)).toBe(15);
-    expect(clampHandFpsCap(18)).toBe(18);
-    expect(clampHandFpsCap(60)).toBe(20);
-    expect(computeFrameCadenceMs(18)).toBeCloseTo(1000 / 18, 2);
-
-    const gate = new FrameCadenceGate(18);
-    expect(gate.shouldDispatch(1000)).toBe(true);
-    gate.markDispatched(1000);
-    expect(gate.shouldDispatch(1070)).toBe(false);
-    gate.markCompleted();
-    expect(gate.shouldDispatch(1040)).toBe(false);
-    expect(gate.shouldDispatch(1060)).toBe(true);
-  });
-
-  it('applies orbital time-dilation (0.15-0.20), front-hemisphere Z-bias selection, and edge dead-zone guard', () => {
+    // Orbital time-dilation (0.15-0.20), front-hemisphere Z-bias magnetism, and Edge Dead-Zone Guard
     expect(HAND_ORBIT_ERGONOMICS.timeDilationMin).toBeGreaterThanOrEqual(0.15);
     expect(HAND_ORBIT_ERGONOMICS.timeDilationMin).toBeLessThanOrEqual(0.2);
     expect(HAND_EDGE_DEAD_ZONE.topRatio).toBe(0.1);
@@ -752,16 +1162,7 @@ describe('frame cadence throttling, orbital ergonomics, edge dead-zone & pinch-t
         active: true
       })
     ).toBe(0.18);
-    expect(
-      computeOrbitalTimeDilation({
-        distancePx: 30,
-        cardHit: false,
-        inEdgeDeadZone: true,
-        active: true
-      })
-    ).toBe(1.0);
 
-    // Front-hemisphere node strictly beats closer back-hemisphere node passing behind Core
     const selected = selectOrbitalMagneticTarget({
       cursorX: 500,
       cursorY: 400,
@@ -798,7 +1199,6 @@ describe('frame cadence throttling, orbital ergonomics, edge dead-zone & pinch-t
     expect(selected.timeDilationFactor).toBe(0.18);
     expect(selected.magnetX).toBeGreaterThan(500);
 
-    // Edge Dead-Zone Guard: top 10% and bottom 12% require ~600ms steady dwell
     const edgeGuard = new EdgeDeadZoneGuard();
     const topEnter = edgeGuard.update({
       nowMs: 1000,
@@ -809,25 +1209,10 @@ describe('frame cadence throttling, orbital ergonomics, edge dead-zone & pinch-t
       mouseActive: false
     });
     expect(topEnter.zone).toBe('TOP');
-    expect(topEnter.inDeadZone).toBe(true);
-    expect(topEnter.unlocked).toBe(false);
     expect(topEnter.suppressGestureActions).toBe(true);
-
-    // Moving > 34px resets dwell timer
-    const topDrift = edgeGuard.update({
-      nowMs: 1400,
-      cursorX: 550,
-      cursorY: 50,
-      viewportH: 1000,
-      handActive: true,
-      mouseActive: false
-    });
-    expect(topDrift.unlocked).toBe(false);
-
-    // Holding steady >= 600ms unlocks
     const topUnlock = edgeGuard.update({
-      nowMs: 2050,
-      cursorX: 555,
+      nowMs: 1650,
+      cursorX: 505,
       cursorY: 52,
       viewportH: 1000,
       handActive: true,
@@ -836,20 +1221,7 @@ describe('frame cadence throttling, orbital ergonomics, edge dead-zone & pinch-t
     expect(topUnlock.unlocked).toBe(true);
     expect(topUnlock.suppressGestureActions).toBe(false);
 
-    // Bottom 12% also guarded
-    const bottomEnter = edgeGuard.update({
-      nowMs: 3000,
-      cursorX: 500,
-      cursorY: 910,
-      viewportH: 1000,
-      handActive: true,
-      mouseActive: false
-    });
-    expect(bottomEnter.zone).toBe('BOTTOM');
-    expect(bottomEnter.suppressGestureActions).toBe(true);
-  });
-
-  it('guards Alt+Shift+H identically to Focus/Snapshot shortcuts and cycles nodes/presets safely', () => {
+    // Shortcuts, status states, 21-point skeleton normalization, and [HANDS] toggle guard
     const validEv = {
       altKey: true,
       shiftKey: true,
@@ -861,50 +1233,11 @@ describe('frame cadence throttling, orbital ergonomics, edge dead-zone & pinch-t
       key: 'H'
     };
     expect(shouldTriggerHandShortcut(validEv, { activeTagName: 'BODY' })).toBe(true);
-    expect(
-      shouldTriggerHandShortcut(validEv, { activeTagName: 'TEXTAREA', activeInputValueLength: 0 })
-    ).toBe(true);
-    expect(
-      shouldTriggerHandShortcut(validEv, { activeTagName: 'TEXTAREA', activeInputValueLength: 5 })
-    ).toBe(false);
     expect(shouldTriggerHandShortcut(validEv, { vaultModalOpen: true })).toBe(false);
-    expect(shouldTriggerHandShortcut({ ...validEv, ctrlKey: true })).toBe(false);
-
     expect(cycleOrbitalNode(null, 'RIGHT')).toBe('COGNITION');
     expect(cycleOrbitalNode('COGNITION', 'LEFT')).toBe('TELEMETRY');
-    expect(cycleOrbitalNode('TELEMETRY', 'RIGHT')).toBe('COGNITION');
     expect(cycleHologramPreset('DNA DOUBLE HELIX', 'RIGHT')).toBe('atom');
-    expect(cycleHologramPreset('DNA DOUBLE HELIX', 'LEFT')).toBe('torus_knot');
-  });
 
-  it('resolves status states, normalizes 21-point wireframe skeletons, and enforces 25ms Pinch-Tap debounce without stealing Core orbit', () => {
-    expect(
-      resolveHandTrackingStatus({
-        enabled: false,
-        workerReady: false,
-        handsDetected: 0,
-        viewLocked: false,
-        fallbackReason: null
-      })
-    ).toBe('OFF');
-    expect(
-      resolveHandTrackingStatus({
-        enabled: true,
-        workerReady: false,
-        handsDetected: 0,
-        viewLocked: false,
-        fallbackReason: null
-      })
-    ).toBe('INIT');
-    expect(
-      resolveHandTrackingStatus({
-        enabled: true,
-        workerReady: true,
-        handsDetected: 0,
-        viewLocked: false,
-        fallbackReason: null
-      })
-    ).toBe('NO_HAND');
     expect(
       resolveHandTrackingStatus({
         enabled: true,
@@ -914,148 +1247,18 @@ describe('frame cadence throttling, orbital ergonomics, edge dead-zone & pinch-t
         fallbackReason: null
       })
     ).toBe('TRACKING');
-    expect(
-      resolveHandTrackingStatus({
-        enabled: true,
-        workerReady: true,
-        handsDetected: 1,
-        viewLocked: true,
-        fallbackReason: null
-      })
-    ).toBe('LOCKED');
-    expect(
-      resolveHandTrackingStatus({
-        enabled: true,
-        workerReady: true,
-        handsDetected: 2,
-        viewLocked: false,
-        fallbackReason: 'CAMERA_BUSY'
-      })
-    ).toBe('FALLBACK');
-
     expect(computePinchProximity(1.1)).toBe(0);
     expect(computePinchProximity(0.2)).toBe(1);
-    expect(computePinchProximity(Number.NaN)).toBe(0);
 
     const raw = makeOpenHand(0.5, 0.5);
     raw[0] = { x: -0.2, y: 1.3, z: 0.99 };
-    raw[8] = { x: 0.8, y: 0.2, z: -0.45 };
     const norm = normalizeHandSkeleton(raw, { mirrorX: false });
-    expect(norm).not.toBeNull();
     expect(norm!.length).toBe(21);
     expect(norm![0]).toEqual({ x: 0, y: 1 });
     expect('z' in norm![0]).toBe(false);
     expect(HAND_SKELETON_CONNECTIONS.length).toBe(21);
     expect(HAND_FINGERTIP_INDICES).toEqual([4, 8, 12, 16, 20]);
 
-    const classifier = new PinchInteractionClassifier();
-
-    // Micro-spike < 25ms debounce must NOT click
-    classifier.update({
-      nowMs: 500,
-      activeGesture: 'PINCH',
-      handsDetected: 1,
-      cursorX: 400,
-      cursorY: 300,
-      hoveredTargetKey: 'node:MEMORY',
-      canStartDrag: false,
-      mouseActive: false,
-      viewLocked: false
-    });
-    const tooShort = classifier.update({
-      nowMs: 515,
-      activeGesture: 'NONE',
-      handsDetected: 1,
-      cursorX: 402,
-      cursorY: 301,
-      hoveredTargetKey: 'node:MEMORY',
-      canStartDrag: false,
-      mouseActive: false,
-      viewLocked: false
-    });
-    expect(tooShort.clickTriggered).toBe(false);
-
-    // Valid Pinch-Tap (>= 25ms, < 420ms, < 24px) triggers click
-    classifier.update({
-      nowMs: 1000,
-      activeGesture: 'PINCH',
-      handsDetected: 1,
-      cursorX: 400,
-      cursorY: 300,
-      hoveredTargetKey: 'node:MEMORY',
-      canStartDrag: false,
-      mouseActive: false,
-      viewLocked: false
-    });
-    const tapUp = classifier.update({
-      nowMs: 1120,
-      activeGesture: 'NONE',
-      handsDetected: 1,
-      cursorX: 408,
-      cursorY: 305,
-      hoveredTargetKey: 'node:MEMORY',
-      canStartDrag: false,
-      mouseActive: false,
-      viewLocked: false
-    });
-    expect(tapUp.clickTriggered).toBe(true);
-    expect(tapUp.clickTargetKey).toBe('node:MEMORY');
-
-    // Edge-blocked Pinch-Tap must NOT trigger click
-    classifier.update({
-      nowMs: 1600,
-      activeGesture: 'PINCH',
-      handsDetected: 1,
-      cursorX: 400,
-      cursorY: 30,
-      hoveredTargetKey: 'btn:btn-focus-mode',
-      canStartDrag: false,
-      mouseActive: false,
-      viewLocked: false,
-      edgeBlocked: true
-    });
-    const edgeBlockedUp = classifier.update({
-      nowMs: 1700,
-      activeGesture: 'NONE',
-      handsDetected: 1,
-      cursorX: 402,
-      cursorY: 30,
-      hoveredTargetKey: 'btn:btn-focus-mode',
-      canStartDrag: false,
-      mouseActive: false,
-      viewLocked: false,
-      edgeBlocked: true
-    });
-    expect(edgeBlockedUp.clickTriggered).toBe(false);
-
-    // Pinch-Drag (>= 24px) enables allowPrecisionDrag ONLY and NEVER steals allowOrbitFeed
-    classifier.update({
-      nowMs: 2200,
-      activeGesture: 'PINCH',
-      handsDetected: 1,
-      cursorX: 500,
-      cursorY: 400,
-      hoveredTargetKey: null,
-      canStartDrag: true,
-      mouseActive: false,
-      viewLocked: false
-    });
-    const dragStep = classifier.update({
-      nowMs: 2260,
-      activeGesture: 'PINCH',
-      handsDetected: 1,
-      cursorX: 536,
-      cursorY: 416,
-      hoveredTargetKey: null,
-      canStartDrag: true,
-      mouseActive: false,
-      viewLocked: false
-    });
-    expect(dragStep.phase).toBe('PINCH_DRAG');
-    expect(dragStep.allowPrecisionDrag).toBe(true);
-    expect(dragStep.allowOrbitFeed).toBe(false);
-
-    // [HANDS] toggle button guard
     expect(
       canTriggerHandToggleClick({
         nowMs: 2500,

@@ -3178,6 +3178,35 @@ body.is-focus-mode .live-answer-raw {
   color: var(--text-muted);
 }
 
+.hand-hud-recenter-btn {
+  display: block;
+  width: 100%;
+  margin-top: 2px;
+  padding: 3px 6px;
+  background: rgba(var(--accent-primary-rgb), 0.08);
+  border: 1px solid rgba(var(--accent-primary-rgb), 0.38);
+  color: var(--accent-primary);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-align: center;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.hand-hud-recenter-btn:hover,
+.hand-hud-recenter-btn.is-hand-hover {
+  border-color: var(--accent-ok);
+  background: rgba(var(--accent-ok-rgb), 0.16);
+  color: var(--accent-ok);
+}
+
+.hand-hud-recenter-btn[hidden] {
+  display: none !important;
+}
+
 /* Full-Viewport Virtual Air Cursor Overlay (60fps transform-only, zero backdrop-filter) */
 .hand-air-cursor-layer {
   position: fixed;
@@ -3303,7 +3332,8 @@ body.is-focus-mode .live-answer-raw {
   pointer-events: none;
   opacity: 0;
   will-change: transform, opacity;
-  transition: opacity 0.16s ease;
+  /* Zero transform transition: hardware translate3d tracks single pixel-space One-Euro on the exact same frame */
+  transition: opacity 0.08s ease;
 }
 
 .hand-air-cursor.is-visible {
@@ -3392,6 +3422,21 @@ body.is-focus-mode .live-answer-raw {
   fill: var(--accent-primary);
   transition: fill 0.12s ease, transform 0.12s ease;
   transform-origin: 34px 34px;
+}
+
+.hand-air-cursor[data-pre-pinch='1'] .hand-air-cursor__pinch-ring {
+  stroke: var(--accent-ok);
+  stroke-width: 1.9;
+}
+
+.hand-air-cursor[data-cursor-frozen='1'] .hand-air-cursor__outer {
+  stroke: var(--accent-ok);
+  stroke-width: 1.7;
+  stroke-dasharray: none;
+}
+
+.hand-air-cursor[data-cursor-frozen='1'] .hand-air-cursor__pip {
+  fill: var(--accent-ok);
 }
 
 .hand-air-cursor[data-pinch-phase='PINCH_PENDING'] .hand-air-cursor__pinch-ring,

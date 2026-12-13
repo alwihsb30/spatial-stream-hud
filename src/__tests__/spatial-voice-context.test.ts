@@ -295,10 +295,42 @@ describe('Alt+Shift+D handControl diagnostics and biometric privacy guard', () =
     expect(isSensitiveFieldKey('secondaryCursor')).toBe(true);
     expect(isSensitiveFieldKey('airCursor')).toBe(true);
     expect(isSensitiveFieldKey('cursorCoords')).toBe(true);
+    expect(isSensitiveFieldKey('palmAnchor')).toBe(true);
+    expect(isSensitiveFieldKey('palm_anchor')).toBe(true);
     expect(isSensitiveFieldKey('cameraFrame')).toBe(true);
     expect(isSensitiveFieldKey('imageBitmap')).toBe(true);
     expect(isSensitiveFieldKey('activeGesture')).toBe(false);
     expect(isSensitiveFieldKey('handControl')).toBe(false);
+
+    const highFpsSnap = buildSanitizedRuntimeSnapshot(
+      makeSnapshotInput({
+        handControl: {
+          enabled: true,
+          status: 'TRACKING',
+          fpsCap: 24,
+          resolution: '256x192',
+          activeGesture: 'FIST',
+          viewLocked: false,
+          dwellProgress: 0,
+          fallbackReason: null,
+          ...({
+            palmAnchor: { x: 0.48, y: 0.52 },
+            skeletons: [[{ x: 0.1, y: 0.2 }]]
+          } as Record<string, unknown>)
+        }
+      })
+    );
+    expect(highFpsSnap.handControl).toEqual({
+      enabled: true,
+      status: 'TRACKING',
+      fpsCap: 24,
+      resolution: '256x192',
+      activeGesture: 'FIST',
+      viewLocked: false,
+      dwellProgress: 0,
+      fallbackReason: null
+    });
+    expect(JSON.stringify(highFpsSnap)).not.toContain('palmAnchor');
 
     const scrubbed = sanitizeSnapshotData({
       handControl: snap.handControl,
@@ -307,17 +339,19 @@ describe('Alt+Shift+D handControl diagnostics and biometric privacy guard', () =
         skeletons: [[0.1, 0.2]],
         wireframePoints: [0.3, 0.4],
         primaryCursor: { x: 0.5, y: 0.5 },
+        palmAnchor: { x: 0.5, y: 0.5 },
         cursorCoords: [0.5, 0.5],
         biometric: 'secret',
-        resolution: '320x240'
+        resolution: '256x192'
       }
     });
     expect(scrubbed.nested.landmarks).toBe('[REDACTED]');
     expect(scrubbed.nested.skeletons).toBe('[REDACTED]');
     expect(scrubbed.nested.wireframePoints).toBe('[REDACTED]');
     expect(scrubbed.nested.primaryCursor).toBe('[REDACTED]');
+    expect(scrubbed.nested.palmAnchor).toBe('[REDACTED]');
     expect(scrubbed.nested.cursorCoords).toBe('[REDACTED]');
     expect(scrubbed.nested.biometric).toBe('[REDACTED]');
-    expect(scrubbed.nested.resolution).toBe('320x240');
+    expect(scrubbed.nested.resolution).toBe('256x192');
   });
 });

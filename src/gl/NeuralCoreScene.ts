@@ -25,7 +25,14 @@ import {
 } from './sovereign-shaders';
 import { CoreKineticFrame } from './core-kinetics';
 import { HologramParticleSystem } from './HologramParticleSystem';
-import { type HandGestureFrame, HandMotionSmoother } from '../utils/hand-gestures';
+import {
+  applyLogZoomDistance,
+  clampGlobePitch,
+  clampStagePanToFrustum,
+  HAND_GLOBE_BOUNDS,
+  type HandGestureFrame,
+  HandMotionSmoother
+} from '../utils/hand-gestures';
 import {
   CoreMood,
   GfxMode,
@@ -552,6 +559,7 @@ export class NeuralCoreScene {
   private handSmoother = new HandMotionSmoother();
   private handViewLocked = false;
   private handMouseBusy = false;
+  private handZoomEngaged = false;
   private targetHandOrbitTimeScale = 1.0;
   private currentHandOrbitTimeScale = 1.0;
   private standbyAzimuth = 0;
@@ -1949,6 +1957,8 @@ export class NeuralCoreScene {
     this.directorActive = false;
     this.directorTarget = 'IDLE';
     this.directorZone = null;
+    this.handZoomEngaged = false;
+    this.handSmoother.resetAll();
     this.standbyAzimuth = this.currentCamAzimuth;
     this.standbyElev = 0.09;
     this.targetCameraZ = 5.15;
@@ -1960,6 +1970,7 @@ export class NeuralCoreScene {
     this.directorTarget = 'IDLE';
     this.directorZone = null;
     this.manualPodFocus = null;
+    this.handZoomEngaged = false;
     this.standbyAzimuth = this.currentCamAzimuth;
     this.standbyElev = THREE.MathUtils.clamp(this.currentCamElev, -1.08, 1.08);
     this.targetCameraZ = THREE.MathUtils.clamp(
@@ -2143,6 +2154,7 @@ export class NeuralCoreScene {
 
   public recenterHandStage(): void {
     this.handViewLocked = false;
+    this.handZoomEngaged = false;
     this.targetHandOrbitTimeScale = 1.0;
     this.handSmoother.resetAll();
     this.orbitVelYaw = 0;
@@ -2156,6 +2168,7 @@ export class NeuralCoreScene {
 
   public resetHandControls(): void {
     this.handViewLocked = false;
+    this.handZoomEngaged = false;
     this.targetHandOrbitTimeScale = 1.0;
     this.handSmoother.resetAll();
   }
@@ -2322,6 +2335,7 @@ export class NeuralCoreScene {
   }
 
   public adjustZoom(deltaY: number): void {
+    this.handZoomEngaged = false;
     this.targetCameraZ = Math.max(
       MIN_CAMERA_ZOOM_DISTANCE,
       Math.min(8.0, this.targetCameraZ + deltaY * 0.0032)
@@ -2684,35 +2698,36 @@ export class NeuralCoreScene {
     const isCog = Math.max(0, 1 - Math.abs(this.currentStateValue - 1));
     const zoomScale = this.targetCameraZ / 5.15;
 
+    const handDirectExplore =
+      !focusBeacon &&
+      !(this.directorActive && this.directorTarget === 'CORE_SPEAK') &&
+      !this.isOrbitDragging &&
+      !this.handMouseBusy &&
+      !this.handViewLocked &&
+      handMotion.directExploreActive;
+
     if (!this.isOrbitDragging) {
       if (!focusBeacon && !(this.directorActive && this.directorTarget === 'CORE_SPEAK')) {
         this.standbyAzimuth += this.orbitVelYaw * clampedDt;
-        if (!this.handViewLocked && Math.abs(this.orbitVelYaw) < 0.02) {
+        if (!this.handViewLocked && !handDirectExplore && Math.abs(this.orbitVelYaw) < 0.02) {
           this.standbyAzimuth += 0.020 * clampedDt;
         }
-        this.standbyElev = THREE.MathUtils.clamp(
-          this.standbyElev + this.orbitVelPitch * clampedDt,
-          -1.08,
-          1.08
-        );
+        this.standbyElev = clampGlobePitch(this.standbyElev + this.orbitVelPitch * clampedDt);
         if (!this.handMouseBusy && !this.handViewLocked) {
           if (!this.hologramSystem.isActive()) {
-            this.standbyAzimuth += handMotion.orbitYawStep;
-            this.standbyElev = THREE.MathUtils.clamp(
-              this.standbyElev + handMotion.orbitPitchStep,
-              -1.08,
-              1.08
-            );
+            // Natural 1:1 globe rotation matching mouse drag polarity + anti-gimbal-flip pitch clamp
+            this.standbyAzimuth -= handMotion.orbitYawStep;
+            this.standbyElev = clampGlobePitch(this.standbyElev + handMotion.orbitPitchStep);
           }
-          if (Math.abs(handMotion.cameraZoomStep) > 0.0001) {
+          if (Math.abs(handMotion.cameraLogZoomStep) > 0.00005) {
+            this.handZoomEngaged = true;
             const minSafeZ = this.hologramSystem.isActive()
-              ? MIN_CAMERA_ZOOM_DISTANCE + 0.35
-              : MIN_CAMERA_ZOOM_DISTANCE;
-            const maxSafeZ = this.hologramSystem.isActive() ? 7.6 : 7.8;
-            this.targetCameraZ = THREE.MathUtils.clamp(
-              this.targetCameraZ + handMotion.cameraZoomStep,
-              minSafeZ,
-              maxSafeZ
+              ? HAND_GLOBE_BOUNDS.minZoomDist + 0.15
+              : HAND_GLOBE_BOUNDS.minZoomDist;
+            this.targetCameraZ = applyLogZoomDistance(
+              this.targetCameraZ,
+              handMotion.cameraLogZoomStep,
+              { minDist: minSafeZ, maxDist: HAND_GLOBE_BOUNDS.maxZoomDist }
             );
           }
         }
@@ -2723,10 +2738,14 @@ export class NeuralCoreScene {
     }
 
     let desiredAzimuth = this.standbyAzimuth + effectivePtrX * 0.022;
-    let desiredElev =
-      this.standbyElev + Math.cos(this.elapsedTime * 0.21) * 0.012 - effectivePtrY * 0.016;
-    let desiredRadius = Math.max(MIN_CAMERA_ZOOM_DISTANCE, this.targetCameraZ);
-    let smoothPosTime = 0.28;
+    let desiredElev = clampGlobePitch(
+      this.standbyElev + Math.cos(this.elapsedTime * 0.21) * 0.012 - effectivePtrY * 0.016
+    );
+    const minFreeRadius = this.handZoomEngaged
+      ? HAND_GLOBE_BOUNDS.minZoomDist
+      : MIN_CAMERA_ZOOM_DISTANCE;
+    let desiredRadius = Math.max(minFreeRadius, this.targetCameraZ);
+    let smoothPosTime = handDirectExplore ? 0.052 : 0.28;
 
     let focusRawAz = this.currentCamAzimuth;
     let focusDesElev = this.currentCamElev;
@@ -2890,18 +2909,27 @@ export class NeuralCoreScene {
     } else {
       this.desiredLookAt.copy(this.coreGroup.position);
       if (!this.isOrbitDragging && !this.handMouseBusy) {
-        const panX = THREE.MathUtils.clamp(handMotion.stagePanX, -0.85, 0.85);
-        const panY = THREE.MathUtils.clamp(handMotion.stagePanY, -0.55, 0.55);
-        this.desiredLookAt.x -= Math.cos(this.currentCamAzimuth) * panX;
-        this.desiredLookAt.z += Math.sin(this.currentCamAzimuth) * panX;
-        this.desiredLookAt.y += panY;
+        const clampedPan = clampStagePanToFrustum({
+          panX: handMotion.stagePanX,
+          panY: handMotion.stagePanY,
+          cameraDistance: this.currentCamRadius,
+          fovDeg: this.camera.fov,
+          aspect: this.camera.aspect
+        });
+        this.desiredLookAt.x -= Math.cos(this.currentCamAzimuth) * clampedPan.panX;
+        this.desiredLookAt.z += Math.sin(this.currentCamAzimuth) * clampedPan.panX;
+        this.desiredLookAt.y += clampedPan.panY;
       }
       this.targetFov = 52.0;
-      smoothPosTime = 0.28;
+      smoothPosTime = handDirectExplore ? 0.052 : 0.28;
     }
 
     const smoothLookTime =
-      focusBeacon && this.flightSettled ? 0.095 : Math.max(0.15, smoothPosTime * 0.85);
+      focusBeacon && this.flightSettled
+        ? 0.095
+        : handDirectExplore
+          ? 0.052
+          : Math.max(0.15, smoothPosTime * 0.85);
     smoothDampVec3(this.currentLookAt, this.desiredLookAt, this.lookAtVel, smoothLookTime, clampedDt);
     this.currentCamAzimuth = smoothDampScalar(
       this.currentCamAzimuth,
@@ -2910,7 +2938,7 @@ export class NeuralCoreScene {
       smoothPosTime,
       clampedDt
     );
-    const maxAzSpeed = this.fastGearActive ? 6.6 : 4.8;
+    const maxAzSpeed = handDirectExplore ? 9.5 : this.fastGearActive ? 6.6 : 4.8;
     this.camAzimuthVel.value = THREE.MathUtils.clamp(
       this.camAzimuthVel.value,
       -maxAzSpeed,
@@ -2982,16 +3010,18 @@ export class NeuralCoreScene {
       (this.currentCamPos.z - prevCamZ) / Math.max(0.001, clampedDt)
     );
 
-    // Spherical Core-Avoidance Clearance
+    // Spherical Core-Avoidance Clearance (always safely above camera.near + solid Core assembly)
+    const minCoreClearance =
+      !focusBeacon && this.handZoomEngaged ? HAND_GLOBE_BOUNDS.minZoomDist : 1.95;
     const camOffset = this.tempVecA.copy(this.currentCamPos).sub(coreOrigin);
     const camCoreDist = camOffset.length();
-    if (camCoreDist < 1.95) {
+    if (camCoreDist < minCoreClearance) {
       if (camCoreDist < 0.001) {
         camOffset.set(0, 0.35, 1).normalize();
       } else {
         camOffset.divideScalar(camCoreDist);
       }
-      this.currentCamPos.copy(coreOrigin).addScaledVector(camOffset, 1.95);
+      this.currentCamPos.copy(coreOrigin).addScaledVector(camOffset, minCoreClearance);
     }
 
     // Smooth FOV Transition (with optional subtle kick)
@@ -3023,12 +3053,16 @@ export class NeuralCoreScene {
       const camTrueUp = this.tempVecD.copy(camRight).cross(viewDir).normalize();
       const handRoll =
         !focusBeacon && !this.isOrbitDragging && !this.handMouseBusy
-          ? THREE.MathUtils.clamp(handMotion.stageTiltRoll, -0.22, 0.22)
+          ? THREE.MathUtils.clamp(
+              handMotion.stageTiltRoll,
+              -HAND_GLOBE_BOUNDS.maxTiltRollRad,
+              HAND_GLOBE_BOUNDS.maxTiltRollRad
+            )
           : 0;
       const targetRoll = THREE.MathUtils.clamp(
         -this.camAzimuthVel.value * 0.016 + handRoll,
-        -0.26,
-        0.26
+        -0.30,
+        0.30
       );
       this.currentRoll += (targetRoll - this.currentRoll) * (1 - Math.exp(-12 * clampedDt));
       const totalRoll = this.currentRoll + shakeRoll;
