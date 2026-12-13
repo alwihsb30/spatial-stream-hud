@@ -9,7 +9,19 @@ export type SystemState =
   | 'SYNTHESIS_STREAM'
   | 'FAULT_RECOVERY';
 
-export type ThemeId = 'OBSIDIAN_ARC' | 'STARK_TITANIUM' | 'PHOSPHOR_BLACKOPS';
+export type ThemeId =
+  | 'OBSIDIAN_ARC'
+  | 'STARK_TITANIUM'
+  | 'PHOSPHOR_BLACKOPS'
+  | 'DOOMSDAY'
+  | 'CLASSROOM';
+
+export type ProviderMode = 'GEMINI' | 'LOCAL_OPENAI' | 'SANDBOX';
+
+export interface LocalProviderConfig {
+  baseUrl: string;
+  model: string;
+}
 
 export type GfxMode = 'OVERDRIVE' | 'ECO';
 
@@ -345,6 +357,102 @@ export const THEME_PALETTES: Record<ThemeId, ThemePalette> = {
         pulseTextHex: '#FFEDD5'
       }
     }
+  },
+  DOOMSDAY: {
+    id: 'DOOMSDAY',
+    label: 'DOOMSDAY',
+    bgHex: '#030806',
+    primaryHex: '#00FF88',
+    cognitionHex: '#10B981',
+    okHex: '#34D399',
+    faultHex: '#F43F5E',
+    pulseTextHex: '#D1FAE5',
+    moodHarmonics: {
+      CALM: {
+        primaryHex: '#00FF88',
+        cognitionHex: '#10B981',
+        okHex: '#34D399',
+        pulseTextHex: '#D1FAE5'
+      },
+      ANALYTICAL: {
+        primaryHex: '#10B981',
+        cognitionHex: '#2DD4BF',
+        okHex: '#00FF88',
+        pulseTextHex: '#ECFDF5'
+      },
+      EMPATHETIC: {
+        primaryHex: '#34D399',
+        cognitionHex: '#10B981',
+        okHex: '#6EE7B7',
+        pulseTextHex: '#ECFDF5'
+      },
+      TACTICAL_ALERT: {
+        primaryHex: '#00FF88',
+        cognitionHex: '#D4A853',
+        okHex: '#10B981',
+        pulseTextHex: '#ECFDF5'
+      },
+      CREATIVE: {
+        primaryHex: '#2DD4BF',
+        cognitionHex: '#00FF88',
+        okHex: '#5EEAD4',
+        pulseTextHex: '#CCFBF1'
+      },
+      RESOLUTE: {
+        primaryHex: '#059669',
+        cognitionHex: '#10B981',
+        okHex: '#D4A853',
+        pulseTextHex: '#D1FAE5'
+      }
+    }
+  },
+  CLASSROOM: {
+    id: 'CLASSROOM',
+    label: 'CLASSROOM',
+    bgHex: '#0B1322',
+    primaryHex: '#38BDF8',
+    cognitionHex: '#FACC15',
+    okHex: '#4ADE80',
+    faultHex: '#FB7185',
+    pulseTextHex: '#FFFFFF',
+    moodHarmonics: {
+      CALM: {
+        primaryHex: '#38BDF8',
+        cognitionHex: '#FACC15',
+        okHex: '#4ADE80',
+        pulseTextHex: '#FFFFFF'
+      },
+      ANALYTICAL: {
+        primaryHex: '#60A5FA',
+        cognitionHex: '#FDE047',
+        okHex: '#4ADE80',
+        pulseTextHex: '#FFFFFF'
+      },
+      EMPATHETIC: {
+        primaryHex: '#4ADE80',
+        cognitionHex: '#38BDF8',
+        okHex: '#86EFAC',
+        pulseTextHex: '#FFFFFF'
+      },
+      TACTICAL_ALERT: {
+        primaryHex: '#FACC15',
+        cognitionHex: '#FB923C',
+        okHex: '#38BDF8',
+        pulseTextHex: '#FEF9C3'
+      },
+      CREATIVE: {
+        primaryHex: '#7DD3FC',
+        cognitionHex: '#FDE047',
+        okHex: '#4ADE80',
+        pulseTextHex: '#FFFFFF'
+      },
+      RESOLUTE: {
+        primaryHex: '#38BDF8',
+        cognitionHex: '#4ADE80',
+        okHex: '#FACC15',
+        pulseTextHex: '#FFFFFF'
+      }
+    }
   }
 };
 
@@ -484,6 +592,9 @@ export interface StreamRequestConfig {
   thinkingMode: ThinkingMode;
   thinkingLevel: ThinkingLevel;
   thinkingBudget: number;
+  providerMode?: Exclude<ProviderMode, 'SANDBOX'>;
+  localBaseUrl?: string;
+  localModel?: string;
 }
 
 export type WorkerInMessage =

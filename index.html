@@ -150,6 +150,24 @@
           <button
             type="button"
             class="hud-chip"
+            id="btn-focus-mode"
+            data-tactile
+            title="Focus / Workspace Mode (Alt+Shift+F)"
+          >
+            [FOCUS]
+          </button>
+          <button
+            type="button"
+            class="hud-chip"
+            id="btn-theme-cycle"
+            data-tactile
+            title="Cycle Theme (MK-85 / Doomsday / Classroom)"
+          >
+            [ARC]
+          </button>
+          <button
+            type="button"
+            class="hud-chip"
             id="btn-sonar-ping"
             data-tactile
             title="Spacebar: 360° Radar Sonar Ping"
@@ -545,7 +563,7 @@
           >
             MIC
           </button>
-          <span class="command-prompt-prefix">CMD://</span>
+          <span class="command-prompt-prefix" id="command-prompt-prefix">CMD://</span>
           <textarea
             id="command-input"
             class="command-input"
@@ -651,6 +669,12 @@
               <button type="button" class="theme-chip" data-theme-pick="PHOSPHOR_BLACKOPS" data-tactile>
                 BLACKOPS
               </button>
+              <button type="button" class="theme-chip" data-theme-pick="DOOMSDAY" data-tactile>
+                DOOMSDAY
+              </button>
+              <button type="button" class="theme-chip" data-theme-pick="CLASSROOM" data-tactile>
+                CLASSROOM
+              </button>
             </div>
             <button type="button" class="hud-btn" id="gfx-toggle" data-tactile>GFX: OVERDRIVE</button>
           </div>
@@ -745,35 +769,113 @@
       </div>
     </div>
 
-    <!-- Security Key Vault Modal -->
+    <!-- Security Key Vault & AI Provider Modal -->
     <div class="hud-modal-backdrop" id="vault-modal" role="dialog" aria-modal="true" aria-labelledby="vault-modal-title">
       <div class="hud-modal">
         <div class="hud-modal__head">
-          <span id="vault-modal-title">SECURITY VAULT // GEMINI API KEY</span>
+          <span id="vault-modal-title">SECURITY VAULT // AI PROVIDER MATRIX</span>
           <button type="button" class="hud-btn hud-btn--icon" id="btn-vault-close" data-tactile>✕</button>
         </div>
         <div class="hud-modal__body">
-          <p class="vault-note">
-            Enter your Google AI Studio Gemini API Key. Keys are persisted only in your local browser storage and sent directly to <code>generativelanguage.googleapis.com</code>.
-          </p>
-          <div class="vault-input-row">
-            <input
-              type="password"
-              id="vault-key-input"
-              class="vault-input"
-              placeholder="Paste Gemini API Key..."
-              autocomplete="off"
-              spellcheck="false"
-            />
-            <button type="button" class="hud-btn" id="btn-vault-reveal" data-tactile>SHOW</button>
+          <div class="provider-tabs" role="tablist" aria-label="AI Provider Mode">
+            <button type="button" class="provider-tab is-active" data-provider-pick="GEMINI" data-tactile>
+              GEMINI CLOUD
+            </button>
+            <button type="button" class="provider-tab" data-provider-pick="LOCAL_OPENAI" data-tactile>
+              LOCAL AI (OLLAMA)
+            </button>
+            <button type="button" class="provider-tab" data-provider-pick="SANDBOX" data-tactile>
+              ZERO-KEY SANDBOX
+            </button>
           </div>
-          <p class="vault-note" id="vault-status-text">STATUS: LOCKED // NO KEY CONFIGURED</p>
-          <div class="vault-input-row" style="justify-content: flex-end;">
+
+          <div class="vault-pane" id="vault-pane-gemini">
+            <p class="vault-note">
+              Enter your Google AI Studio Gemini API Key. Keys are stored only in your local browser storage and sent directly to <code>generativelanguage.googleapis.com</code>.
+            </p>
+            <div class="vault-input-row">
+              <input
+                type="password"
+                id="vault-key-input"
+                class="vault-input"
+                placeholder="Paste Gemini API Key..."
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button type="button" class="hud-btn" id="btn-vault-reveal" data-tactile>SHOW</button>
+            </div>
+          </div>
+
+          <div class="vault-pane" id="vault-pane-local" hidden>
+            <p class="vault-note">
+              Connect directly to local Ollama or any OpenAI-compatible <code>/v1/chat/completions</code> server. Thinking tags (<code>&lt;think&gt;...&lt;/think&gt;</code>) stream into Cognition automatically; 7B–14B models without tools fall back cleanly to direct synthesis.
+            </p>
+            <div class="vault-field-group">
+              <label class="vault-field-label" for="vault-local-url">OPENAI-COMPATIBLE BASE URL</label>
+              <input
+                type="url"
+                id="vault-local-url"
+                class="vault-input"
+                placeholder="http://localhost:11434/v1"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </div>
+            <div class="vault-field-group">
+              <label class="vault-field-label" for="vault-local-model">MODEL TAG</label>
+              <input
+                type="text"
+                id="vault-local-model"
+                class="vault-input"
+                placeholder="llama3.2 (or qwen2.5:7b, deepseek-r1:8b)"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </div>
+            <div class="vault-field-group">
+              <label class="vault-field-label" for="vault-local-key">OPTIONAL API / BEARER KEY (BLANK FOR OLLAMA)</label>
+              <div class="vault-input-row">
+                <input
+                  type="password"
+                  id="vault-local-key"
+                  class="vault-input"
+                  placeholder="Optional Bearer token..."
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button type="button" class="hud-btn" id="btn-vault-local-reveal" data-tactile>SHOW</button>
+              </div>
+            </div>
+            <div class="vault-cors-tip">
+              <strong>CORS CHECK (OLLAMA):</strong> If Ollama blocks browser requests, launch it with <code>OLLAMA_ORIGINS="*"</code> (or <code>OLLAMA_ORIGINS="http://127.0.0.1:5173"</code>) before running <code>ollama serve</code>.
+            </div>
+          </div>
+
+          <div class="vault-pane" id="vault-pane-sandbox" hidden>
+            <div class="vault-sandbox-banner">
+              <strong>ZERO-KEY SANDBOX // ISOLATED MODE</strong><br />
+              Explore AEGIS immediately with zero API keys or local servers. Interactive sandbox replies and <code>/demo</code> runs stay strictly isolated from live IndexedDB Vault sessions.
+            </div>
+            <div class="vault-input-row" style="justify-content: flex-start; flex-wrap: wrap;">
+              <button type="button" class="hud-btn hud-btn--primary" id="btn-vault-sandbox-now" data-tactile>
+                LAUNCH INTERACTIVE SANDBOX
+              </button>
+              <button type="button" class="hud-btn" id="btn-vault-run-demo" data-tactile>
+                RUN /demo SHOWCASE
+              </button>
+            </div>
+          </div>
+
+          <p class="vault-note" id="vault-status-text">STATUS: SANDBOX // ZERO-KEY READY</p>
+          <div class="vault-input-row" style="justify-content: flex-end; flex-wrap: wrap;">
+            <button type="button" class="hud-btn" id="btn-vault-quick-sandbox" data-tactile style="margin-right: auto;">
+              USE SANDBOX (NO KEY)
+            </button>
             <button type="button" class="hud-btn hud-btn--danger" id="btn-vault-purge" data-tactile>
               PURGE KEY
             </button>
             <button type="button" class="hud-btn hud-btn--primary" id="btn-vault-save" data-tactile>
-              LOCK_IN_KEY
+              APPLY_CONFIG
             </button>
           </div>
         </div>

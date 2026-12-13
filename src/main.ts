@@ -39,6 +39,7 @@ import {
   OrbitalNodeId,
   PERSONA_PRESETS,
   PodZone,
+  ProviderMode,
   resolveUnifiedPalette,
   SessionRecord,
   StagedMedia,
@@ -59,6 +60,13 @@ import { TactileHudController } from './ui/tactile-hud';
 import { VisorFxController } from './ui/visor-fx';
 import { KernelValues, RadialAction, WingsController } from './ui/wings-controller';
 import {
+  buildInteractiveSandboxReply,
+  DEFAULT_LOCAL_BASE_URL,
+  DEFAULT_LOCAL_MODEL,
+  isValidHttpEndpointUrl,
+  normalizeLocalOpenAIBaseUrl
+} from './utils/local-ai-protocol';
+import {
   AegisRuntimeSnapshot,
   buildSanitizedRuntimeSnapshot,
   pushBoundedRuntimeEvent,
@@ -66,6 +74,17 @@ import {
   shouldTriggerSnapshotShortcut
 } from './utils/runtime-snapshot';
 import { renderArtifactSafe } from './utils/safe-markdown';
+import {
+  getThemeShortCode,
+  isValidThemeId,
+  parseThemeAlias,
+  resolveCommandChromeCopy,
+  resolveMoodLabel,
+  resolveNodeLabels,
+  resolveSystemStateLabel,
+  shouldTriggerFocusShortcut,
+  THEME_ORDER
+} from './utils/theme-workspace';
 
 declare global {
   interface Window {
@@ -74,10 +93,12 @@ declare global {
 }
 
 const API_KEY_STORAGE = 'aegis_mk85_api_key';
+const LOCAL_API_KEY_STORAGE = 'aegis_mk85_local_api_key';
+const PROVIDER_CFG_STORAGE = 'aegis_mk85_provider_cfg_v1';
+const FOCUS_MODE_STORAGE = 'aegis_mk85_focus_mode';
 const THEME_STORAGE = 'aegis_mk85_theme';
 const GFX_STORAGE = 'aegis_mk85_gfx';
 const KERNEL_STORAGE = 'aegis_mk85_cfg_v3';
-const DEFAULT_CMD_STATUS_HINT = 'CLICK ORBITAL NODES • DRAG/HOLD CORE • SPACE PING • RMB RADIAL';
 
 function resolveThoughtTokenCount(
   reportedCount: number | undefined,
@@ -105,11 +126,18 @@ const SLASH_COMMANDS: SlashCommandDef[] = [
   { cmd: '/ping', usage: '/ping', desc: 'Emit 360° Radar Sonar Ping' },
   { cmd: '/boot', usage: '/boot', desc: 'Replay Cold-Boot Visor Ignition Sequence' },
   { cmd: '/gfx', usage: '/gfx [overdrive|eco]', desc: 'Switch WebGL2 particle & bloom tier' },
-  { cmd: '/theme', usage: '/theme [obsidian|stark|blackops]', desc: 'Switch HUD & GLSL palette' },
+  {
+    cmd: '/theme',
+    usage: '/theme [obsidian|stark|blackops|doomsday|classroom]',
+    desc: 'Switch HUD & GLSL palette preset'
+  },
+  { cmd: '/focus', usage: '/focus [on|off]', desc: 'Toggle Focus / Workspace reading mode (Alt+Shift+F)' },
+  { cmd: '/provider', usage: '/provider [gemini|ollama|sandbox]', desc: 'Switch Cloud, Local AI, or Sandbox' },
+  { cmd: '/sandbox', usage: '/sandbox', desc: 'Switch immediately to isolated Zero-Key Sandbox' },
   { cmd: '/temp', usage: '/temp <0.0-2.0>', desc: 'Set generation temperature' },
   { cmd: '/think', usage: '/think <minimal|low|medium|high|0-8192>', desc: 'Set thinking engine' },
   { cmd: '/persona', usage: '/persona <architect|researcher|coder|raw>', desc: 'Switch system persona' },
-  { cmd: '/key', usage: '/key', desc: 'Open Security API Key Vault' },
+  { cmd: '/key', usage: '/key', desc: 'Open Security Vault & Local AI Settings' },
   { cmd: '/export', usage: '/export [md|json]', desc: 'Download active session dossier' },
   {
     cmd: '/demo',
@@ -118,13 +146,17 @@ const SLASH_COMMANDS: SlashCommandDef[] = [
   }
 ];
 
-const THEME_ORDER: ThemeId[] = ['OBSIDIAN_ARC', 'STARK_TITANIUM', 'PHOSPHOR_BLACKOPS'];
 const THINK_ORDER: ThinkingLevel[] = ['MINIMAL', 'LOW', 'MEDIUM', 'HIGH'];
 
 class AegisApp {
   private state: SystemState = 'BOOT_CHECK';
   private theme: ThemeId = 'OBSIDIAN_ARC';
   private gfxMode: GfxMode = 'OVERDRIVE';
+  private providerMode: ProviderMode = 'SANDBOX';
+  private modalProviderTab: ProviderMode = 'GEMINI';
+  private localBaseUrl = DEFAULT_LOCAL_BASE_URL;
+  private localModel = DEFAULT_LOCAL_MODEL;
+  private focusMode = false;
 
   private core3D: NeuralCoreScene;
   private tactileHud: TactileHudController;
@@ -157,9 +189,13 @@ class AegisApp {
   private gatedSpeechFlush = false;
   private presentationActive = false;
   private demoActive = false;
+  private sandboxInteractiveActive = false;
+  private pendingFallbackPrompt: string | null = null;
   private turnGenId = 0;
   private demoRunId = 0;
+  private sandboxRunId = 0;
   private demoTimers: number[] = [];
+  private sandboxTimers: number[] = [];
   private uplinkInitActive = false;
   private uplinkStartPerf = 0;
   private lastUplinkCounterTenths = -1;
@@ -186,6 +222,9 @@ class AegisApp {
   private visorHudEl = document.getElementById('visor-hud')!;
 
   private commandInput = document.getElementById('command-input') as HTMLTextAreaElement;
+  private cmdPromptPrefixEl = document.getElementById('command-prompt-prefix')!;
+  private btnFocusMode = document.getElementById('btn-focus-mode') as HTMLButtonElement | null;
+  private btnThemeCycle = document.getElementById('btn-theme-cycle') as HTMLButtonElement | null;
   private sendAbortBtn = document.getElementById('btn-send-abort') as HTMLButtonElement;
   private slashPopover = document.getElementById('slash-popover')!;
   private stagingStrip = document.getElementById('staging-strip')!;
@@ -205,6 +244,9 @@ class AegisApp {
 
   private vaultModal = document.getElementById('vault-modal')!;
   private vaultInput = document.getElementById('vault-key-input') as HTMLInputElement;
+  private vaultLocalUrlInput = document.getElementById('vault-local-url') as HTMLInputElement;
+  private vaultLocalModelInput = document.getElementById('vault-local-model') as HTMLInputElement;
+  private vaultLocalKeyInput = document.getElementById('vault-local-key') as HTMLInputElement;
   private vaultStatusText = document.getElementById('vault-status-text')!;
 
   private fftBins = new Uint8Array(64);
@@ -554,6 +596,8 @@ class AegisApp {
       ...this.core3D.getDiagnostics(),
       ...this.visorFx.getSpatialDiagnostics(),
       systemState: this.state,
+      providerMode: this.getEffectiveProviderMode(),
+      focusMode: this.focusMode,
       openPod: this.readout.getOpenNodeId(),
       openPodZone: this.readout.getOpenNodeId() ? this.readout.getOpenZone() : 'NONE',
       activeTheme: this.theme,
@@ -623,6 +667,7 @@ class AegisApp {
       }, 2500);
     };
 
+    this.restoreProviderAndFocusPrefs();
     this.restoreThemeAndGfx();
     this.readout.syncThinkDepthHighlight(initialKernel.thinkingLevel);
     this.syncPodTelemetryUI();
@@ -665,20 +710,138 @@ class AegisApp {
     this.readout?.setPaletteColors(pal.primaryHex, pal.cognitionHex, pal.faultHex);
   }
 
+  private getDefaultStatusHint(): string {
+    return resolveCommandChromeCopy(this.theme, this.getEffectiveProviderMode()).statusHint;
+  }
+
+  private getEffectiveProviderMode(): ProviderMode {
+    if (
+      this.demoActive ||
+      this.sandboxInteractiveActive ||
+      this.readout.isDemoSandboxActive()
+    ) {
+      return 'SANDBOX';
+    }
+    return this.providerMode;
+  }
+
+  private isProviderConfigured(): boolean {
+    if (this.providerMode === 'GEMINI') {
+      return Boolean(this.getStoredApiKey());
+    }
+    if (this.providerMode === 'LOCAL_OPENAI') {
+      return isValidHttpEndpointUrl(this.localBaseUrl);
+    }
+    return true;
+  }
+
+  private saveProviderPrefs(): void {
+    localStorage.setItem(
+      PROVIDER_CFG_STORAGE,
+      JSON.stringify({
+        providerMode: this.providerMode,
+        localBaseUrl: this.localBaseUrl,
+        localModel: this.localModel
+      })
+    );
+  }
+
+  private restoreProviderAndFocusPrefs(): void {
+    this.applyFocusMode(localStorage.getItem(FOCUS_MODE_STORAGE) === '1', { silent: true });
+
+    let loaded = false;
+    try {
+      const raw = localStorage.getItem(PROVIDER_CFG_STORAGE);
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          providerMode?: ProviderMode;
+          localBaseUrl?: string;
+          localModel?: string;
+        };
+        if (
+          parsed.providerMode === 'GEMINI' ||
+          parsed.providerMode === 'LOCAL_OPENAI' ||
+          parsed.providerMode === 'SANDBOX'
+        ) {
+          this.providerMode = parsed.providerMode;
+          this.localBaseUrl = normalizeLocalOpenAIBaseUrl(
+            parsed.localBaseUrl || DEFAULT_LOCAL_BASE_URL
+          );
+          this.localModel = (parsed.localModel || '').trim() || DEFAULT_LOCAL_MODEL;
+          loaded = true;
+        }
+      }
+    } catch {
+      loaded = false;
+    }
+
+    if (!loaded) {
+      this.providerMode = this.getStoredApiKey() ? 'GEMINI' : 'SANDBOX';
+    }
+    this.modalProviderTab = this.providerMode;
+    this.liveModelVersion =
+      this.providerMode === 'LOCAL_OPENAI' ? this.localModel : 'gemini-3.1-flash-lite';
+  }
+
+  private applyFocusMode(active: boolean, opts: { silent?: boolean } = {}): void {
+    const changed = this.focusMode !== active;
+    this.focusMode = active;
+    document.body.classList.toggle('is-focus-mode', active);
+    localStorage.setItem(FOCUS_MODE_STORAGE, active ? '1' : '0');
+    this.core3D?.setFocusMode(active);
+    this.readout?.setFocusMode(active);
+    if (this.btnFocusMode) {
+      this.btnFocusMode.classList.toggle('is-active', active);
+      this.btnFocusMode.textContent = active ? '[FOCUS:ON]' : '[FOCUS]';
+    }
+    if (changed && !opts.silent) {
+      this.logRuntimeEvent('MODE', `FOCUS_MODE -> ${active ? 'ON' : 'OFF'}`);
+    }
+  }
+
+  private syncThemeAndLocaleChrome(): void {
+    const copy = resolveCommandChromeCopy(this.theme, this.getEffectiveProviderMode());
+    if (this.cmdPromptPrefixEl.textContent !== copy.prefix) {
+      this.cmdPromptPrefixEl.textContent = copy.prefix;
+    }
+    this.commandInput.placeholder = copy.placeholder;
+
+    const curHint = (this.cmdStatusLeft.textContent || '').trim();
+    const showingTransientNotice =
+      Boolean(this.snapshotStatusActiveText) ||
+      this.cmdStatusLeft.classList.contains('is-error') ||
+      curHint.startsWith('DEMO //') ||
+      curHint.startsWith('SANDBOX //') ||
+      curHint.startsWith('GPU CONTEXT');
+    if (!showingTransientNotice) {
+      this.cmdStatusLeft.textContent = copy.statusHint;
+    }
+
+    if (this.btnThemeCycle) {
+      this.btnThemeCycle.textContent = `[${getThemeShortCode(this.theme)}]`;
+      this.btnThemeCycle.classList.toggle(
+        'is-active',
+        this.theme === 'DOOMSDAY' || this.theme === 'CLASSROOM'
+      );
+    }
+
+    kineticText.morphLabel(this.stateLabel, resolveSystemStateLabel(this.state, this.theme));
+    kineticText.morphLabel(this.moodPill, resolveMoodLabel(this.activeMood, this.theme));
+    this.visorFx?.setThemePresentation(this.theme);
+    this.readout?.setThemePresentation(this.theme);
+    this.wings?.syncRadialLabels(this.theme);
+  }
+
   private restoreThemeAndGfx(): void {
     const savedTheme = localStorage.getItem(THEME_STORAGE) as ThemeId | null;
-    if (
-      savedTheme === 'OBSIDIAN_ARC' ||
-      savedTheme === 'STARK_TITANIUM' ||
-      savedTheme === 'PHOSPHOR_BLACKOPS'
-    ) {
+    if (isValidThemeId(savedTheme)) {
       this.theme = savedTheme;
     }
     document.documentElement.setAttribute('data-theme', this.theme);
     this.core3D.setTheme(this.theme);
     this.applyUnifiedSystemPalette();
     this.syncThemeButtons();
-    this.wings.syncRadialLabels(this.theme);
+    this.syncThemeAndLocaleChrome();
 
     const savedGfx = localStorage.getItem(GFX_STORAGE) as GfxMode | null;
     if (savedGfx === 'ECO' || savedGfx === 'OVERDRIVE') {
@@ -718,7 +881,7 @@ class AegisApp {
       window.clearTimeout(this.snapshotStatusTimer);
       this.snapshotStatusTimer = null;
     } else {
-      this.snapshotStatusRestoreText = this.cmdStatusLeft.textContent ?? DEFAULT_CMD_STATUS_HINT;
+      this.snapshotStatusRestoreText = this.cmdStatusLeft.textContent ?? this.getDefaultStatusHint();
     }
     this.snapshotStatusActiveText = message;
     this.cmdStatusLeft.textContent = message;
@@ -728,7 +891,7 @@ class AegisApp {
         this.snapshotStatusActiveText &&
         this.cmdStatusLeft.textContent === this.snapshotStatusActiveText
       ) {
-        this.cmdStatusLeft.textContent = this.snapshotStatusRestoreText ?? DEFAULT_CMD_STATUS_HINT;
+        this.cmdStatusLeft.textContent = this.snapshotStatusRestoreText ?? this.getDefaultStatusHint();
       }
       this.snapshotStatusRestoreText = null;
       this.snapshotStatusActiveText = null;
@@ -747,7 +910,8 @@ class AegisApp {
       demoActive: this.demoActive,
       demoSandboxActive: readoutDiag.demoSandboxActive,
       presentationActive: this.presentationActive,
-      vaultConfigured: Boolean(this.getStoredApiKey()),
+      vaultConfigured: this.isProviderConfigured(),
+      providerMode: this.getEffectiveProviderMode(),
       viewport: {
         width: this.viewportW,
         height: this.viewportH,
@@ -757,6 +921,7 @@ class AegisApp {
       system: {
         state: this.state,
         theme: this.theme,
+        focusMode: this.focusMode,
         gfxMode: this.gfxMode,
         mood: this.activeMood,
         focusTopic: this.activeFocusTopic,
@@ -871,7 +1036,7 @@ class AegisApp {
       this.logRuntimeEvent('STATE', `${prev} -> ${next}`);
     }
     this.statePill.setAttribute('data-state', next);
-    kineticText.morphLabel(this.stateLabel, next);
+    kineticText.morphLabel(this.stateLabel, resolveSystemStateLabel(next, this.theme));
     document.body.dataset.visorState = next;
     this.core3D.setState(next);
 
@@ -907,9 +1072,10 @@ class AegisApp {
     }
     await this.switchSession(this.sessions[0].id, false);
 
-    const hasKey = Boolean(this.getStoredApiKey());
+    const ready = this.isProviderConfigured() || this.providerMode === 'SANDBOX';
     this.syncVaultStatus();
-    if (hasKey) {
+    this.syncThemeAndLocaleChrome();
+    if (ready) {
       this.setState('STANDBY');
     } else {
       this.setState('VAULT_LOCKED');
@@ -935,11 +1101,15 @@ class AegisApp {
       if (pulseSnap.finishedAll) {
         this.presentationActive = false;
         this.readout.setTurnPresentationActive(false);
-        if (this.demoActive) {
+        if (this.demoActive || this.sandboxInteractiveActive) {
           this.demoActive = false;
+          this.sandboxInteractiveActive = false;
           this.readout.exitDemoSandbox({ keepArtifacts: true });
-          if (this.cmdStatusLeft.textContent?.startsWith('DEMO //')) {
-            this.cmdStatusLeft.textContent = DEFAULT_CMD_STATUS_HINT;
+          if (
+            this.cmdStatusLeft.textContent?.startsWith('DEMO //') ||
+            this.cmdStatusLeft.textContent?.startsWith('SANDBOX //')
+          ) {
+            this.cmdStatusLeft.textContent = this.getDefaultStatusHint();
           }
         } else if (!this.activeRequestId) {
           this.readout.setSessionTurns(this.activeTurns, false);
@@ -959,11 +1129,15 @@ class AegisApp {
       ) {
         this.presentationActive = false;
         this.readout.setTurnPresentationActive(false);
-        if (this.demoActive) {
+        if (this.demoActive || this.sandboxInteractiveActive) {
           this.demoActive = false;
+          this.sandboxInteractiveActive = false;
           this.readout.exitDemoSandbox({ keepArtifacts: true });
-          if (this.cmdStatusLeft.textContent?.startsWith('DEMO //')) {
-            this.cmdStatusLeft.textContent = DEFAULT_CMD_STATUS_HINT;
+          if (
+            this.cmdStatusLeft.textContent?.startsWith('DEMO //') ||
+            this.cmdStatusLeft.textContent?.startsWith('SANDBOX //')
+          ) {
+            this.cmdStatusLeft.textContent = this.getDefaultStatusHint();
           }
         } else {
           this.readout.setSessionTurns(this.activeTurns, false);
@@ -1479,6 +1653,18 @@ class AegisApp {
       this.applyGfxMode(this.gfxMode === 'OVERDRIVE' ? 'ECO' : 'OVERDRIVE');
     });
 
+    this.btnFocusMode?.addEventListener('click', () => {
+      audioEngine.playClickPulse();
+      this.applyFocusMode(!this.focusMode);
+    });
+
+    this.btnThemeCycle?.addEventListener('click', (e) => {
+      audioEngine.playClickPulse();
+      const next = THEME_ORDER[(THEME_ORDER.indexOf(this.theme) + 1) % THEME_ORDER.length];
+      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+      this.switchTheme(next, rect.left + rect.width / 2, rect.top + rect.height / 2);
+    });
+
     document.querySelectorAll<HTMLButtonElement>('[data-theme-pick]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const picked = btn.dataset.themePick as ThemeId;
@@ -1529,18 +1715,24 @@ class AegisApp {
           activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement
             ? activeEl.value.length
             : 0;
-        if (
-          shouldTriggerSnapshotShortcut(e, {
-            vaultModalOpen: this.vaultModal.classList.contains('is-open'),
-            activeTagName: activeEl?.tagName ?? null,
-            activeInputType: activeEl instanceof HTMLInputElement ? activeEl.type : null,
-            activeInputValueLength,
-            isContentEditable: Boolean(activeEl?.isContentEditable)
-          })
-        ) {
+        const shortcutCtx = {
+          vaultModalOpen: this.vaultModal.classList.contains('is-open'),
+          activeTagName: activeEl?.tagName ?? null,
+          activeInputType: activeEl instanceof HTMLInputElement ? activeEl.type : null,
+          activeInputValueLength,
+          isContentEditable: Boolean(activeEl?.isContentEditable)
+        };
+        if (shouldTriggerSnapshotShortcut(e, shortcutCtx)) {
           e.preventDefault();
           e.stopPropagation();
           void this.captureAndExportRuntimeSnapshot();
+          return;
+        }
+        if (shouldTriggerFocusShortcut(e, shortcutCtx)) {
+          e.preventDefault();
+          e.stopPropagation();
+          audioEngine.playClickPulse();
+          this.applyFocusMode(!this.focusMode);
         }
       },
       { capture: true }
@@ -1565,7 +1757,12 @@ class AegisApp {
       if (e.key !== 'Escape') return;
       if (this.visorFx.isColdBootRunning()) {
         this.visorFx.skipColdBoot();
-      } else if (this.activeRequestId || this.demoActive || this.presentationActive) {
+      } else if (
+        this.activeRequestId ||
+        this.demoActive ||
+        this.sandboxInteractiveActive ||
+        this.presentationActive
+      ) {
         this.abortActiveStream();
       } else if (this.wings.isRadialOpen()) {
         this.wings.closeRadial();
@@ -1584,7 +1781,7 @@ class AegisApp {
       }
     });
 
-    // Vault Modal
+    // Vault & Provider Modal
     document.getElementById('btn-key-vault')?.addEventListener('click', () => {
       audioEngine.playClickPulse();
       this.openVaultModal();
@@ -1593,6 +1790,14 @@ class AegisApp {
       audioEngine.playClickPulse();
       this.closeVaultModal();
     });
+    document.querySelectorAll<HTMLButtonElement>('[data-provider-pick]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const picked = btn.dataset.providerPick as ProviderMode | undefined;
+        if (!picked) return;
+        audioEngine.playClickPulse();
+        this.setVaultProviderTab(picked);
+      });
+    });
     document.getElementById('btn-vault-reveal')?.addEventListener('click', (e) => {
       audioEngine.playClickPulse();
       const btn = e.currentTarget as HTMLButtonElement;
@@ -1600,25 +1805,90 @@ class AegisApp {
       this.vaultInput.type = reveal ? 'text' : 'password';
       btn.textContent = reveal ? 'HIDE' : 'SHOW';
     });
+    document.getElementById('btn-vault-local-reveal')?.addEventListener('click', (e) => {
+      audioEngine.playClickPulse();
+      const btn = e.currentTarget as HTMLButtonElement;
+      const reveal = this.vaultLocalKeyInput.type === 'password';
+      this.vaultLocalKeyInput.type = reveal ? 'text' : 'password';
+      btn.textContent = reveal ? 'HIDE' : 'SHOW';
+    });
+    document.getElementById('btn-vault-quick-sandbox')?.addEventListener('click', () => {
+      audioEngine.playClickPulse();
+      this.activateSandboxMode(true);
+    });
+    document.getElementById('btn-vault-sandbox-now')?.addEventListener('click', () => {
+      audioEngine.playClickPulse();
+      this.activateSandboxMode(true);
+    });
+    document.getElementById('btn-vault-run-demo')?.addEventListener('click', () => {
+      audioEngine.playClickPulse();
+      this.activateSandboxMode(false);
+      this.closeVaultModal();
+      this.startDynamicDemo();
+    });
     document.getElementById('btn-vault-save')?.addEventListener('click', () => {
       audioEngine.playClickPulse();
-      const val = this.vaultInput.value.trim();
-      if (!val) {
-        audioEngine.playFault();
-        this.vaultStatusText.textContent = 'ERR // KEY CANNOT BE EMPTY';
+      if (this.modalProviderTab === 'GEMINI') {
+        const val = this.vaultInput.value.trim();
+        if (!val) {
+          audioEngine.playFault();
+          this.vaultStatusText.textContent =
+            'ERR // GEMINI KEY CANNOT BE EMPTY (OR CLICK [USE SANDBOX])';
+          return;
+        }
+        localStorage.setItem(API_KEY_STORAGE, val);
+        this.providerMode = 'GEMINI';
+        this.liveModelVersion = 'gemini-3.1-flash-lite';
+        this.saveProviderPrefs();
+        this.logRuntimeEvent('MODE', 'PROVIDER -> GEMINI');
+      } else if (this.modalProviderTab === 'LOCAL_OPENAI') {
+        const rawUrl = this.vaultLocalUrlInput.value.trim() || DEFAULT_LOCAL_BASE_URL;
+        if (!isValidHttpEndpointUrl(rawUrl)) {
+          audioEngine.playFault();
+          this.vaultStatusText.textContent =
+            'ERR // INVALID ENDPOINT URL (USE http://localhost:11434/v1 OR https://...)';
+          return;
+        }
+        this.localBaseUrl = normalizeLocalOpenAIBaseUrl(rawUrl);
+        this.localModel = this.vaultLocalModelInput.value.trim() || DEFAULT_LOCAL_MODEL;
+        const localKey = this.vaultLocalKeyInput.value.trim();
+        if (localKey) {
+          localStorage.setItem(LOCAL_API_KEY_STORAGE, localKey);
+        } else {
+          localStorage.removeItem(LOCAL_API_KEY_STORAGE);
+        }
+        this.providerMode = 'LOCAL_OPENAI';
+        this.liveModelVersion = this.localModel;
+        this.saveProviderPrefs();
+        this.logRuntimeEvent('MODE', `PROVIDER -> LOCAL_OPENAI (${this.localModel})`);
+      } else {
+        this.activateSandboxMode(true);
         return;
       }
-      localStorage.setItem(API_KEY_STORAGE, val);
+
       this.syncVaultStatus();
+      this.syncThemeAndLocaleChrome();
       this.setState('STANDBY');
       this.closeVaultModal();
+      const pending = this.pendingFallbackPrompt;
+      this.pendingFallbackPrompt = null;
+      if (pending) {
+        this.commandInput.value = pending;
+        this.resizeCommandInput();
+        this.updateTxStatus();
+        void this.handleTransmit();
+      }
     });
     document.getElementById('btn-vault-purge')?.addEventListener('click', () => {
       audioEngine.playClickPulse();
       localStorage.removeItem(API_KEY_STORAGE);
+      localStorage.removeItem(LOCAL_API_KEY_STORAGE);
       this.vaultInput.value = '';
+      this.vaultLocalKeyInput.value = '';
       this.syncVaultStatus();
-      this.setState('VAULT_LOCKED');
+      if (this.providerMode === 'GEMINI') {
+        this.setState('VAULT_LOCKED');
+      }
     });
     this.vaultModal.addEventListener('click', (e) => {
       if (e.target === this.vaultModal) this.closeVaultModal();
@@ -1792,7 +2062,12 @@ class AegisApp {
 
     this.sendAbortBtn.addEventListener('click', () => {
       audioEngine.playClickPulse();
-      if (this.activeRequestId || this.demoActive || this.presentationActive) {
+      if (
+        this.activeRequestId ||
+        this.demoActive ||
+        this.sandboxInteractiveActive ||
+        this.presentationActive
+      ) {
         this.abortActiveStream();
       } else {
         void this.handleTransmit();
@@ -1937,13 +2212,25 @@ class AegisApp {
     this.demoTimers = [];
   }
 
+  private clearSandboxTimers(): void {
+    for (const id of this.sandboxTimers) {
+      window.clearTimeout(id);
+    }
+    this.sandboxTimers = [];
+  }
+
   private stopDemo(opts: { returnDirector?: boolean; nextState?: SystemState } = {}): void {
     if (this.demoActive) {
       this.logRuntimeEvent('MODE', 'DEMO_SANDBOX_EXIT');
+    } else if (this.sandboxInteractiveActive) {
+      this.logRuntimeEvent('MODE', 'ZERO_KEY_SANDBOX_EXIT');
     }
     this.demoRunId += 1;
+    this.sandboxRunId += 1;
     this.clearDemoTimers();
+    this.clearSandboxTimers();
     this.demoActive = false;
+    this.sandboxInteractiveActive = false;
     this.readout.fadeOutAmbientProtocolRail(true);
     this.readout.setTurnPresentationActive(false);
     this.readout.abortIncrementalStreams();
@@ -1957,8 +2244,11 @@ class AegisApp {
     this.core3D.setTokenVelocity(0);
     this.visorFx.setNodeStatus('COGNITION', { cognitionActive: false });
     this.visorFx.setNodeStatus('AGENT_OPS', { toolActive: false });
-    if (this.cmdStatusLeft.textContent?.startsWith('DEMO //')) {
-      this.cmdStatusLeft.textContent = DEFAULT_CMD_STATUS_HINT;
+    if (
+      this.cmdStatusLeft.textContent?.startsWith('DEMO //') ||
+      this.cmdStatusLeft.textContent?.startsWith('SANDBOX //')
+    ) {
+      this.cmdStatusLeft.textContent = this.getDefaultStatusHint();
     }
     if (!this.activeRequestId) {
       this.turnGenId += 1;
@@ -2291,6 +2581,7 @@ class AegisApp {
       this.applyUnifiedSystemPalette();
       this.syncThemeButtons();
       this.wings.syncRadialLabels(themeId);
+      this.syncThemeAndLocaleChrome();
     };
 
     const docWithVt = document as Document & {
@@ -2334,31 +2625,99 @@ class AegisApp {
     return (localStorage.getItem(API_KEY_STORAGE) || '').trim();
   }
 
+  private getStoredLocalApiKey(): string {
+    return (localStorage.getItem(LOCAL_API_KEY_STORAGE) || '').trim();
+  }
+
+  private setVaultProviderTab(mode: ProviderMode): void {
+    this.modalProviderTab = mode;
+    document.querySelectorAll<HTMLButtonElement>('[data-provider-pick]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.providerPick === mode);
+    });
+    const geminiPane = document.getElementById('vault-pane-gemini');
+    const localPane = document.getElementById('vault-pane-local');
+    const sandboxPane = document.getElementById('vault-pane-sandbox');
+    if (geminiPane) geminiPane.hidden = mode !== 'GEMINI';
+    if (localPane) localPane.hidden = mode !== 'LOCAL_OPENAI';
+    if (sandboxPane) sandboxPane.hidden = mode !== 'SANDBOX';
+    const saveBtn = document.getElementById('btn-vault-save');
+    if (saveBtn) {
+      saveBtn.textContent =
+        mode === 'GEMINI'
+          ? 'LOCK_IN_KEY'
+          : mode === 'LOCAL_OPENAI'
+            ? 'CONNECT_LOCAL_AI'
+            : 'USE_SANDBOX';
+    }
+  }
+
+  private activateSandboxMode(runPendingPrompt = false): void {
+    this.providerMode = 'SANDBOX';
+    this.liveModelVersion = 'aegis-sandbox-v4.9';
+    this.saveProviderPrefs();
+    this.syncVaultStatus();
+    this.syncThemeAndLocaleChrome();
+    this.setState('STANDBY');
+    this.closeVaultModal();
+    this.logRuntimeEvent('MODE', 'PROVIDER -> SANDBOX');
+
+    if (runPendingPrompt && this.pendingFallbackPrompt) {
+      const pending = this.pendingFallbackPrompt;
+      this.pendingFallbackPrompt = null;
+      this.commandInput.value = pending;
+      this.resizeCommandInput();
+      this.updateTxStatus();
+      void this.handleTransmit();
+    }
+  }
+
   private syncVaultStatus(): void {
     const key = this.getStoredApiKey();
+    const localKey = this.getStoredLocalApiKey();
     const btn = document.getElementById('btn-key-vault')!;
-    if (key) {
+    if (this.providerMode === 'SANDBOX') {
+      this.vaultStatusText.textContent =
+        'STATUS: SANDBOX // ZERO-KEY INTERACTIVE (ISOLATED FROM INDEXEDDB)';
+      btn.textContent = '[VAULT: SANDBOX]';
+      btn.classList.remove('hud-chip--danger');
+    } else if (this.providerMode === 'LOCAL_OPENAI') {
+      const authNote = localKey ? 'AUTH: BEARER SET' : 'AUTH: NONE';
+      this.vaultStatusText.textContent = `STATUS: LOCAL AI // ${this.localModel} (${authNote})`;
+      btn.textContent = '[VAULT: LOCAL]';
+      btn.classList.remove('hud-chip--danger');
+    } else if (key) {
       const masked = `${key.slice(0, 4)}••••${key.slice(-4)}`;
-      this.vaultStatusText.textContent = `STATUS: ARMED // KEY ${masked}`;
-      btn.textContent = '[VAULT: OK]';
+      this.vaultStatusText.textContent = `STATUS: ARMED // GEMINI KEY ${masked}`;
+      btn.textContent = '[VAULT: GEMINI]';
       btn.classList.remove('hud-chip--danger');
     } else {
-      this.vaultStatusText.textContent = 'STATUS: LOCKED // NO KEY CONFIGURED';
+      this.vaultStatusText.textContent =
+        'STATUS: LOCKED // ENTER GEMINI KEY OR CLICK [USE SANDBOX (NO KEY)]';
       btn.textContent = '[VAULT: LOCKED]';
       btn.classList.add('hud-chip--danger');
     }
   }
 
-  private openVaultModal(): void {
+  private openVaultModal(preferredTab?: ProviderMode): void {
     this.vaultInput.value = this.getStoredApiKey();
+    this.vaultLocalUrlInput.value = this.localBaseUrl;
+    this.vaultLocalModelInput.value = this.localModel;
+    this.vaultLocalKeyInput.value = this.getStoredLocalApiKey();
+    this.setVaultProviderTab(preferredTab ?? this.providerMode);
     this.syncVaultStatus();
     this.vaultModal.classList.add('is-open');
-    window.setTimeout(() => this.vaultInput.focus(), 40);
+    window.setTimeout(() => {
+      if (this.modalProviderTab === 'LOCAL_OPENAI') {
+        this.vaultLocalModelInput.focus();
+      } else if (this.modalProviderTab === 'GEMINI') {
+        this.vaultInput.focus();
+      }
+    }, 40);
   }
 
   private closeVaultModal(): void {
     this.vaultModal.classList.remove('is-open');
-    if (this.state === 'VAULT_LOCKED' && this.getStoredApiKey()) {
+    if (this.state === 'VAULT_LOCKED' && (this.isProviderConfigured() || this.providerMode === 'SANDBOX')) {
       this.setState('STANDBY');
     }
   }
@@ -2503,26 +2862,27 @@ class AegisApp {
   }
 
   private resetTurnAndSatelliteFaults(): void {
+    const labels = resolveNodeLabels(this.theme);
     this.visorFx.setNodeStatus('COGNITION', {
-      status: 'IDLE',
-      detail: 'AWAITING STREAM',
+      status: labels.COGNITION.defaultStatus,
+      detail: labels.COGNITION.defaultDetail,
       cognitionActive: false
     });
     this.visorFx.setNodeStatus('AGENT_OPS', {
-      status: 'ARMED',
-      detail: '5 TOOLS READY',
+      status: labels.AGENT_OPS.defaultStatus,
+      detail: labels.AGENT_OPS.defaultDetail,
       toolActive: false
     });
     this.visorFx.setNodeStatus('TELEMETRY', {
-      status: 'IDLE',
-      detail: 'PIPE // STANDBY'
+      status: labels.TELEMETRY.defaultStatus,
+      detail: labels.TELEMETRY.defaultDetail
     });
   }
 
   private setMoodState(mood: CoreMood, focus: string): void {
     this.activeMood = mood;
     this.activeFocusTopic = focus || 'DIRECTIVE';
-    kineticText.morphLabel(this.moodPill, mood);
+    kineticText.morphLabel(this.moodPill, resolveMoodLabel(mood, this.theme));
     this.moodPill.setAttribute('data-mood', mood);
     this.core3D.setMood(mood);
     this.applyUnifiedSystemPalette();
@@ -2548,7 +2908,7 @@ class AegisApp {
   }
 
   private async spawnNewSession(title?: string): Promise<void> {
-    if (this.demoActive) {
+    if (this.demoActive || this.sandboxInteractiveActive) {
       this.stopDemo({ returnDirector: true });
     }
     kineticText.abortAllStreams();
@@ -2565,7 +2925,7 @@ class AegisApp {
   }
 
   private async purgeActiveSession(): Promise<void> {
-    if (this.demoActive) {
+    if (this.demoActive || this.sandboxInteractiveActive) {
       this.stopDemo({ returnDirector: true });
     }
     kineticText.abortAllStreams();
@@ -2618,7 +2978,9 @@ class AegisApp {
     if (hadError || isStaleVoiceText) {
       this.cmdStatusLeft.textContent = this.demoActive
         ? `DEMO // ${DEMO_DIRECTIVE}`
-        : DEFAULT_CMD_STATUS_HINT;
+        : this.sandboxInteractiveActive
+          ? 'SANDBOX // ZERO-KEY INTERACTIVE (ISOLATED)'
+          : this.getDefaultStatusHint();
     }
   }
 
@@ -2631,7 +2993,10 @@ class AegisApp {
 
     const rawText = this.commandInput.value.trim();
     const hasPayload = Boolean(rawText || this.stagedMedia.length > 0);
-    if (hasPayload && (this.demoActive || this.presentationActive)) {
+    if (
+      hasPayload &&
+      (this.demoActive || this.sandboxInteractiveActive || this.presentationActive)
+    ) {
       this.stopDemo({ returnDirector: true });
     }
 
@@ -2645,11 +3010,29 @@ class AegisApp {
 
     if (!rawText && this.stagedMedia.length === 0) return;
 
-    const apiKey = this.getStoredApiKey();
-    if (!apiKey) {
+    if (this.providerMode === 'SANDBOX') {
+      const promptText = rawText || `Analyze ${this.stagedMedia.length} staged optical frame(s).`;
+      this.commandInput.value = '';
+      this.resizeCommandInput();
+      this.clearStagedMedia(true);
+      this.runInteractiveSandboxTurn(promptText);
+      return;
+    }
+
+    const activeKey =
+      this.providerMode === 'GEMINI' ? this.getStoredApiKey() : this.getStoredLocalApiKey();
+    if (this.providerMode === 'GEMINI' && !activeKey) {
+      this.pendingFallbackPrompt = rawText;
       audioEngine.playFault();
       this.setState('VAULT_LOCKED');
-      this.openVaultModal();
+      this.openVaultModal('GEMINI');
+      return;
+    }
+
+    if (this.providerMode === 'LOCAL_OPENAI' && !isValidHttpEndpointUrl(this.localBaseUrl)) {
+      this.pendingFallbackPrompt = rawText;
+      audioEngine.playFault();
+      this.openVaultModal('LOCAL_OPENAI');
       return;
     }
 
@@ -2672,9 +3055,11 @@ class AegisApp {
     const requestId = `req_${Date.now()}`;
     const turnGen = ++this.turnGenId;
     this.clearDemoTimers();
+    this.clearSandboxTimers();
     this.readout.exitDemoSandbox({ keepArtifacts: false });
     kineticText.abortAllStreams();
     this.demoActive = false;
+    this.sandboxInteractiveActive = false;
     this.presentationActive = true;
     this.speechGateOpen = false;
     this.gatedTtsBuffer = '';
@@ -2693,6 +3078,8 @@ class AegisApp {
 
     // Fix UPLINK false-positive ERR: status=-1 represents active PENDING handshake
     this.liveHttpStatus = -1;
+    this.liveModelVersion =
+      this.providerMode === 'LOCAL_OPENAI' ? this.localModel : 'gemini-3.1-flash-lite';
     this.livePromptTokens = 0;
     this.liveThoughtsTokens = 0;
     this.liveOutputTokens = 0;
@@ -2706,9 +3093,11 @@ class AegisApp {
     const kernel = this.wings.getKernelValues();
     const persona = PERSONA_PRESETS.find((p) => p.id === kernel.personaId);
     const protoLabel =
-      kernel.thinkingMode === 'LEVEL'
-        ? `LVL:${kernel.thinkingLevel}`
-        : `BDG:${kernel.thinkingBudget}`;
+      this.providerMode === 'LOCAL_OPENAI'
+        ? `LOCAL:${this.localModel}`
+        : kernel.thinkingMode === 'LEVEL'
+          ? `LVL:${kernel.thinkingLevel}`
+          : `BDG:${kernel.thinkingBudget}`;
     const promptBytes = new TextEncoder().encode(rawText).length;
 
     // Instant T=0 UPLINK_INIT handshake: ignite ambient protocol rail, Core stance & 0.0s counter (<16ms)
@@ -2717,7 +3106,7 @@ class AegisApp {
       model: this.liveModelVersion,
       protoLabel,
       temperature: kernel.temperature,
-      toolCount: 5,
+      toolCount: this.providerMode === 'LOCAL_OPENAI' ? 0 : 5,
       contextTurns: this.activeTurns.length,
       promptBytes,
       mediaCount: stagedSnapshot.length
@@ -2736,8 +3125,11 @@ class AegisApp {
       instant: true
     });
     this.visorFx.setNodeStatus('AGENT_OPS', {
-      status: 'ARMED',
-      detail: 'EVALUATING INTENT',
+      status: this.providerMode === 'LOCAL_OPENAI' ? 'LOCAL' : 'ARMED',
+      detail:
+        this.providerMode === 'LOCAL_OPENAI'
+          ? `${this.localModel} DIRECT`
+          : 'EVALUATING INTENT',
       toolActive: false
     });
     this.visorFx.setNodeStatus('ARTIFACT_BAY', {
@@ -2771,13 +3163,16 @@ class AegisApp {
         type: 'START_STREAM',
         payload: {
           requestId,
-          apiKey,
+          apiKey: activeKey,
           contents,
           systemInstruction: persona?.systemPrompt ?? '',
           temperature: kernel.temperature,
           thinkingMode: kernel.thinkingMode,
           thinkingLevel: kernel.thinkingLevel,
-          thinkingBudget: kernel.thinkingBudget
+          thinkingBudget: kernel.thinkingBudget,
+          providerMode: this.providerMode === 'LOCAL_OPENAI' ? 'LOCAL_OPENAI' : 'GEMINI',
+          localBaseUrl: this.localBaseUrl,
+          localModel: this.localModel
         }
       };
       this.worker.postMessage(msg);
@@ -2814,7 +3209,12 @@ class AegisApp {
       audioEngine.flushStreamingSpeech();
       this.gatedSpeechFlush = false;
     }
-    if (!this.activeRequestId && !this.demoActive && !this.activeAnswerAccum.trim()) {
+    if (
+      !this.activeRequestId &&
+      !this.demoActive &&
+      !this.sandboxInteractiveActive &&
+      !this.activeAnswerAccum.trim()
+    ) {
       this.presentationActive = false;
       this.setState('STANDBY');
       this.director.returnToIdle();
@@ -3213,7 +3613,7 @@ class AegisApp {
         this.setState('FAULT_RECOVERY');
 
         if (msg.isAuthError) {
-          this.openVaultModal();
+          this.openVaultModal(this.providerMode === 'LOCAL_OPENAI' ? 'LOCAL_OPENAI' : 'GEMINI');
         } else {
           window.setTimeout(() => {
             if (this.state === 'FAULT_RECOVERY') this.setState('STANDBY');
@@ -3297,13 +3697,10 @@ class AegisApp {
           const val = String(args.value || '').toLowerCase();
 
           if (action === 'set_theme') {
-            const target: ThemeId =
-              val.includes('stark') || val.includes('titan')
-                ? 'STARK_TITANIUM'
-                : val.includes('black') || val.includes('phos') || val.includes('green')
-                  ? 'PHOSPHOR_BLACKOPS'
-                  : 'OBSIDIAN_ARC';
-            this.switchTheme(target, window.innerWidth / 2, window.innerHeight / 2);
+            this.switchTheme(parseThemeAlias(val), window.innerWidth / 2, window.innerHeight / 2);
+          } else if (action === 'set_focus_mode') {
+            const enable = !(val === 'off' || val === 'false' || val === '0');
+            this.applyFocusMode(enable);
           } else if (action === 'set_gfx') {
             this.applyGfxMode(val === 'eco' ? 'ECO' : 'OVERDRIVE');
           } else if (action === 'set_vocal') {
@@ -3330,6 +3727,8 @@ class AegisApp {
             action,
             value: args.value ?? null,
             activeTheme: this.theme,
+            focusMode: this.focusMode,
+            providerMode: this.getEffectiveProviderMode(),
             gfxMode: this.gfxMode,
             vocalEnabled: audioEngine.isVocalOutEnabled(),
             sfxMuted: audioEngine.isMuted()
@@ -3539,9 +3938,63 @@ class AegisApp {
         await this.spawnNewSession(arg || undefined);
         break;
       case '/core':
-      case '/focus':
         this.readout.showStandbyCore();
         break;
+      case '/focus': {
+        const key = arg.toLowerCase();
+        const nextFocus =
+          key === 'on' || key === '1' || key === 'true'
+            ? true
+            : key === 'off' || key === '0' || key === 'false'
+              ? false
+              : !this.focusMode;
+        this.applyFocusMode(nextFocus);
+        break;
+      }
+      case '/sandbox':
+        this.activateSandboxMode(false);
+        this.readout.appendSystemCard(
+          'ZERO-KEY SANDBOX ACTIVE',
+          '<div>Interactive Sandbox enabled (strictly isolated from live IndexedDB Vault). Send any prompt or run <code>/demo</code>.</div>'
+        );
+        break;
+      case '/provider': {
+        const key = arg.toLowerCase();
+        if (key.includes('ollama') || key.includes('local') || key.includes('openai')) {
+          this.providerMode = 'LOCAL_OPENAI';
+          this.liveModelVersion = this.localModel;
+          this.saveProviderPrefs();
+          this.syncVaultStatus();
+          this.syncThemeAndLocaleChrome();
+          this.setState('STANDBY');
+          this.logRuntimeEvent('MODE', `PROVIDER -> LOCAL_OPENAI (${this.localModel})`);
+          this.readout.appendSystemCard(
+            'LOCAL AI PROVIDER ACTIVE',
+            `<div>Model: <code>${this.localModel}</code>. Open <code>/key</code> to change endpoint URL or model tag.</div>`
+          );
+        } else if (key.includes('sand') || key.includes('demo') || key.includes('free')) {
+          this.activateSandboxMode(false);
+          this.readout.appendSystemCard(
+            'ZERO-KEY SANDBOX ACTIVE',
+            '<div>Switched to isolated Zero-Key Sandbox mode.</div>'
+          );
+        } else if (key.includes('gem') || key.includes('cloud')) {
+          this.providerMode = 'GEMINI';
+          this.liveModelVersion = 'gemini-3.1-flash-lite';
+          this.saveProviderPrefs();
+          this.syncVaultStatus();
+          this.syncThemeAndLocaleChrome();
+          if (!this.getStoredApiKey()) {
+            this.setState('VAULT_LOCKED');
+            this.openVaultModal('GEMINI');
+          } else {
+            this.setState('STANDBY');
+          }
+        } else {
+          this.openVaultModal();
+        }
+        break;
+      }
       case '/ping':
         this.triggerTacticalSonar(true);
         break;
@@ -3555,13 +4008,7 @@ class AegisApp {
         break;
       }
       case '/theme': {
-        const key = arg.toLowerCase();
-        const target: ThemeId =
-          key.includes('stark') || key.includes('tit')
-            ? 'STARK_TITANIUM'
-            : key.includes('black') || key.includes('phos')
-              ? 'PHOSPHOR_BLACKOPS'
-              : 'OBSIDIAN_ARC';
+        const target = parseThemeAlias(arg);
         this.switchTheme(target, window.innerWidth / 2, 24);
         break;
       }
@@ -3599,6 +4046,202 @@ class AegisApp {
         this.readout.appendFaultBanner('CMD_UNKNOWN', `Unknown command "${cmd}". Type /help.`);
         break;
     }
+  }
+
+  private sleepSandbox(ms: number, runId: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      if (!this.sandboxInteractiveActive || runId !== this.sandboxRunId) {
+        resolve(false);
+        return;
+      }
+      const id = window.setTimeout(() => {
+        this.sandboxTimers = this.sandboxTimers.filter((t) => t !== id);
+        resolve(this.sandboxInteractiveActive && runId === this.sandboxRunId);
+      }, Math.max(0, ms));
+      this.sandboxTimers.push(id);
+    });
+  }
+
+  private runInteractiveSandboxTurn(rawText: string): void {
+    this.stopDemo({ returnDirector: false });
+    this.readout.closePod();
+    this.wings.clearWiretap();
+    this.clearStickyCommandStatusError();
+    this.resetTurnAndSatelliteFaults();
+    this.readout.enterDemoSandbox('SANDBOX // ZERO-KEY INTERACTIVE (TRANSIENT)');
+
+    const runId = ++this.sandboxRunId;
+    const turnGen = ++this.turnGenId;
+    this.sandboxInteractiveActive = true;
+    this.presentationActive = true;
+    this.phaseLockPlayed = false;
+    this.openedCognitionForTurn = false;
+    this.cognitionStreamPreviewSet = false;
+    this.speechGateOpen = false;
+    this.gatedTtsBuffer = '';
+    this.gatedSpeechFlush = false;
+    this.activeThoughtAccum = '';
+    this.activeAnswerAccum = '';
+    this.liveSigBytes = 0;
+    this.liveSigPreview = '';
+    this.liveHttpStatus = 200;
+    this.liveModelVersion = 'aegis-sandbox-v4.9';
+    this.liveTtfbMs = 24;
+    this.liveLastDeltaMs = 12;
+    this.livePromptTokens = Math.max(8, Math.ceil(rawText.length / 4));
+    this.liveThoughtsTokens = 0;
+    this.liveOutputTokens = 0;
+    this.currentTokPerSec = 0;
+
+    this.logRuntimeEvent('MODE', 'ZERO_KEY_SANDBOX_TURN');
+    audioEngine.unlock();
+    audioEngine.prepareVocalTurn(rawText);
+
+    this.corePulse.resetForNewTurn();
+    this.director.resetForNewTurn();
+    this.wings.resetTickerForStream();
+    const sandboxLiveTurn = this.readout.beginLiveTurn(1, rawText, turnGen, true);
+    this.readout.igniteUplinkProtocolRail({
+      turnGenId: turnGen,
+      model: 'aegis-sandbox-v4.9',
+      protoLabel: 'SANDBOX:ZERO_KEY',
+      temperature: 0.7,
+      toolCount: 0,
+      contextTurns: 0,
+      promptBytes: new TextEncoder().encode(rawText).length,
+      mediaCount: 0
+    });
+    this.cmdStatusLeft.textContent = `SANDBOX // ${rawText.slice(0, 72)}`;
+
+    const reply = buildInteractiveSandboxReply(rawText, this.theme);
+    this.setMoodState(reply.mood, reply.focusTopic);
+    this.setState('COGNITION_STREAM');
+    this.visorFx.setNodeStatus('MEMORY', {
+      status: this.theme === 'CLASSROOM' ? 'Latihan' : 'SANDBOX',
+      detail: this.theme === 'CLASSROOM' ? 'Terisolasi (aman)' : 'ISOLATED (NO DB)'
+    });
+
+    const txFrame = {
+      provider: 'SANDBOX',
+      isolatedFromVault: true,
+      theme: this.theme,
+      promptChars: rawText.length
+    };
+    const txPkt: WiretapPacket = {
+      id: 1,
+      dir: 'TX',
+      kind: 'REQ',
+      summary: 'SANDBOX_TURN (ZERO_KEY)',
+      rawLine: JSON.stringify(txFrame),
+      rawJson: JSON.stringify(txFrame, null, 2),
+      bytes: JSON.stringify(txFrame).length,
+      deltaMs: 0,
+      ts: Date.now()
+    };
+    this.wings.pushWiretapPacket(txPkt);
+    this.readout.pushPodWiretapPreview(txPkt);
+
+    void (async () => {
+      const isAlive = () =>
+        this.sandboxInteractiveActive && runId === this.sandboxRunId && turnGen === this.turnGenId;
+
+      this.director.enqueueSatellite(
+        'COGNITION',
+        reply.thoughtText.slice(0, 48),
+        undefined,
+        undefined,
+        'prose'
+      );
+      const cogSteps = buildDemoChunks(reply.thoughtText, { targetTotalMs: 780 });
+      for (let i = 0; i < cogSteps.length; i++) {
+        if (!isAlive()) return;
+        const chunk = cogSteps[i].chunk;
+        this.activeThoughtAccum += chunk;
+        this.readout.updateLiveThought(this.activeThoughtAccum, chunk);
+        this.director.touchActiveSatellite('COGNITION');
+        const tokNow = Math.max(1, Math.ceil(this.activeThoughtAccum.length / 4));
+        this.syncThoughtTokensAllSurfaces(tokNow, 'SANDBOX', `${tokNow} TOK · SANDBOX`, false);
+        if (!(await this.sleepSandbox(cogSteps[i].delayMs, runId))) return;
+      }
+
+      const finalThoughtTok = Math.max(1, Math.ceil(this.activeThoughtAccum.length / 4));
+      this.readout.finalizeCognition(this.activeThoughtAccum, false);
+      this.syncThoughtTokensAllSurfaces(finalThoughtTok, 'LOCKED', `${finalThoughtTok} TOK · ISOLATED`, true);
+
+      if (reply.artifact) {
+        const artifact: OrbitalArtifact = {
+          ...reply.artifact,
+          renderedHtml: renderArtifactSafe(
+            reply.artifact.kind,
+            reply.artifact.language,
+            reply.artifact.content
+          ),
+          createdAt: Date.now()
+        };
+        this.readout.stageArtifact(artifact, { select: true });
+        this.visorFx.spawnOrbitalPulse('CORE', 'ARTIFACT_BAY', 'compile');
+        this.core3D.launchSignalPulse('CORE', 'ARTIFACT_BAY', 'compile');
+        this.director.enqueueSatellite(
+          'ARTIFACT_BAY',
+          `SANDBOX_ARTIFACT // ${artifact.title} (${artifact.lines}L)`,
+          undefined,
+          undefined,
+          'telemetry'
+        );
+      }
+
+      this.liveOutputTokens = Math.max(1, Math.ceil(reply.answerText.length / 4));
+      const rxFrame = {
+        provider: 'SANDBOX',
+        isolatedFromVault: true,
+        mood: reply.mood,
+        focus: reply.focusTopic,
+        usage: {
+          prompt_tokens: this.livePromptTokens,
+          thoughts_tokens: finalThoughtTok,
+          completion_tokens: this.liveOutputTokens
+        }
+      };
+      const rxPkt: WiretapPacket = {
+        id: 2,
+        dir: 'RX',
+        kind: 'SYNTH',
+        summary: 'SANDBOX_SYNTHESIS_LOCKED',
+        rawLine: JSON.stringify(rxFrame),
+        rawJson: JSON.stringify(rxFrame, null, 2),
+        bytes: JSON.stringify(rxFrame).length,
+        deltaMs: 12,
+        ts: Date.now()
+      };
+      this.wings.pushWiretapPacket(rxPkt);
+      this.readout.pushPodWiretapPreview(rxPkt);
+      this.readout.markAmbientRailStreamComplete();
+
+      const renderedAnswerHtml = renderArtifactSafe('DOCUMENT', 'markdown', reply.answerText);
+      sandboxLiveTurn.feedAnswerDelta(reply.answerText, true);
+      sandboxLiveTurn.finalize(renderedAnswerHtml, {
+        status: 200,
+        ttfbMs: 24,
+        durationMs: 820,
+        tokPerSec: 64.0,
+        promptTokens: this.livePromptTokens,
+        thoughtsTokens: finalThoughtTok,
+        outputTokens: this.liveOutputTokens,
+        totalTokens: this.livePromptTokens + finalThoughtTok + this.liveOutputTokens,
+        finishReason: 'STOP',
+        protocolUsed: 'SANDBOX:ZERO_KEY',
+        modelVersion: 'aegis-sandbox-v4.9'
+      });
+
+      this.activeAnswerAccum = reply.answerText;
+      this.corePulse.feedStreamText(reply.answerText, true);
+      this.gatedTtsBuffer = reply.answerText;
+      this.gatedSpeechFlush = true;
+      this.director.enqueueCoreSpeak(() => {
+        if (!isAlive()) return;
+        this.openSpeechAndCoreGate();
+      });
+    })();
   }
 
   private startDynamicDemo(): void {

@@ -282,6 +282,52 @@ describe('wiretap and protocol rail payload sanitization', () => {
     expect(queue[0].isPacketStart).toBe(true);
     expect(queue[queue.length - 1].text).toContain('"tokens": 619');
   });
+
+  it('formats OpenAI/Ollama SSE JSON payloads cleanly on the 4-line Protocol Rail with secret redaction', () => {
+    const localTxPayload = JSON.stringify({
+      model: 'qwen2.5:7b',
+      localApiKey: 'sk-local-secret-value',
+      messages: [
+        { role: 'system', content: 'sys' },
+        { role: 'user', content: 'turn 1' },
+        { role: 'assistant', content: 'ans 1' },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'inspect image' },
+            { type: 'image_url', image_url: { url: `data:image/webp;base64,${'C'.repeat(4096)}` } }
+          ]
+        }
+      ],
+      stream: true
+    });
+
+    const txLines = formatAmbientRailPacketLines(
+      { dir: 'TX', kind: 'REQ', summary: 'POST LOCAL llama3.2', rawJson: localTxPayload },
+      0
+    );
+    const txJoined = txLines.map((l) => l.text).join('\n');
+    expect(txJoined).toContain('"archivedTurns": 2');
+    expect(txJoined).toContain('[IMAGE_BLOB:');
+    expect(txJoined).toContain('"localApiKey": "[REDACTED]"');
+    expect(txJoined).not.toContain('sk-local-secret-value');
+
+    const localRxChunk = JSON.stringify({
+      model: 'deepseek-r1:8b',
+      choices: [{ delta: { content: 'Local reply' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 24, completion_tokens: 12, total_tokens: 36 }
+    });
+    const rxLines = formatAmbientRailPacketLines(
+      { dir: 'RX', kind: 'SYNTH', summary: 'LOCAL // SYNTH', rawJson: localRxChunk },
+      40
+    );
+    const rxJoined = rxLines.map((l) => l.text).join('\n');
+    expect(rxJoined).toContain('"choices":');
+    expect(rxJoined).toContain('"total_tokens": 36');
+    for (const line of rxLines) {
+      expect(line.text.length).toBeLessThanOrEqual(MAX_RAIL_COLS);
+    }
+  });
 });
 
 describe('spatial framing math clamp and damping helpers', () => {

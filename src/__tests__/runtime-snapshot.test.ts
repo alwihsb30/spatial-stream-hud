@@ -136,7 +136,9 @@ describe('sanitized runtime snapshot schema and secret redaction', () => {
     const liveSnap = buildSanitizedRuntimeSnapshot(makeBaseSnapshotInput());
     expect(liveSnap.schemaVersion).toBe('aegis-runtime-snapshot/v1');
     expect(liveSnap.environment.mode).toBe('LIVE');
+    expect(liveSnap.environment.providerMode).toBe('GEMINI');
     expect(liveSnap.environment.vaultConfigured).toBe(true);
+    expect(liveSnap.system.focusMode).toBe(false);
     expect(liveSnap.environment.viewport).toEqual({
       width: 1920,
       height: 1080,
@@ -230,8 +232,23 @@ describe('sanitized runtime snapshot schema and secret redaction', () => {
       makeBaseSnapshotInput({ demoActive: true, demoSandboxActive: true })
     );
     expect(demoSnap.environment.mode).toBe('DEMO_SANDBOX');
+    expect(demoSnap.environment.providerMode).toBe('SANDBOX');
     expect(demoSnap.environment.demoActive).toBe(true);
     expect(demoSnap.environment.demoSandboxActive).toBe(true);
+
+    const localFocusSnap = buildSanitizedRuntimeSnapshot(
+      makeBaseSnapshotInput({
+        providerMode: 'LOCAL_OPENAI',
+        system: {
+          ...makeBaseSnapshotInput().system,
+          theme: 'DOOMSDAY',
+          focusMode: true
+        }
+      })
+    );
+    expect(localFocusSnap.environment.providerMode).toBe('LOCAL_OPENAI');
+    expect(localFocusSnap.system.theme).toBe('DOOMSDAY');
+    expect(localFocusSnap.system.focusMode).toBe(true);
   });
 
   it('redacts API keys, auth headers, bearer tokens, and secret query strings at any depth', () => {
@@ -286,13 +303,17 @@ describe('sanitized runtime snapshot schema and secret redaction', () => {
 
   it('sanitizes standalone diagnostic strings containing inline credentials', () => {
     const raw =
-      'ERR x-goog-api-key: AIzaSy0987654321abcdefghij | Basic dXNlcjpwYXNzMTIzNA== | ya29.abc123.def456';
+      'ERR x-goog-api-key: AIzaSy0987654321abcdefghij | Basic dXNlcjpwYXNzMTIzNA== | ya29.abc123.def456 | http://alice:supersecret@localhost:11434/v1';
     const out = sanitizeDiagnosticString(raw);
     expect(out).not.toContain('AIzaSy');
     expect(out).not.toContain('dXNlcjpwYXNz');
     expect(out).not.toContain('ya29.abc123');
+    expect(out).not.toContain('supersecret');
+    expect(out).toContain('http://[REDACTED]@localhost:11434/v1');
     expect(out).toContain('Basic [REDACTED]');
     expect(out).toContain('[REDACTED_TOKEN]');
+    expect(isSensitiveFieldKey('localApiKey')).toBe(true);
+    expect(isSensitiveFieldKey('customKey')).toBe(true);
   });
 
   it('enforces bounded ring buffer size and redacts secrets in logged events', () => {

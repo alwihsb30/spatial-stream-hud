@@ -3,6 +3,7 @@ import type {
   GfxMode,
   OrbitalNodeId,
   PodZone,
+  ProviderMode,
   SystemState,
   ThemeId,
   ThinkingLevel,
@@ -40,6 +41,7 @@ export interface AegisRuntimeSnapshotInput {
   demoSandboxActive: boolean;
   presentationActive: boolean;
   vaultConfigured: boolean;
+  providerMode?: ProviderMode;
   viewport: {
     width: number;
     height: number;
@@ -49,6 +51,7 @@ export interface AegisRuntimeSnapshotInput {
   system: {
     state: SystemState;
     theme: ThemeId;
+    focusMode?: boolean;
     gfxMode: GfxMode;
     mood: CoreMood;
     focusTopic: string;
@@ -151,6 +154,7 @@ export interface AegisRuntimeSnapshot {
   uptimeMs: number;
   environment: {
     mode: 'DEMO_SANDBOX' | 'LIVE';
+    providerMode: ProviderMode;
     demoActive: boolean;
     demoSandboxActive: boolean;
     presentationActive: boolean;
@@ -162,7 +166,16 @@ export interface AegisRuntimeSnapshot {
       documentHidden: boolean;
     };
   };
-  system: AegisRuntimeSnapshotInput['system'];
+  system: {
+    state: SystemState;
+    theme: ThemeId;
+    focusMode: boolean;
+    gfxMode: GfxMode;
+    mood: CoreMood;
+    focusTopic: string;
+    audio: AegisRuntimeSnapshotInput['system']['audio'];
+    kernel: AegisRuntimeSnapshotInput['system']['kernel'];
+  };
   camera: AegisRuntimeSnapshotInput['camera'];
   pod: AegisRuntimeSnapshotInput['pod'];
   protocolRail: {
@@ -221,7 +234,7 @@ const SAFE_TOKEN_METRIC_KEYS = new Set([
 ]);
 
 const SENSITIVE_KEY_PATTERN =
-  /(api[-_]?key|x-goog-api-key|auth(?:orization|[-_]?header|[-_]?token)?|bearer|secret|password|credential|cookie|private[-_]?key|(?:^|[-_])token$|(?:access|refresh|id|session|user|api|client)[-_]?tokens?$)/i;
+  /(api[-_]?key|x-goog-api-key|(?:local|custom|provider)[-_]?key|auth(?:orization|[-_]?header|[-_]?token)?|bearer|secret|password|credential|cookie|private[-_]?key|(?:^|[-_])token$|(?:access|refresh|id|session|user|api|client)[-_]?tokens?$)/i;
 
 export function isSensitiveFieldKey(key: string): boolean {
   const normalized = key.trim().toLowerCase();
@@ -231,6 +244,7 @@ export function isSensitiveFieldKey(key: string): boolean {
 
 export function sanitizeDiagnosticString(input: string): string {
   return input
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^@\s/]+@/gi, '$1[REDACTED]@')
     .replace(
       /([?&](?:api[_-]?key|key|access[_-]?token|auth[_-]?token|token|secret|password|signature)=)[^&\s#"']+/gi,
       '$1[REDACTED]'
@@ -300,12 +314,14 @@ export function buildSanitizedRuntimeSnapshot(
   input: AegisRuntimeSnapshotInput
 ): AegisRuntimeSnapshot {
   const isDemo = Boolean(input.demoActive || input.demoSandboxActive);
+  const providerMode: ProviderMode = input.providerMode ?? (isDemo ? 'SANDBOX' : 'GEMINI');
   const rawSnapshot: AegisRuntimeSnapshot = {
     schemaVersion: 'aegis-runtime-snapshot/v1',
     capturedAt: input.capturedAtIso,
     uptimeMs: Math.max(0, Math.round(Number.isFinite(input.uptimeMs) ? input.uptimeMs : 0)),
     environment: {
       mode: isDemo ? 'DEMO_SANDBOX' : 'LIVE',
+      providerMode,
       demoActive: Boolean(input.demoActive),
       demoSandboxActive: Boolean(input.demoSandboxActive),
       presentationActive: Boolean(input.presentationActive),
@@ -320,6 +336,7 @@ export function buildSanitizedRuntimeSnapshot(
     system: {
       state: input.system.state,
       theme: input.system.theme,
+      focusMode: Boolean(input.system.focusMode),
       gfxMode: input.system.gfxMode,
       mood: input.system.mood,
       focusTopic: input.system.focusTopic,

@@ -36,7 +36,11 @@ export function sanitizePayloadForWiretap(body: unknown): string {
   try {
     const clone = JSON.parse(
       JSON.stringify(body, (key, value) => {
-        if (key === 'data' && typeof value === 'string' && value.length > 100) {
+        if (
+          (key === 'data' || (key === 'url' && typeof value === 'string' && /^data:image\//i.test(value))) &&
+          typeof value === 'string' &&
+          value.length > 100
+        ) {
           return `[IMAGE_BLOB: ${Math.max(1, Math.round((value.length * 0.75) / 1024))}KB]`;
         }
         return value;
@@ -54,7 +58,11 @@ export function buildCompactRawLine(rawObjOrStr: unknown): string {
       return rawObjOrStr.replace(/\s+/g, ' ').slice(0, 180);
     }
     const compact = JSON.stringify(rawObjOrStr, (key, value) => {
-      if (key === 'data' && typeof value === 'string' && value.length > 100) {
+      if (
+        (key === 'data' || (key === 'url' && typeof value === 'string' && /^data:image\//i.test(value))) &&
+        typeof value === 'string' &&
+        value.length > 100
+      ) {
         return `[IMAGE_BLOB:${Math.max(1, Math.round((value.length * 0.75) / 1024))}KB]`;
       }
       return value;
@@ -153,7 +161,10 @@ export function sanitizeWireValueForRail(
   if (key && isSensitiveFieldKey(key)) return '[REDACTED]';
 
   if (typeof value === 'string') {
-    if (key === 'data' && value.length > 100) {
+    if (
+      (key === 'data' || (key === 'url' && /^data:image\//i.test(value))) &&
+      value.length > 100
+    ) {
       return `[IMAGE_BLOB:${Math.max(1, Math.round((value.length * 0.75) / 1024))}KB]`;
     }
     if (key === 'thoughtSignature' && value.length > 40) {
@@ -186,6 +197,12 @@ export function sanitizeWireValueForRail(
       );
     }
     if (opts.dir === 'TX' && depth === 1 && key === 'contents' && value.length > 3) {
+      return [
+        { archivedTurns: value.length - 2 },
+        ...value.slice(-2).map((item) => sanitizeWireValueForRail(item, opts, '', depth + 1))
+      ];
+    }
+    if (opts.dir === 'TX' && depth === 1 && key === 'messages' && value.length > 3) {
       return [
         { archivedTurns: value.length - 2 },
         ...value.slice(-2).map((item) => sanitizeWireValueForRail(item, opts, '', depth + 1))
@@ -345,7 +362,8 @@ function hasMilestoneStructure(parsed: unknown): boolean {
     'protocolFrame' in obj ||
     'stateFrame' in obj ||
     'error' in obj ||
-    'finishReason' in obj
+    'finishReason' in obj ||
+    'usage' in obj
   ) {
     return true;
   }
@@ -362,6 +380,13 @@ function hasMilestoneStructure(parsed: unknown): boolean {
         }
       }
     }
+  }
+  const choices = obj.choices;
+  if (Array.isArray(choices) && choices.length > 0 && choices[0] && typeof choices[0] === 'object') {
+    const firstChoice = choices[0] as Record<string, unknown>;
+    if (typeof firstChoice.finish_reason === 'string' && firstChoice.finish_reason) return true;
+    const delta = firstChoice.delta as Record<string, unknown> | undefined;
+    if (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) return true;
   }
   return false;
 }
@@ -414,6 +439,11 @@ export function formatAmbientRailJsonLines(
         targetPayload = {
           candidates: obj.candidates,
           ...(obj.usageMetadata ? { usageMetadata: obj.usageMetadata } : {})
+        };
+      } else if ('choices' in obj) {
+        targetPayload = {
+          choices: obj.choices,
+          ...(obj.usage ? { usage: obj.usage } : {})
         };
       }
     }
