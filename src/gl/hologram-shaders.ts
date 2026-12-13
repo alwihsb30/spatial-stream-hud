@@ -122,8 +122,9 @@ void main() {
   float layer = mix(aLayerPair.x, aLayerPair.y, easeT);
 
   // Bell curve peaking at mid-transition (easeT = 0.5) drives divergence-free 3D Curl Noise shatter
-  float morphBell = sin(easeT * 3.14159265);
-  float bellSharp = pow(morphBell, 1.15);
+  // Clamp float32 sin(pi) < 0 and guard pow(0, y) so settled vertices never produce NaN
+  float morphBell = max(0.0, sin(easeT * 3.14159265));
+  float bellSharp = morphBell > 1e-5 ? pow(morphBell, 1.15) : 0.0;
 
   if (bellSharp > 0.002) {
     vec3 noiseCoord = pos * 1.12 + vec3(uTime * 0.62, -uTime * 0.46, aSeed.x * 6.2831853);
@@ -177,9 +178,9 @@ void main() {
   gl_Position = projectionMatrix * mvPosition;
 
   float viewZ = -mvPosition.z;
-  float sizeBase = mix(3.0, 6.2, aSeed.y);
+  float sizeBase = mix(5.2, 9.6, aSeed.y);
   float morphSizeBoost = 1.0 + bellSharp * 0.42 + uVocalPulse * 0.14 + uStateBOverdrive * 0.16;
-  gl_PointSize = clamp((sizeBase * morphSizeBoost * uPixelRatio) / max(viewZ, 1.05), 1.25, 6.6);
+  gl_PointSize = clamp((sizeBase * morphSizeBoost * uPixelRatio) / max(viewZ, 1.05), 1.75, 7.2);
 
   vLayer = layer;
   vMorphBell = bellSharp;
@@ -214,9 +215,10 @@ void main() {
   float dist = length(uv);
   if (dist > 0.5) discard;
 
-  // Crisp luminous holographic dust falloff (zero blurry bokeh blobs)
-  float core = pow(smoothstep(0.5, 0.0, dist), 2.05);
-  float hotCenter = smoothstep(0.22, 0.0, dist);
+  // Crisp luminous holographic dust falloff (monotonic smoothstep + guarded pow for GLSL ES portability)
+  float edgeMask = 1.0 - smoothstep(0.0, 0.5, dist);
+  float core = edgeMask > 1e-5 ? pow(edgeMask, 2.05) : 0.0;
+  float hotCenter = 1.0 - smoothstep(0.0, 0.22, dist);
 
   // Theme-faithful layered gradient: primary -> cognition -> secondary accent
   vec3 col = mix(uColorPrimary, uColorCognition, clamp(vLayer * 0.78, 0.0, 1.0));

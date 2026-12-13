@@ -5550,8 +5550,12 @@ class AegisApp {
   }
 
   private async applyMorphHologramCommand(
-    command: ValidatedMorphCommand
+    command: ValidatedMorphCommand,
+    opts?: { shouldApply?: () => boolean }
   ): Promise<Record<string, unknown>> {
+    if (opts?.shouldApply && !opts.shouldApply()) {
+      return { superseded: true, mode: command.mode, label: command.label };
+    }
     if (command.mode === 'reset') {
       this.hologramOpSeq++;
       const wasActive = this.core3D.resetHologram();
@@ -5574,7 +5578,7 @@ class AegisApp {
     const opSeq = ++this.hologramOpSeq;
     const poolCount = this.core3D.getHologramPoolCount();
     const cloud = await generateHologramPointCloud(command, poolCount, this.parametricWorker);
-    if (opSeq !== this.hologramOpSeq) {
+    if (opSeq !== this.hologramOpSeq || (opts?.shouldApply && !opts.shouldApply())) {
       return { superseded: true, mode: cloud.mode, label: cloud.label };
     }
 
@@ -5940,6 +5944,15 @@ class AegisApp {
         break;
       case '/core':
         this.readout.showStandbyCore();
+        this.hologramOpSeq++;
+        if (this.core3D.resetHologram()) {
+          this.logRuntimeEvent('MODE', 'HOLOGRAM_RESET -> SOVEREIGN_CORE');
+          this.visorFx.setNodeStatus('AGENT_OPS', {
+            status: 'CORE',
+            detail: 'SOVEREIGN CORE'
+          });
+          this.showSnapshotStatusHint('HOLOGRAM // DISSOLVED BACK TO SOVEREIGN CORE');
+        }
         break;
       case '/morph': {
         if (!arg) {
@@ -6247,7 +6260,7 @@ class AegisApp {
       this.readout.finalizeCognition(this.activeThoughtAccum, false);
       this.syncThoughtTokensAllSurfaces(finalThoughtTok, 'LOCKED', `${finalThoughtTok} TOK · ISOLATED`, true);
 
-      if (reply.hologramRequest) {
+      if (reply.hologramRequest && isAlive()) {
         const holoCallId = `sbx_holo_${Date.now()}`;
         const holoT0 = performance.now();
         this.readout.startAgentStep({
@@ -6265,7 +6278,9 @@ class AegisApp {
           const validated = validateMorphHologramArgs(
             reply.hologramRequest as unknown as Record<string, unknown>
           );
-          const holoResult = await this.applyMorphHologramCommand(validated);
+          const holoResult = await this.applyMorphHologramCommand(validated, {
+            shouldApply: isAlive
+          });
           if (!isAlive()) return;
           this.readout.finishAgentStep(
             holoCallId,
