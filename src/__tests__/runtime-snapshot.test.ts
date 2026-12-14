@@ -347,6 +347,100 @@ describe('sanitized runtime snapshot schema and secret redaction', () => {
     const perfJson = JSON.stringify(perfSnap);
     expect(perfJson).not.toContain('landmarks');
     expect(perfJson).not.toContain('primaryCursor');
+
+    const nativeWsSnap = buildSanitizedRuntimeSnapshot(
+      makeBaseSnapshotInput({
+        handControl: {
+          enabled: true,
+          status: 'TRACKING',
+          fpsCap: 30,
+          resolution: 'NATIVE_2H',
+          activeGesture: 'SPREAD',
+          viewLocked: false,
+          dwellProgress: 0,
+          fallbackReason: null,
+          numHands: 2,
+          activeDelegate: null,
+          transport: 'NATIVE_WS',
+          wsConnected: true,
+          wsRttMs: 1.46,
+          ...({
+            spatialHands: [{ id: 'R', palm: [0.1, 0.2, 0.3], quat: [0, 0, 0, 1], pose: 'PINCH' }],
+            palmPos: [0.1, 0.2, 0.3],
+            palmNormal: [0, 0, 1],
+            quat: [0, 0, 0, 1],
+            joints: [[0, 0, 0]],
+            wrist: [0, 0, 0],
+            handPose: 'PINCH',
+            pose: 'PINCH',
+            pinchRatio: 0.91,
+            grabRatio: 0.14
+          } as Record<string, unknown>)
+        }
+      })
+    );
+    expect(nativeWsSnap.handControl).toEqual({
+      enabled: true,
+      status: 'TRACKING',
+      fpsCap: 30,
+      resolution: 'NATIVE_2H',
+      activeGesture: 'SPREAD',
+      viewLocked: false,
+      dwellProgress: 0,
+      fallbackReason: null,
+      numHands: 2,
+      activeDelegate: null,
+      transport: 'NATIVE_WS',
+      wsConnected: true,
+      wsRttMs: 1.5
+    });
+    const nativeWsJson = JSON.stringify(nativeWsSnap);
+    expect(nativeWsJson).toContain('"numHands":2');
+    for (const leaked of [
+      'spatialHands',
+      'palmPos',
+      'palmNormal',
+      'quat',
+      'joints',
+      'wrist',
+      'handPose',
+      '"pose"',
+      'pinchRatio',
+      'grabRatio'
+    ]) {
+      expect(nativeWsJson).not.toContain(leaked);
+    }
+
+    const sanitizedRawWire = sanitizeSnapshotData({
+      spatialHands: [{ id: 'L', palm: [0, 0, 0], quat: [0, 0, 0, 1], pose: 'PINCH' }],
+      palmPos: [0.2, 0.3, 0.1],
+      palmNormal: [0, 0, 1],
+      quat: [0, 0, 0, 1],
+      joints: [[0, 1, 2]],
+      wrist: [0, 0, 0],
+      handPose: 'FIST',
+      pose: 'OPEN',
+      pinchRatio: 0.85,
+      grabRatio: 0.3,
+      numHands: 2,
+      transport: 'NATIVE_WS',
+      wsConnected: true,
+      wsRttMs: 1.2
+    });
+    expect(sanitizedRawWire.spatialHands).toBe('[REDACTED]');
+    expect(sanitizedRawWire.palmPos).toBe('[REDACTED]');
+    expect(sanitizedRawWire.palmNormal).toBe('[REDACTED]');
+    expect(sanitizedRawWire.quat).toBe('[REDACTED]');
+    expect(sanitizedRawWire.joints).toBe('[REDACTED]');
+    expect(sanitizedRawWire.wrist).toBe('[REDACTED]');
+    expect(sanitizedRawWire.handPose).toBe('[REDACTED]');
+    expect(sanitizedRawWire.pose).toBe('[REDACTED]');
+    expect(sanitizedRawWire.pinchRatio).toBe('[REDACTED]');
+    expect(sanitizedRawWire.grabRatio).toBe('[REDACTED]');
+    expect(sanitizedRawWire.numHands).toBe(2);
+    expect(sanitizedRawWire.transport).toBe('NATIVE_WS');
+    expect(sanitizedRawWire.wsConnected).toBe(true);
+    expect(sanitizedRawWire.wsRttMs).toBe(1.2);
   });
 
   it('redacts API keys, auth headers, bearer tokens, and secret query strings at any depth', () => {

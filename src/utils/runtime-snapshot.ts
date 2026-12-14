@@ -243,7 +243,7 @@ const SENSITIVE_KEY_PATTERN =
   /(api[-_]?key|x-goog-api-key|(?:local|custom|provider)[-_]?key|auth(?:orization|[-_]?header|[-_]?token)?|bearer|secret|password|credential|cookie|private[-_]?key|(?:^|[-_])token$|(?:access|refresh|id|session|user|api|client)[-_]?tokens?$)/i;
 
 const BIOMETRIC_MEDIA_KEY_PATTERN =
-  /(?:hand[-_]?|world[-_]?)?landmarks?|(?:hand[-_]?)?skeletons?|wireframe[-_]?(?:hands?|points?|coords?)|(?:hand|air|primary|secondary)[-_]?cursor|cursor[-_]?(?:pos|coords?|norm|points?)|(?:hand[-_]?|air[-_]?)?tether[-_]?(?:coords?|points?|anchor|pos|line)?|palm[-_]?(?:anchor|center|coords?|pos|scale)|handedness|camera[-_]?frame|raw[-_]?frame|video[-_]?stream|image[-_]?bitmap|biometric/i;
+  /(?:hand[-_]?|world[-_]?)?landmarks?|(?:hand[-_]?)?skeletons?|wireframe[-_]?(?:hands?|points?|coords?)|(?:hand|air|primary|secondary)[-_]?cursor|cursor[-_]?(?:pos|coords?|norm|points?)|(?:hand[-_]?|air[-_]?)?tether[-_]?(?:coords?|points?|anchor|pos|line)?|spatial[-_]?hands?|raw[-_]?hands?|hand[-_]?poses?|(?:^|[-_])pose$|palm[-_]?(?:anchor|center|coords?|pos|scale|normal|vec|xyz)|(?:^|[-_])quat(?:ernion)?s?$|(?:^|[-_])joints?$|(?:^|[-_])wrist(?:pos)?$|pinch[-_]?(?:pos|ratio|coords?)|grab[-_]?ratio|handedness|camera[-_]?frame|raw[-_]?frame|video[-_]?stream|image[-_]?bitmap|biometric/i;
 
 export function isSensitiveFieldKey(key: string): boolean {
   const normalized = key.trim().toLowerCase();
@@ -502,7 +502,7 @@ export function buildSanitizedRuntimeSnapshot(
             fpsCap: Math.max(
               15,
               Math.min(
-                30,
+                60,
                 Math.round(
                   Number.isFinite(input.handControl.fpsCap) ? input.handControl.fpsCap : 24
                 )
@@ -535,6 +535,26 @@ export function buildSanitizedRuntimeSnapshot(
                     input.handControl.activeDelegate === 'GPU' ||
                     input.handControl.activeDelegate === 'CPU'
                       ? input.handControl.activeDelegate
+                      : null
+                }
+              : {}),
+            ...(input.handControl.transport !== undefined
+              ? {
+                  transport:
+                    input.handControl.transport === 'BROWSER_WASM'
+                      ? ('BROWSER_WASM' as const)
+                      : ('NATIVE_WS' as const)
+                }
+              : {}),
+            ...(input.handControl.wsConnected !== undefined
+              ? { wsConnected: Boolean(input.handControl.wsConnected) }
+              : {}),
+            ...(input.handControl.wsRttMs !== undefined
+              ? {
+                  wsRttMs:
+                    input.handControl.wsRttMs !== null &&
+                    Number.isFinite(input.handControl.wsRttMs)
+                      ? roundTo(Math.max(0, input.handControl.wsRttMs), 1)
                       : null
                 }
               : {}),
