@@ -135,6 +135,43 @@ export interface SpatialFlightTickOptions {
   panSpeedScale?: number;
 }
 
+export interface FovEdgeProximity {
+  proximity: number;
+  dirX: number;
+  dirY: number;
+}
+
+export interface SpatialHandVisualSlotState {
+  id: SpatialHandId;
+  visible: boolean;
+  palm: readonly [number, number, number];
+  quat: readonly [number, number, number, number];
+  pinch: number;
+  grab: number;
+  pose: SpatialHandPose;
+  clutched: boolean;
+  edgeProximity: number;
+  edgeDirX: number;
+  edgeDirY: number;
+  fistDwellProgress: number;
+}
+
+export interface SpatialTetherVisualState {
+  active: boolean;
+  midpoint: readonly [number, number, number];
+  span: number;
+  spanRatio: number;
+}
+
+export interface SpatialFlightVisualState {
+  active: boolean;
+  viewLocked: boolean;
+  maneuver: SpatialFlightManeuver;
+  left: SpatialHandVisualSlotState;
+  right: SpatialHandVisualSlotState;
+  tether: SpatialTetherVisualState;
+}
+
 export interface SpatialFlightTickOutput {
   yawDelta: number;
   pitchDelta: number;
@@ -150,6 +187,7 @@ export interface SpatialFlightTickOutput {
   fistDwellProgress: number;
   fistTtsInterruptTriggered: boolean;
   fistLockTriggered: boolean;
+  visual: SpatialFlightVisualState;
 }
 
 export const DEFAULT_SPATIAL_FLIGHT_CONFIG: Readonly<SpatialFlightConfig> = {
@@ -200,6 +238,8 @@ const DELTA_ZERO_EPS = 1e-6;
 const ORBIT_VEL_ZERO_EPS = 0.002;
 const TWO_HAND_VEL_ZERO_EPS = 0.006;
 const VEL_EMA_TAU_SEC = 0.025;
+const QUAT_SMOOTH_TAU_SEC = 0.018;
+const ANALOG_SMOOTH_TAU_SEC = 0.016;
 const BROWSER_MOUSE_TAKEOVER_PX = 4;
 
 type ClutchMode = 'NONE' | 'ORBIT_1H' | 'FLY_2H' | 'FIST_1H';
@@ -216,6 +256,12 @@ interface SpatialHandSlot {
   interpDurationSec: number;
   filter: OneEuroFilter3D;
   filteredPalm: [number, number, number];
+  rawQuat: [number, number, number, number];
+  smoothQuat: [number, number, number, number];
+  rawPinch: number;
+  smoothPinch: number;
+  rawGrab: number;
+  smoothGrab: number;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -231,6 +277,47 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
 function deadzoneClamp(raw: number, deadzone: number, maxAbs: number): number {
   if (!Number.isFinite(raw) || Math.abs(raw) <= deadzone) return 0;
   return clamp(raw - Math.sign(raw) * deadzone, -maxAbs, maxAbs);
+}
+
+function normalizeQuatTuple(
+  raw: readonly [number, number, number, number]
+): [number, number, number, number] {
+  const qx = Number.isFinite(raw[0]) ? raw[0] : 0;
+  const qy = Number.isFinite(raw[1]) ? raw[1] : 0;
+  const qz = Number.isFinite(raw[2]) ? raw[2] : 0;
+  const qw = Number.isFinite(raw[3]) ? raw[3] : 1;
+  const len = Math.hypot(qx, qy, qz, qw);
+  if (len < 1e-6) return [0, 0, 0, 1];
+  const inv = qw < 0 ? -1 / len : 1 / len;
+  return [qx * inv, qy * inv, qz * inv, qw * inv];
+}
+
+/**
+ * Maps canonical RH Y-up hand XY coordinates in [-1, 1] to a smooth FOV boundary proximity cue
+ * and normalized unit vector pointing toward the nearest breached camera edge.
+ */
+export function computeFovEdgeProximity(
+  x: number,
+  y: number,
+  startThreshold = 0.76,
+  fullThreshold = 0.96
+): FovEdgeProximity {
+  const safeX = Number.isFinite(x) ? clamp(x, -1, 1) : 0;
+  const safeY = Number.isFinite(y) ? clamp(y, -1, 1) : 0;
+  const ex = smoothstep(startThreshold, fullThreshold, Math.abs(safeX));
+  const ey = smoothstep(startThreshold, fullThreshold, Math.abs(safeY));
+  const proximity = clamp(Math.max(ex, ey), 0, 1);
+  const rawDx = Math.sign(safeX) * ex;
+  const rawDy = Math.sign(safeY) * ey;
+  const mag = Math.hypot(rawDx, rawDy);
+  if (mag < 1e-4) {
+    return { proximity: 0, dirX: 0, dirY: 0 };
+  }
+  return {
+    proximity,
+    dirX: rawDx / mag,
+    dirY: rawDy / mag
+  };
 }
 
 function createHandSlot(config: SpatialFlightConfig): SpatialHandSlot {
@@ -249,7 +336,13 @@ function createHandSlot(config: SpatialFlightConfig): SpatialHandSlot {
       beta: config.oneEuroBeta,
       dCutoff: config.oneEuroDCutoff
     }),
-    filteredPalm: [0, 0, 0]
+    filteredPalm: [0, 0, 0],
+    rawQuat: [0, 0, 0, 1],
+    smoothQuat: [0, 0, 0, 1],
+    rawPinch: 0,
+    smoothPinch: 0,
+    rawGrab: 0,
+    smoothGrab: 0
   };
 }
 
@@ -272,7 +365,55 @@ function resetHandSlot(slot: SpatialHandSlot): void {
   slot.filteredPalm[0] = 0;
   slot.filteredPalm[1] = 0;
   slot.filteredPalm[2] = 0;
+  slot.rawQuat[0] = 0;
+  slot.rawQuat[1] = 0;
+  slot.rawQuat[2] = 0;
+  slot.rawQuat[3] = 1;
+  slot.smoothQuat[0] = 0;
+  slot.smoothQuat[1] = 0;
+  slot.smoothQuat[2] = 0;
+  slot.smoothQuat[3] = 1;
+  slot.rawPinch = 0;
+  slot.smoothPinch = 0;
+  slot.rawGrab = 0;
+  slot.smoothGrab = 0;
   slot.filter.reset();
+}
+
+function makeEmptyVisualSlot(id: SpatialHandId): SpatialHandVisualSlotState {
+  return {
+    id,
+    visible: false,
+    palm: [0, 0, 0],
+    quat: [0, 0, 0, 1],
+    pinch: 0,
+    grab: 0,
+    pose: 'OPEN',
+    clutched: false,
+    edgeProximity: 0,
+    edgeDirX: 0,
+    edgeDirY: 0,
+    fistDwellProgress: 0
+  };
+}
+
+function makeEmptyVisualState(
+  maneuver: SpatialFlightManeuver,
+  viewLocked: boolean
+): SpatialFlightVisualState {
+  return {
+    active: false,
+    viewLocked,
+    maneuver,
+    left: makeEmptyVisualSlot('L'),
+    right: makeEmptyVisualSlot('R'),
+    tether: {
+      active: false,
+      midpoint: [0, 0, 0],
+      span: 0,
+      spanRatio: 0
+    }
+  };
 }
 
 /**
@@ -323,6 +464,7 @@ export class SpatialFlightController {
   // 2-hand pinch flight state
   private flyLeftId: SpatialHandId = 'L';
   private flyRightId: SpatialHandId = 'R';
+  private anchorTwoHandSpan = MIN_SPAN_FLOOR;
   private prevSpan = MIN_SPAN_FLOOR;
   private prevMidX = 0;
   private prevMidY = 0;
@@ -506,12 +648,13 @@ export class SpatialFlightController {
 
     if (opts.mouseActive || opts.modalBlocking) {
       this.resetTransient();
-      return this.emptyOutput(opts.viewLocked ? 'LOCKED' : 'IDLE');
+      return this.emptyOutput(opts.viewLocked ? 'LOCKED' : 'IDLE', opts.viewLocked);
     }
 
     this.advanceSlotFilters(dt, dtMs);
 
-    if (this.timeSinceLastPacketMs > this.config.staleFrameTimeoutMs && this.clutchMode !== 'NONE') {
+    const isStale = this.timeSinceLastPacketMs > this.config.staleFrameTimeoutMs;
+    if (isStale && this.clutchMode !== 'NONE') {
       this.releaseCurrentClutch(opts.viewLocked);
     }
 
@@ -556,11 +699,12 @@ export class SpatialFlightController {
       this.clutchNeedsAnchor = false;
       this.pendingReleaseFocus = false;
       return {
-        ...this.emptyOutput('LOCKED'),
+        ...this.emptyOutput('LOCKED', true),
         fistStationaryMs: this.fistStationaryMs,
         fistDwellProgress,
         fistTtsInterruptTriggered,
-        fistLockTriggered
+        fistLockTriggered,
+        visual: this.buildVisualState('LOCKED', true, isStale, fistDwellProgress)
       };
     }
 
@@ -594,6 +738,7 @@ export class SpatialFlightController {
       const angle = Math.atan2(pR[1] - pL[1], pR[0] - pL[0]);
 
       if (this.clutchNeedsAnchor) {
+        this.anchorTwoHandSpan = span;
         this.prevSpan = span;
         this.prevMidX = midX;
         this.prevMidY = midY;
@@ -825,7 +970,8 @@ export class SpatialFlightController {
       fistStationaryMs: this.fistStationaryMs,
       fistDwellProgress,
       fistTtsInterruptTriggered,
-      fistLockTriggered
+      fistLockTriggered,
+      visual: this.buildVisualState(maneuver, false, isStale, fistDwellProgress)
     };
   }
 
@@ -847,9 +993,19 @@ export class SpatialFlightController {
 
     const slot = this.slots[id];
     const [rx, ry, rz] = hand.palm;
+    const normQuat = normalizeQuatTuple(hand.quat);
+    const pinch = Number.isFinite(hand.pinch) ? clamp(hand.pinch, 0, 1) : 0;
+    const grab = Number.isFinite(hand.grab) ? clamp(hand.grab, 0, 1) : 0;
+
     slot.active = true;
     slot.pose = hand.pose;
     slot.absentMs = 0;
+    slot.rawQuat[0] = normQuat[0];
+    slot.rawQuat[1] = normQuat[1];
+    slot.rawQuat[2] = normQuat[2];
+    slot.rawQuat[3] = normQuat[3];
+    slot.rawPinch = pinch;
+    slot.rawGrab = grab;
 
     if (!slot.seeded) {
       slot.seeded = true;
@@ -867,6 +1023,12 @@ export class SpatialFlightController {
       slot.filteredPalm[0] = rx;
       slot.filteredPalm[1] = ry;
       slot.filteredPalm[2] = rz;
+      slot.smoothQuat[0] = normQuat[0];
+      slot.smoothQuat[1] = normQuat[1];
+      slot.smoothQuat[2] = normQuat[2];
+      slot.smoothQuat[3] = normQuat[3];
+      slot.smoothPinch = pinch;
+      slot.smoothGrab = grab;
       slot.filter.seed(rx, ry, rz);
       return true;
     }
@@ -908,6 +1070,35 @@ export class SpatialFlightController {
       slot.filteredPalm[0] = filtered[0];
       slot.filteredPalm[1] = filtered[1];
       slot.filteredPalm[2] = filtered[2];
+
+      // Hemisphere-aligned 60 FPS quaternion NLERP + analog pinch/grab smoothing
+      const alphaQ = 1 - Math.exp(-dtSec / QUAT_SMOOTH_TAU_SEC);
+      const sx = slot.smoothQuat[0];
+      const sy = slot.smoothQuat[1];
+      const sz = slot.smoothQuat[2];
+      const sw = slot.smoothQuat[3];
+      const tx = slot.rawQuat[0];
+      const ty = slot.rawQuat[1];
+      const tz = slot.rawQuat[2];
+      const tw = slot.rawQuat[3];
+      const dot = sx * tx + sy * ty + sz * tz + sw * tw;
+      const sign = dot < 0 ? -1 : 1;
+      const qx = sx + (tx * sign - sx) * alphaQ;
+      const qy = sy + (ty * sign - sy) * alphaQ;
+      const qz = sz + (tz * sign - sz) * alphaQ;
+      const qw = sw + (tw * sign - sw) * alphaQ;
+      const qLen = Math.hypot(qx, qy, qz, qw);
+      if (qLen > 1e-6) {
+        const inv = qw < 0 ? -1 / qLen : 1 / qLen;
+        slot.smoothQuat[0] = qx * inv;
+        slot.smoothQuat[1] = qy * inv;
+        slot.smoothQuat[2] = qz * inv;
+        slot.smoothQuat[3] = qw * inv;
+      }
+
+      const alphaA = 1 - Math.exp(-dtSec / ANALOG_SMOOTH_TAU_SEC);
+      slot.smoothPinch = clamp(slot.smoothPinch + (slot.rawPinch - slot.smoothPinch) * alphaA, 0, 1);
+      slot.smoothGrab = clamp(slot.smoothGrab + (slot.rawGrab - slot.smoothGrab) * alphaA, 0, 1);
     }
   }
 
@@ -1030,7 +1221,102 @@ export class SpatialFlightController {
     return clamp((tsMs - prev) / 1000, 0.016, 0.08);
   }
 
-  private emptyOutput(maneuver: SpatialFlightManeuver): SpatialFlightTickOutput {
+  private buildVisualSlot(
+    id: SpatialHandId,
+    viewLocked: boolean,
+    isStale: boolean,
+    fistDwellProgress: number
+  ): SpatialHandVisualSlotState {
+    const slot = this.slots[id];
+    const visible = !isStale && slot.active && slot.seeded;
+    if (!visible) {
+      return makeEmptyVisualSlot(id);
+    }
+    const px = slot.filteredPalm[0];
+    const py = slot.filteredPalm[1];
+    const pz = slot.filteredPalm[2];
+    const edge = computeFovEdgeProximity(px, py);
+    const clutched =
+      !viewLocked &&
+      (this.clutchMode === 'FLY_2H' ||
+        (this.clutchMode === 'ORBIT_1H' && this.orbitHandId === id));
+    const slotDwell =
+      this.clutchMode === 'FIST_1H' && this.fistHandId === id ? fistDwellProgress : 0;
+
+    return {
+      id,
+      visible: true,
+      palm: [px, py, pz],
+      quat: [
+        slot.smoothQuat[0],
+        slot.smoothQuat[1],
+        slot.smoothQuat[2],
+        slot.smoothQuat[3]
+      ],
+      pinch: slot.smoothPinch,
+      grab: slot.smoothGrab,
+      pose: slot.pose,
+      clutched,
+      edgeProximity: edge.proximity,
+      edgeDirX: edge.dirX,
+      edgeDirY: edge.dirY,
+      fistDwellProgress: slotDwell
+    };
+  }
+
+  private buildVisualState(
+    maneuver: SpatialFlightManeuver,
+    viewLocked: boolean,
+    isStale: boolean,
+    fistDwellProgress: number
+  ): SpatialFlightVisualState {
+    const left = this.buildVisualSlot('L', viewLocked, isStale, fistDwellProgress);
+    const right = this.buildVisualSlot('R', viewLocked, isStale, fistDwellProgress);
+    const active = left.visible || right.visible;
+
+    const tetherActive =
+      !isStale &&
+      !viewLocked &&
+      this.clutchMode === 'FLY_2H' &&
+      left.visible &&
+      right.visible;
+
+    let midpoint: [number, number, number] = [0, 0, 0];
+    let span = 0;
+    let spanRatio = 0;
+    if (tetherActive) {
+      midpoint = [
+        (left.palm[0] + right.palm[0]) * 0.5,
+        (left.palm[1] + right.palm[1]) * 0.5,
+        (left.palm[2] + right.palm[2]) * 0.5
+      ];
+      span = Math.hypot(right.palm[0] - left.palm[0], right.palm[1] - left.palm[1]);
+      spanRatio = clamp(
+        Math.log(Math.max(MIN_SPAN_FLOOR, span) / Math.max(MIN_SPAN_FLOOR, this.anchorTwoHandSpan)),
+        -1.5,
+        1.5
+      );
+    }
+
+    return {
+      active,
+      viewLocked,
+      maneuver,
+      left,
+      right,
+      tether: {
+        active: tetherActive,
+        midpoint,
+        span,
+        spanRatio
+      }
+    };
+  }
+
+  private emptyOutput(
+    maneuver: SpatialFlightManeuver,
+    viewLocked = false
+  ): SpatialFlightTickOutput {
     return {
       yawDelta: 0,
       pitchDelta: 0,
@@ -1045,7 +1331,8 @@ export class SpatialFlightController {
       fistStationaryMs: 0,
       fistDwellProgress: 0,
       fistTtsInterruptTriggered: false,
-      fistLockTriggered: false
+      fistLockTriggered: false,
+      visual: makeEmptyVisualState(maneuver, viewLocked)
     };
   }
 }

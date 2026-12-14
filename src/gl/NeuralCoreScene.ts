@@ -25,6 +25,8 @@ import {
 } from './sovereign-shaders';
 import { CoreKineticFrame } from './core-kinetics';
 import { HologramParticleSystem } from './HologramParticleSystem';
+import { SpatialHandRig } from './SpatialHandRig';
+import type { SpatialFlightVisualState } from '../utils/spatial-flight';
 import {
   HAND_GLOBE_BOUNDS,
   type HandGestureFrame,
@@ -532,6 +534,7 @@ export class NeuralCoreScene {
   private haloGeom!: THREE.BufferGeometry;
   private haloMat!: THREE.ShaderMaterial;
   private hologramSystem!: HologramParticleSystem;
+  private spatialHandRig!: SpatialHandRig;
   private fftData = new Uint8Array(FFT_BINS);
   private fftTexture!: THREE.DataTexture;
 
@@ -738,6 +741,8 @@ export class NeuralCoreScene {
     this.buildFftHalo();
     this.hologramSystem = new HologramParticleSystem(this.getDprLimit());
     this.coreFieldGroup.add(this.hologramSystem.points);
+    this.spatialHandRig = new SpatialHandRig();
+    this.scene.add(this.spatialHandRig.group);
     this.bindContextEvents();
   }
 
@@ -2191,11 +2196,20 @@ export class NeuralCoreScene {
     this.targetHandOrbitTimeScale = THREE.MathUtils.clamp(safe, 0.15, 1.0);
   }
 
+  public setSpatialHandVisual(state: SpatialFlightVisualState | null): void {
+    this.spatialHandRig.setVisualState(state);
+  }
+
+  public clearSpatialHandVisual(): void {
+    this.spatialHandRig.clear();
+  }
+
   public recenterHandStage(): void {
     this.handViewLocked = false;
     this.currentHandExploreBlend = 0;
     this.currentNativeSpatialBlend = 0;
     this.spatialFlightHoldSec = 0;
+    this.spatialHandRig.clear();
     this.targetHandOrbitTimeScale = 1.0;
     this.handSmoother.resetAll();
     this.freePivotTarget.set(0, this.targetCoreY, 0);
@@ -2215,6 +2229,7 @@ export class NeuralCoreScene {
     this.currentHandExploreBlend = 0;
     this.currentNativeSpatialBlend = 0;
     this.spatialFlightHoldSec = 0;
+    this.spatialHandRig.clear();
     this.targetHandOrbitTimeScale = 1.0;
     this.lastHandPanX = 0;
     this.lastHandPanY = 0;
@@ -2446,6 +2461,7 @@ export class NeuralCoreScene {
     this.isOrbitDragging = true;
     this.spatialFlightHoldSec = 0;
     this.currentNativeSpatialBlend = 0;
+    this.spatialHandRig.clear();
   }
 
   public addOrbitDelta(dx: number, dy: number): void {
@@ -3870,6 +3886,17 @@ export class NeuralCoreScene {
       (1 - visualRackCalm * 0.58) *
       (1 - this.currentCoreReadoutActive * 0.45) *
       THREE.MathUtils.lerp(1.0, 0.36, holoPresence);
+
+    // Diegetic 3D Dual Palm Rings & 2-Hand Spatial Tether (camera-relative, depthTest: false)
+    this.spatialHandRig.update({
+      dt: clampedDt,
+      camera: this.camera,
+      primaryColor: this.primaryColor,
+      theme: this.currentTheme,
+      camCoreDist: camCoreDistNow,
+      hologramActive: holoPresence > 0.05,
+      elapsedTime: this.elapsedTime
+    });
 
     if (this.gfxMode === 'OVERDRIVE' && this.post) {
       const rawBloom =
