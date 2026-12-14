@@ -8,7 +8,9 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",
-    "verify": "tsc --noEmit && vitest run && vite build && git diff --check"
+    "verify": "tsc --noEmit && vitest run && vite build && git diff --check",
+    "daemon:setup": "uv sync --directory daemon && uv run --directory daemon aegis-hand-daemon --setup-only",
+    "daemon": "uv run --directory daemon aegis-hand-daemon"
   },
   "dependencies": {
     "@mediapipe/tasks-vision": "^1.4.0",
