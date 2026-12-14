@@ -8,11 +8,13 @@ export const SOVEREIGN_CORE_VERT = /* glsl */ `
 varying vec3 vNormalDir;
 varying vec3 vViewDir;
 varying vec3 vLocalPos;
+varying float vViewDistance;
 void main() {
   vLocalPos = position;
   vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
   vNormalDir = normalize(normalMatrix * normal);
   vViewDir = normalize(-mvPos.xyz);
+  vViewDistance = -mvPos.z;
   gl_Position = projectionMatrix * mvPos;
 }
 `;
@@ -33,10 +35,13 @@ uniform float uRackFocus;
 uniform float uKineticSpin;
 uniform float uKineticPulse;
 uniform float uBrakeFlash;
+uniform float uNearPlane;
+uniform float uCameraCoreDist;
 
 varying vec3 vNormalDir;
 varying vec3 vViewDir;
 varying vec3 vLocalPos;
+varying float vViewDistance;
 
 vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
 vec4 mod289(vec4 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
@@ -117,6 +122,7 @@ float fbmLaminar(vec3 p) {
 void main() {
   vec3 N = normalize(vNormalDir);
   vec3 V = normalize(vViewDir);
+  if (!gl_FrontFacing) N = -N;
   vec3 S = normalize(vLocalPos);
   float ndotv = clamp(abs(dot(N, V)), 0.0, 1.0);
 
@@ -207,7 +213,20 @@ void main() {
   color = mix(color, uPrimaryColor * 1.08, clamp(fresnel * rimGain, 0.0, 0.88));
   color += vec3(1.0) * hotRim * (0.28 + uStateBOverdrive * 0.22 + uOvercharge * 0.34 + uBrakeFlash * 0.32);
 
-  gl_FragColor = vec4(color, 1.0);
+  // Seamless exterior-opaque -> interior plasma containment chamber pass-through
+  float exteriorMask = smoothstep(0.58, 0.92, uCameraCoreDist);
+  float nearMembrane = smoothstep(uNearPlane + 0.03, uNearPlane + 0.30, vViewDistance);
+  float interiorChamber = clamp(0.36 + fresnel * 0.38 + etchMask * 0.22 + veinLuminance * 0.18, 0.24, 0.88);
+  float chamberAlpha = gl_FrontFacing
+    ? mix(nearMembrane * 0.76, 1.0, exteriorMask)
+    : mix(interiorChamber * nearMembrane, 1.0, exteriorMask);
+  if (!gl_FrontFacing) {
+    color += mix(uPrimaryColor, uSecondaryColor, 0.45) * (0.12 + fresnel * 0.24) * (1.0 - exteriorMask);
+  }
+  float alpha = clamp(chamberAlpha, 0.0, 1.0);
+  if (alpha < 0.004) discard;
+
+  gl_FragColor = vec4(color, alpha);
 }
 `;
 
@@ -332,6 +351,7 @@ uniform float uBladeFlutter;
 uniform float uTime;
 
 varying float vBladeIndex;
+varying float vViewDistance;
 
 void main() {
   float bladeWave = sin(aBladeMeta.y * 6.2831853 * 2.0 - uTime * 22.0);
@@ -348,7 +368,9 @@ void main() {
   );
 
   vBladeIndex = aBladeMeta.y;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(displaced, 1.0);
+  vec4 mvPos = modelViewMatrix * vec4(displaced, 1.0);
+  vViewDistance = -mvPos.z;
+  gl_Position = projectionMatrix * mvPos;
 }
 `;
 
@@ -357,14 +379,19 @@ uniform vec3 uColor;
 uniform float uOpacity;
 uniform float uTime;
 uniform float uEnergyPulse;
+uniform float uNearPlane;
 
 varying float vBladeIndex;
+varying float vViewDistance;
 
 void main() {
   // Subtle harmonic travel wave around the 12 iris shutter leaves
   float wave = 0.82 + 0.18 * sin(vBladeIndex * 6.2831853 * 2.0 - uTime * 2.6);
   vec3 col = mix(uColor, vec3(1.0), 0.14 + uEnergyPulse * 0.24);
-  gl_FragColor = vec4(col, clamp(uOpacity * wave, 0.0, 0.95));
+  float nearFade = smoothstep(uNearPlane + 0.02, uNearPlane + 0.18, vViewDistance);
+  float alpha = clamp(uOpacity * wave, 0.0, 0.95) * nearFade;
+  if (alpha < 0.004) discard;
+  gl_FragColor = vec4(col, alpha);
 }
 `;
 

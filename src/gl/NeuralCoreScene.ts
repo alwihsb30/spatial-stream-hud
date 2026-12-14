@@ -26,13 +26,19 @@ import {
 import { CoreKineticFrame } from './core-kinetics';
 import { HologramParticleSystem } from './HologramParticleSystem';
 import {
-  applyLogZoomDistance,
-  clampGlobePitch,
-  clampStagePanToFrustum,
   HAND_GLOBE_BOUNDS,
   type HandGestureFrame,
   HandMotionSmoother
 } from '../utils/hand-gestures';
+import {
+  applyDollyThroughStep,
+  applyFreeFlyPan,
+  clampFreeFlyPitch,
+  computeBehindCameraCoreGuard,
+  computeInteriorAutoSpinScale,
+  computeLogDollyDistanceDelta,
+  FREE_FLY_BOUNDS
+} from '../utils/free-fly-camera';
 import {
   CoreMood,
   GfxMode,
@@ -56,7 +62,6 @@ const VOICE_RIBBON_SEGMENTS = 160;
 const SIGNAL_POOL_SIZE = 6;
 const SIGNAL_TRAIL_POINTS = 24;
 const SHOCK_RING_POOL_SIZE = 4;
-const MIN_CAMERA_ZOOM_DISTANCE = 2.52;
 const WORLD_DUST_MAX = 1600;
 const WORLD_DUST_ECO = 800;
 
@@ -368,6 +373,7 @@ uniform float uBreathPhase;
 uniform float uRadius;
 uniform float uPhaseOffset;
 varying float vCrest;
+varying float vViewDistance;
 void main() {
   float idleWave = 0.009 * sin(aTheta * 3.0 + uTime * 2.1 + uPhaseOffset);
   float w1 = sin(aTheta * 3.0 - uTime * 5.6 + uPhaseOffset);
@@ -384,17 +390,24 @@ void main() {
   vCrest = clamp(0.5 + disp / max(0.024, amp * 1.5) * 0.5, 0.0, 1.0);
   // Positioned forward in camera-billboard space so solid opaque Reactor Core never clips the ribbon
   vec3 p = vec3(cos(aTheta) * r, sin(aTheta) * r * 0.92, 0.36);
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+  vec4 mvPos = modelViewMatrix * vec4(p, 1.0);
+  vViewDistance = -mvPos.z;
+  gl_Position = projectionMatrix * mvPos;
 }
 `;
 
 const VOICE_RIBBON_FRAG = /* glsl */ `
 uniform vec3 uColor;
 uniform float uOpacity;
+uniform float uNearPlane;
 varying float vCrest;
+varying float vViewDistance;
 void main() {
   vec3 col = mix(uColor, vec3(1.0), 0.28 + vCrest * 0.58);
-  gl_FragColor = vec4(col, uOpacity * (0.72 + vCrest * 0.28));
+  float nearFade = smoothstep(uNearPlane + 0.06, uNearPlane + 0.38, vViewDistance);
+  float alpha = uOpacity * (0.72 + vCrest * 0.28) * nearFade;
+  if (alpha < 0.004) discard;
+  gl_FragColor = vec4(col, alpha);
 }
 `;
 
@@ -559,15 +572,19 @@ export class NeuralCoreScene {
   private handSmoother = new HandMotionSmoother();
   private handViewLocked = false;
   private handMouseBusy = false;
-  private handZoomEngaged = false;
   private currentHandExploreBlend = 0;
   private targetHandOrbitTimeScale = 1.0;
   private currentHandOrbitTimeScale = 1.0;
   private standbyAzimuth = 0;
-  private standbyElev = 0.09;
+  private standbyElev: number = FREE_FLY_BOUNDS.defaultElevation;
   private orbitVelYaw = 0;
   private orbitVelPitch = 0;
-  private targetCameraZ = 5.15;
+  private targetCameraZ: number = FREE_FLY_BOUNDS.defaultRadius;
+  private freePivotTarget = new THREE.Vector3(0, FREE_FLY_BOUNDS.defaultOriginY, 0);
+  private currentFreePivot = new THREE.Vector3(0, FREE_FLY_BOUNDS.defaultOriginY, 0);
+  private freePivotVel = new THREE.Vector3();
+  private lastHandPanX = 0;
+  private lastHandPanY = 0;
   private targetOvercharge = 0;
   private currentOvercharge = 0;
   private bootProgress = 1;
@@ -696,7 +713,7 @@ export class NeuralCoreScene {
 
     const w = Math.max(1, window.innerWidth);
     const h = Math.max(1, window.innerHeight);
-    this.camera = new THREE.PerspectiveCamera(52, w / h, 0.1, 100);
+    this.camera = new THREE.PerspectiveCamera(52, w / h, FREE_FLY_BOUNDS.cameraNear, 100);
     this.camera.position.copy(this.currentCamPos);
     this.camera.lookAt(this.currentLookAt);
 
@@ -1011,13 +1028,16 @@ export class NeuralCoreScene {
         uRackFocus: { value: 0 },
         uKineticSpin: { value: 0 },
         uKineticPulse: { value: 0 },
-        uBrakeFlash: { value: 0 }
+        uBrakeFlash: { value: 0 },
+        uNearPlane: { value: this.camera.near },
+        uCameraCoreDist: { value: FREE_FLY_BOUNDS.defaultRadius }
       },
       vertexShader: SOVEREIGN_CORE_VERT,
       fragmentShader: SOVEREIGN_CORE_FRAG,
-      transparent: false,
+      transparent: true,
       depthWrite: true,
-      depthTest: true
+      depthTest: true,
+      side: THREE.DoubleSide
     });
     this.reactorHeart = new THREE.Mesh(heartGeom, this.reactorHeartMat);
     this.reactorHeart.renderOrder = 0;
@@ -1069,6 +1089,7 @@ export class NeuralCoreScene {
         transparent: false,
         depthWrite: true,
         depthTest: true,
+        side: THREE.DoubleSide,
         polygonOffset: true,
         polygonOffsetFactor: 1,
         polygonOffsetUnits: 1
@@ -1081,7 +1102,8 @@ export class NeuralCoreScene {
           uTime: { value: 0 },
           uEnergyPulse: { value: 0 },
           uApertureAngle: { value: 0 },
-          uBladeFlutter: { value: 0 }
+          uBladeFlutter: { value: 0 },
+          uNearPlane: { value: this.camera.near }
         },
         vertexShader: IRIS_BLADE_LINE_VERT,
         fragmentShader: IRIS_BLADE_LINE_FRAG,
@@ -1189,7 +1211,8 @@ export class NeuralCoreScene {
           uRadius: { value: cfg.radius },
           uPhaseOffset: { value: cfg.phaseOffset },
           uColor: { value: this.primaryColor.clone() },
-          uOpacity: { value: 0 }
+          uOpacity: { value: 0 },
+          uNearPlane: { value: this.camera.near }
         },
         vertexShader: VOICE_RIBBON_VERT,
         fragmentShader: VOICE_RIBBON_FRAG,
@@ -1958,12 +1981,14 @@ export class NeuralCoreScene {
     this.directorActive = false;
     this.directorTarget = 'IDLE';
     this.directorZone = null;
-    this.handZoomEngaged = false;
     this.currentHandExploreBlend = 0;
     this.handSmoother.resetAll();
+    this.freePivotTarget.set(0, this.targetCoreY, 0);
+    this.lastHandPanX = 0;
+    this.lastHandPanY = 0;
     this.standbyAzimuth = this.currentCamAzimuth;
-    this.standbyElev = 0.09;
-    this.targetCameraZ = 5.15;
+    this.standbyElev = FREE_FLY_BOUNDS.defaultElevation;
+    this.targetCameraZ = FREE_FLY_BOUNDS.defaultRadius;
     this.syncActiveFocusState();
   }
 
@@ -1972,13 +1997,17 @@ export class NeuralCoreScene {
     this.directorTarget = 'IDLE';
     this.directorZone = null;
     this.manualPodFocus = null;
-    this.handZoomEngaged = false;
+    this.freePivotTarget.copy(this.coreGroup.position);
+    this.currentFreePivot.copy(this.coreGroup.position);
+    this.freePivotVel.set(0, 0, 0);
+    this.lastHandPanX = 0;
+    this.lastHandPanY = 0;
     this.standbyAzimuth = this.currentCamAzimuth;
-    this.standbyElev = THREE.MathUtils.clamp(this.currentCamElev, -1.08, 1.08);
+    this.standbyElev = clampFreeFlyPitch(this.currentCamElev);
     this.targetCameraZ = THREE.MathUtils.clamp(
       this.currentCamRadius,
-      MIN_CAMERA_ZOOM_DISTANCE,
-      8.0
+      FREE_FLY_BOUNDS.minOrbitRadius,
+      FREE_FLY_BOUNDS.maxOrbitRadius
     );
     this.syncActiveFocusState();
   }
@@ -2032,12 +2061,17 @@ export class NeuralCoreScene {
     this.directorTarget = 'IDLE';
     this.directorZone = null;
     this.manualPodFocus = null;
+    this.freePivotTarget.copy(this.coreGroup.position);
+    this.currentFreePivot.copy(this.coreGroup.position);
+    this.freePivotVel.set(0, 0, 0);
+    this.lastHandPanX = 0;
+    this.lastHandPanY = 0;
     this.standbyAzimuth = this.currentCamAzimuth;
-    this.standbyElev = THREE.MathUtils.clamp(this.currentCamElev, -1.08, 1.08);
+    this.standbyElev = clampFreeFlyPitch(this.currentCamElev);
     this.targetCameraZ = THREE.MathUtils.clamp(
       this.currentCamRadius + zoomOutImpulse,
-      MIN_CAMERA_ZOOM_DISTANCE,
-      8.0
+      FREE_FLY_BOUNDS.minOrbitRadius,
+      FREE_FLY_BOUNDS.maxOrbitRadius
     );
     this.focusZoomScale = 1.0;
     this.focusYawOffset = 0;
@@ -2156,25 +2190,82 @@ export class NeuralCoreScene {
 
   public recenterHandStage(): void {
     this.handViewLocked = false;
-    this.handZoomEngaged = false;
     this.currentHandExploreBlend = 0;
     this.targetHandOrbitTimeScale = 1.0;
     this.handSmoother.resetAll();
+    this.freePivotTarget.set(0, this.targetCoreY, 0);
+    this.lastHandPanX = 0;
+    this.lastHandPanY = 0;
     this.orbitVelYaw = 0;
     this.orbitVelPitch = 0;
     if (!this.resolveActiveFocus()) {
       this.standbyAzimuth = 0;
-      this.standbyElev = 0.09;
-      this.targetCameraZ = 5.15;
+      this.standbyElev = FREE_FLY_BOUNDS.defaultElevation;
+      this.targetCameraZ = FREE_FLY_BOUNDS.defaultRadius;
     }
   }
 
   public resetHandControls(): void {
     this.handViewLocked = false;
-    this.handZoomEngaged = false;
     this.currentHandExploreBlend = 0;
     this.targetHandOrbitTimeScale = 1.0;
+    this.lastHandPanX = 0;
+    this.lastHandPanY = 0;
     this.handSmoother.resetAll();
+  }
+
+  public applyFreeFlyDelta(params: {
+    yawDelta?: number;
+    pitchDelta?: number;
+    dollyDelta?: number;
+    panRight?: number;
+    panUp?: number;
+  }): void {
+    if (this.resolveActiveFocus() || (this.directorActive && this.directorTarget === 'CORE_SPEAK')) {
+      return;
+    }
+    if (params.yawDelta && Number.isFinite(params.yawDelta)) {
+      this.standbyAzimuth += params.yawDelta;
+    }
+    if (params.pitchDelta && Number.isFinite(params.pitchDelta)) {
+      this.standbyElev = clampFreeFlyPitch(this.standbyElev + params.pitchDelta);
+    }
+    if (params.dollyDelta && Number.isFinite(params.dollyDelta)) {
+      const res = applyDollyThroughStep(
+        {
+          pivot: this.freePivotTarget,
+          radius: this.targetCameraZ,
+          azimuth: this.standbyAzimuth,
+          elevation: this.standbyElev
+        },
+        params.dollyDelta,
+        this.coreGroup.position
+      );
+      this.freePivotTarget.set(res.pivot.x, res.pivot.y, res.pivot.z);
+      this.targetCameraZ = res.radius;
+    }
+    if (
+      (params.panRight && Number.isFinite(params.panRight)) ||
+      (params.panUp && Number.isFinite(params.panUp))
+    ) {
+      const nextPivot = applyFreeFlyPan(
+        this.freePivotTarget,
+        this.standbyAzimuth,
+        this.standbyElev,
+        params.panRight ?? 0,
+        params.panUp ?? 0,
+        this.coreGroup.position
+      );
+      this.freePivotTarget.set(nextPivot.x, nextPivot.y, nextPivot.z);
+    }
+  }
+
+  public getCameraCoreDistance(): number {
+    return this.currentCamPos.distanceTo(this.coreGroup.position);
+  }
+
+  public isCameraInsideStructure(): boolean {
+    return this.getCameraCoreDistance() < FREE_FLY_BOUNDS.interiorSpinHaltRadius;
   }
 
   public getHologramDiagnostics(): HologramDiagnosticsSnapshot {
@@ -2237,7 +2328,11 @@ export class NeuralCoreScene {
 
     this.hitTestCenter.set(0, 0, 0).applyMatrix4(this.coreGroup.matrixWorld);
     this.tempViewVec.copy(this.hitTestCenter).applyMatrix4(this.camera.matrixWorldInverse);
-    const coreViewZ = Math.max(0.5, -this.tempViewVec.z);
+    const rawCoreViewZ = -this.tempViewVec.z;
+    if (rawCoreViewZ <= 0.05) {
+      return { hit: false, coreX: w * 0.5, coreY: h * 0.5, coreRadiusPx: 64 };
+    }
+    const coreViewZ = Math.max(0.25, rawCoreViewZ);
 
     this.tempProjVec.copy(this.hitTestCenter).project(this.camera);
     const coreX = (this.tempProjVec.x * 0.5 + 0.5) * w;
@@ -2329,7 +2424,7 @@ export class NeuralCoreScene {
     const yawStep = -dx * 0.0065;
     const pitchStep = dy * 0.0055;
     this.standbyAzimuth += yawStep;
-    this.standbyElev = THREE.MathUtils.clamp(this.standbyElev + pitchStep, -1.08, 1.08);
+    this.standbyElev = clampFreeFlyPitch(this.standbyElev + pitchStep);
     this.orbitVelYaw = yawStep * 24;
     this.orbitVelPitch = pitchStep * 22;
   }
@@ -2339,15 +2434,25 @@ export class NeuralCoreScene {
   }
 
   public adjustZoom(deltaY: number): void {
-    this.handZoomEngaged = false;
-    this.targetCameraZ = Math.max(
-      MIN_CAMERA_ZOOM_DISTANCE,
-      Math.min(8.0, this.targetCameraZ + deltaY * 0.0032)
+    const scaledDelta = deltaY * 0.0032 * Math.max(0.42, this.targetCameraZ / 3.2);
+    const res = applyDollyThroughStep(
+      {
+        pivot: this.freePivotTarget,
+        radius: this.targetCameraZ,
+        azimuth: this.standbyAzimuth,
+        elevation: this.standbyElev
+      },
+      scaledDelta,
+      this.coreGroup.position
     );
+    this.freePivotTarget.set(res.pivot.x, res.pivot.y, res.pivot.z);
+    this.targetCameraZ = res.radius;
   }
 
   public getZoomRatio(): number {
-    const distRatio = 5.15 / Math.max(0.8, this.currentCamPos.distanceTo(this.currentLookAt));
+    const distRatio =
+      FREE_FLY_BOUNDS.defaultRadius /
+      Math.max(0.25, this.currentCamPos.distanceTo(this.coreGroup.position));
     const fovRatio =
       Math.tan(THREE.MathUtils.degToRad(26.0)) /
       Math.max(0.12, Math.tan(THREE.MathUtils.degToRad(this.currentFov * 0.5)));
@@ -2406,18 +2511,27 @@ export class NeuralCoreScene {
     this.camera.updateMatrixWorld();
 
     this.tempCenterVec.set(0, 0, 0).applyMatrix4(this.coreGroup.matrixWorld);
-    const coreCamDist = Math.max(0.5, this.camera.position.distanceTo(this.tempCenterVec));
+    const coreCamDist = Math.max(0.15, this.camera.position.distanceTo(this.tempCenterVec));
     this.tempViewVec.copy(this.tempCenterVec).applyMatrix4(this.camera.matrixWorldInverse);
-    const coreViewZ = Math.max(0.5, -this.tempViewVec.z);
-    const coreDepthScale = THREE.MathUtils.clamp(5.15 / coreCamDist, 0.68, 1.55);
+    const rawCoreViewZ = -this.tempViewVec.z;
+    const coreDepthScale = THREE.MathUtils.clamp(5.15 / Math.max(0.5, coreCamDist), 0.68, 1.55);
     this.tempCenterVec.project(this.camera);
-    const coreX = (this.tempCenterVec.x * 0.5 + 0.5) * width;
-    const coreY = (-this.tempCenterVec.y * 0.5 + 0.5) * height;
+    const coreGuard = computeBehindCameraCoreGuard(
+      rawCoreViewZ,
+      this.tempCenterVec.x,
+      this.tempCenterVec.y,
+      width,
+      height
+    );
+    const coreX = coreGuard.coreX;
+    const coreY = coreGuard.coreY;
+    const coreViewZ = coreGuard.coreViewZSafe;
+    const coreBehind = coreGuard.coreBehind;
 
     const halfFocalPx =
       (0.5 * height) / Math.max(0.05, Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5)));
-    const heartRadiusPx = Math.max(36, (halfFocalPx * 0.62) / coreViewZ);
-    const coreRadiusPx = Math.max(64, (halfFocalPx * 1.45) / coreViewZ);
+    const heartRadiusPx = Math.max(36, Math.min(height * 0.45, (halfFocalPx * 0.62) / coreViewZ));
+    const coreRadiusPx = Math.max(64, Math.min(height * 0.6, (halfFocalPx * 1.45) / coreViewZ));
     const silhouetteRadiusPx = heartRadiusPx;
 
     const callouts: ProjectedCallout[] = this.orbitalBeacons.map((beacon) => {
@@ -2426,15 +2540,16 @@ export class NeuralCoreScene {
       const worldX = this.tempProjVec.x;
       const worldY = this.tempProjVec.y;
       const worldZ = this.tempProjVec.z;
-      const camDist = Math.max(0.5, this.camera.position.distanceTo(this.tempProjVec));
+      const camDist = Math.max(0.15, this.camera.position.distanceTo(this.tempProjVec));
       this.tempViewVec.copy(this.tempProjVec).applyMatrix4(this.camera.matrixWorldInverse);
-      const viewZ = Math.max(0.5, -this.tempViewVec.z);
+      const rawBeaconViewZ = -this.tempViewVec.z;
+      const viewZ = Math.max(0.25, rawBeaconViewZ);
       const depthNorm = THREE.MathUtils.clamp(
         (coreViewZ - viewZ) / Math.max(0.5, beacon.def.radius),
         -1,
         1
       );
-      const frontHemisphere = viewZ <= coreViewZ + 0.08;
+      const frontHemisphere = coreBehind ? rawBeaconViewZ > this.camera.near : viewZ <= coreViewZ + 0.08;
       const frontBiasWeight = THREE.MathUtils.clamp((depthNorm + 1) * 0.5, 0, 1);
       const depthScale = THREE.MathUtils.clamp(4.6 / viewZ, 0.66, 1.08);
 
@@ -2443,9 +2558,9 @@ export class NeuralCoreScene {
       const ndcY = this.tempProjVec.y;
       const px = (ndcX * 0.5 + 0.5) * width;
       const py = (-ndcY * 0.5 + 0.5) * height;
-      const behind = this.tempProjVec.z > 1;
+      const behind = rawBeaconViewZ <= this.camera.near || this.tempProjVec.z > 1;
 
-      const isBehindDepth = viewZ > coreViewZ + 0.10;
+      const isBehindDepth = !coreBehind && viewZ > coreViewZ + 0.10;
       const distToCoreCenterPx = Math.hypot(px - coreX, py - coreY);
       const radialCoverage = isBehindDepth
         ? THREE.MathUtils.clamp(1 - distToCoreCenterPx / silhouetteRadiusPx, 0, 1)
@@ -2454,7 +2569,7 @@ export class NeuralCoreScene {
         ? THREE.MathUtils.clamp((viewZ - coreViewZ) / 2.15, 0, 0.65)
         : 0;
       const occlusion = THREE.MathUtils.clamp(Math.max(radialCoverage, hemisphereFade), 0, 1);
-      const behindCore = isBehindDepth && radialCoverage > 0.12;
+      const behindCore = !coreBehind && isBehindDepth && radialCoverage > 0.12;
 
       return {
         id: beacon.def.id,
@@ -2698,13 +2813,16 @@ export class NeuralCoreScene {
 
     this.coreGroup.updateMatrixWorld();
 
-    // 2. Over-the-Shoulder 3D Camera Flight Around Core Center
+    // 2. Over-the-Shoulder 3D Camera Flight Around Core Center (or Movable-Pivot Free-Fly)
     const isCog = Math.max(0, 1 - Math.abs(this.currentStateValue - 1));
     const zoomScale = this.targetCameraZ / 5.15;
+    const isFreeCamera = !focusBeacon && !(this.directorActive && this.directorTarget === 'CORE_SPEAK');
+    const coreOriginNow = this.coreGroup.position;
+    const prevCamCoreDist = this.currentCamPos.distanceTo(coreOriginNow);
+    const pivotOffsetSq = this.freePivotTarget.distanceToSquared(coreOriginNow);
 
     const handDirectExplore =
-      !focusBeacon &&
-      !(this.directorActive && this.directorTarget === 'CORE_SPEAK') &&
+      isFreeCamera &&
       !this.isOrbitDragging &&
       !this.handMouseBusy &&
       !this.handViewLocked &&
@@ -2722,28 +2840,40 @@ export class NeuralCoreScene {
     }
 
     if (!this.isOrbitDragging) {
-      if (!focusBeacon && !(this.directorActive && this.directorTarget === 'CORE_SPEAK')) {
+      if (isFreeCamera) {
         this.standbyAzimuth += this.orbitVelYaw * clampedDt;
-        if (!this.handViewLocked && !handDirectExplore && Math.abs(this.orbitVelYaw) < 0.02) {
+        const shouldIdleOrbit =
+          !this.handViewLocked &&
+          !handDirectExplore &&
+          Math.abs(this.orbitVelYaw) < 0.02 &&
+          prevCamCoreDist >= 2.6 &&
+          pivotOffsetSq < 0.0025;
+        if (shouldIdleOrbit) {
           this.standbyAzimuth += 0.020 * clampedDt;
         }
-        this.standbyElev = clampGlobePitch(this.standbyElev + this.orbitVelPitch * clampedDt);
+        this.standbyElev = clampFreeFlyPitch(this.standbyElev + this.orbitVelPitch * clampedDt);
         if (!this.handMouseBusy && !this.handViewLocked) {
-          if (!this.hologramSystem.isActive()) {
-            // Natural 1:1 globe rotation matching mouse drag polarity + anti-gimbal-flip pitch clamp
-            this.standbyAzimuth -= handMotion.orbitYawStep;
-            this.standbyElev = clampGlobePitch(this.standbyElev + handMotion.orbitPitchStep);
-          }
+          // Always orbit the camera directly (including inside active 26k holograms)
+          this.standbyAzimuth -= handMotion.orbitYawStep;
+          this.standbyElev = clampFreeFlyPitch(this.standbyElev + handMotion.orbitPitchStep);
+
           if (Math.abs(handMotion.cameraLogZoomStep) > 0.00005) {
-            this.handZoomEngaged = true;
-            const minSafeZ = this.hologramSystem.isActive()
-              ? HAND_GLOBE_BOUNDS.minZoomDist + 0.15
-              : HAND_GLOBE_BOUNDS.minZoomDist;
-            this.targetCameraZ = applyLogZoomDistance(
+            const dollyDelta = computeLogDollyDistanceDelta(
               this.targetCameraZ,
-              handMotion.cameraLogZoomStep,
-              { minDist: minSafeZ, maxDist: HAND_GLOBE_BOUNDS.maxZoomDist }
+              handMotion.cameraLogZoomStep
             );
+            const res = applyDollyThroughStep(
+              {
+                pivot: this.freePivotTarget,
+                radius: this.targetCameraZ,
+                azimuth: this.standbyAzimuth,
+                elevation: this.standbyElev
+              },
+              dollyDelta,
+              coreOriginNow
+            );
+            this.freePivotTarget.set(res.pivot.x, res.pivot.y, res.pivot.z);
+            this.targetCameraZ = res.radius;
           }
         }
       }
@@ -2752,14 +2882,18 @@ export class NeuralCoreScene {
       this.orbitVelPitch *= velDamp;
     }
 
-    let desiredAzimuth = this.standbyAzimuth + effectivePtrX * 0.022;
-    let desiredElev = clampGlobePitch(
-      this.standbyElev + Math.cos(this.elapsedTime * 0.21) * 0.012 - effectivePtrY * 0.016
+    const freeParallaxScale =
+      isFreeCamera && (prevCamCoreDist < 2.2 || pivotOffsetSq >= 0.0025) ? 0.15 : 1.0;
+    let desiredAzimuth = this.standbyAzimuth + effectivePtrX * 0.022 * freeParallaxScale;
+    let desiredElev = clampFreeFlyPitch(
+      this.standbyElev +
+        (Math.cos(this.elapsedTime * 0.21) * 0.012 - effectivePtrY * 0.016) * freeParallaxScale
     );
-    const minFreeRadius = this.handZoomEngaged
-      ? HAND_GLOBE_BOUNDS.minZoomDist
-      : MIN_CAMERA_ZOOM_DISTANCE;
-    let desiredRadius = Math.max(minFreeRadius, this.targetCameraZ);
+    let desiredRadius = THREE.MathUtils.clamp(
+      this.targetCameraZ,
+      FREE_FLY_BOUNDS.minOrbitRadius,
+      FREE_FLY_BOUNDS.maxOrbitRadius
+    );
     let smoothPosTime = THREE.MathUtils.lerp(0.28, 0.055, this.currentHandExploreBlend);
 
     let focusRawAz = this.currentCamAzimuth;
@@ -2922,19 +3056,28 @@ export class NeuralCoreScene {
             THREE.MathUtils.smoothstep(this.flightProgress, 0.68, 1.0)
           );
     } else {
-      this.desiredLookAt.copy(this.coreGroup.position);
-      if (!this.isOrbitDragging && !this.handMouseBusy) {
-        const clampedPan = clampStagePanToFrustum({
-          panX: handMotion.stagePanX,
-          panY: handMotion.stagePanY,
-          cameraDistance: this.currentCamRadius,
-          fovDeg: this.camera.fov,
-          aspect: this.camera.aspect
-        });
-        this.desiredLookAt.x -= Math.cos(this.currentCamAzimuth) * clampedPan.panX;
-        this.desiredLookAt.z += Math.sin(this.currentCamAzimuth) * clampedPan.panX;
-        this.desiredLookAt.y += clampedPan.panY;
+      const dPanX = handMotion.stagePanX - this.lastHandPanX;
+      const dPanY = handMotion.stagePanY - this.lastHandPanY;
+      this.lastHandPanX = handMotion.stagePanX;
+      this.lastHandPanY = handMotion.stagePanY;
+      if (
+        !this.isOrbitDragging &&
+        !this.handMouseBusy &&
+        !this.handViewLocked &&
+        Math.hypot(dPanX, dPanY) > 1e-6
+      ) {
+        const panScale = Math.max(0.65, this.currentCamRadius * 0.38);
+        const nextPivot = applyFreeFlyPan(
+          this.freePivotTarget,
+          this.currentCamAzimuth,
+          this.currentCamElev,
+          -dPanX * panScale,
+          dPanY * panScale,
+          coreOriginNow
+        );
+        this.freePivotTarget.set(nextPivot.x, nextPivot.y, nextPivot.z);
       }
+      this.desiredLookAt.copy(this.freePivotTarget);
       this.targetFov = 52.0;
       smoothPosTime = THREE.MathUtils.lerp(0.28, 0.055, this.currentHandExploreBlend);
     }
@@ -3016,15 +3159,32 @@ export class NeuralCoreScene {
       this.flightProgress = 1;
     }
 
+    if (isFreeCamera) {
+      smoothDampVec3(
+        this.currentFreePivot,
+        this.freePivotTarget,
+        this.freePivotVel,
+        smoothLookTime,
+        clampedDt
+      );
+    } else {
+      this.freePivotTarget.copy(coreOriginNow);
+      this.currentFreePivot.copy(coreOriginNow);
+      this.freePivotVel.set(0, 0, 0);
+      this.lastHandPanX = handMotion.stagePanX;
+      this.lastHandPanY = handMotion.stagePanY;
+    }
+
     const prevCamX = this.currentCamPos.x;
     const prevCamY = this.currentCamPos.y;
     const prevCamZ = this.currentCamPos.z;
     const cosEl = Math.cos(this.currentCamElev);
     const coreOrigin = this.coreGroup.position;
+    const pivotOrigin = isFreeCamera ? this.currentFreePivot : coreOrigin;
     this.currentCamPos.set(
-      coreOrigin.x + this.currentCamRadius * cosEl * Math.sin(this.currentCamAzimuth),
-      coreOrigin.y + this.currentCamRadius * Math.sin(this.currentCamElev),
-      coreOrigin.z + this.currentCamRadius * cosEl * Math.cos(this.currentCamAzimuth)
+      pivotOrigin.x + this.currentCamRadius * cosEl * Math.sin(this.currentCamAzimuth),
+      pivotOrigin.y + this.currentCamRadius * Math.sin(this.currentCamElev),
+      pivotOrigin.z + this.currentCamRadius * cosEl * Math.cos(this.currentCamAzimuth)
     );
     this.camPosVel.set(
       (this.currentCamPos.x - prevCamX) / Math.max(0.001, clampedDt),
@@ -3032,19 +3192,25 @@ export class NeuralCoreScene {
       (this.currentCamPos.z - prevCamZ) / Math.max(0.001, clampedDt)
     );
 
-    // Spherical Core-Avoidance Clearance (always safely above camera.near + solid Core assembly)
-    const minCoreClearance =
-      !focusBeacon && this.handZoomEngaged ? HAND_GLOBE_BOUNDS.minZoomDist : 1.95;
+    // Director/Satellite focus retains spherical core clearance; Free-Fly removes the invisible inner wall
+    // and enforces only a soft generous world radius so the user can fly inside and never get lost.
     const camOffset = this.tempVecA.copy(this.currentCamPos).sub(coreOrigin);
     const camCoreDist = camOffset.length();
-    if (camCoreDist < minCoreClearance) {
-      if (camCoreDist < 0.001) {
-        camOffset.set(0, 0.35, 1).normalize();
-      } else {
-        camOffset.divideScalar(camCoreDist);
+    if (!isFreeCamera) {
+      const minCoreClearance = 1.95;
+      if (camCoreDist < minCoreClearance) {
+        if (camCoreDist < 0.001) {
+          camOffset.set(0, 0.35, 1).normalize();
+        } else {
+          camOffset.divideScalar(camCoreDist);
+        }
+        this.currentCamPos.copy(coreOrigin).addScaledVector(camOffset, minCoreClearance);
       }
-      this.currentCamPos.copy(coreOrigin).addScaledVector(camOffset, minCoreClearance);
+    } else if (camCoreDist > FREE_FLY_BOUNDS.maxCamWorldRadius) {
+      camOffset.multiplyScalar(FREE_FLY_BOUNDS.maxCamWorldRadius / camCoreDist);
+      this.currentCamPos.copy(coreOrigin).add(camOffset);
     }
+    const camCoreDistNow = this.currentCamPos.distanceTo(coreOrigin);
 
     // Smooth FOV Transition (with optional subtle kick)
     const desiredFovWithKick = THREE.MathUtils.clamp(this.targetFov - this.snapFovKickDeg, 24.0, 58.0);
@@ -3320,6 +3486,12 @@ export class NeuralCoreScene {
       this.currentUplinkHandshake * (0.018 + 0.026 * Math.sin(this.elapsedTime * 5.0));
 
     // Permanent GPU Shape-Shifting Particle Hologram update & non-destructive Sovereign Core handoff
+    const isExploringNow =
+      isFreeCamera &&
+      (this.isOrbitDragging ||
+        handDirectExplore ||
+        this.currentHandExploreBlend > 0.05 ||
+        this.freePivotTarget.distanceToSquared(coreOrigin) > 0.0025);
     this.hologramSystem.update({
       dt: clampedDt,
       elapsedTime: this.elapsedTime,
@@ -3337,11 +3509,12 @@ export class NeuralCoreScene {
       kineticSpinVel: kf ? kf.spinVel : 0,
       kineticTiltVelX: kf ? kf.tiltVelX : 0,
       kineticTiltVelY: kf ? kf.tiltVelY : 0,
-      handSpinVelY: handMotion.holoSpinVelY,
-      handSpinVelX: handMotion.holoSpinVelX,
+      handSpinVelY: 0,
+      handSpinVelX: 0,
       handExplode: handMotion.explodeLevel,
       handScale: handMotion.hologramScale,
-      handViewLocked: this.handViewLocked
+      handViewLocked: this.handViewLocked,
+      autoSpinScale: computeInteriorAutoSpinScale(camCoreDistNow, isExploringNow)
     });
     const holoPresence = this.hologramSystem.getCoreHandoffPresence();
     const coreHandoffScale = THREE.MathUtils.lerp(
@@ -3393,6 +3566,9 @@ export class NeuralCoreScene {
     (hu.uKineticSpin.value as number) = kineticSpinNorm;
     (hu.uKineticPulse.value as number) = kineticPulse;
     (hu.uBrakeFlash.value as number) = brakeFlash;
+    (hu.uNearPlane.value as number) = this.camera.near;
+    (hu.uCameraCoreDist.value as number) = camCoreDistNow;
+    this.reactorHeartMat.depthWrite = camCoreDistNow > 0.92;
 
     // Machined Iris Shutter Rings: GPU-articulated leaves respond live to breath, speech, cognition, overcharge & kinetic gestures
     const coreHardwareDim =
@@ -3481,6 +3657,7 @@ export class NeuralCoreScene {
       );
       (lu.uApertureAngle.value as number) = apertureNow;
       (lu.uBladeFlutter.value as number) = irisBladeFlutter;
+      (lu.uNearPlane.value as number) = this.camera.near;
     });
 
     // Inner Precision Armillary Meridian Cage
@@ -3582,7 +3759,8 @@ export class NeuralCoreScene {
         ) * coreHandoffAlpha;
     });
 
-    // Billboarded Organic Voice Ribbons in front of solid Reactor Core
+    // Billboarded Organic Voice Ribbons in front of solid Reactor Core (fade gently when camera enters Core)
+    const ribbonInteriorCalm = THREE.MathUtils.smoothstep(camCoreDistNow, 0.45, 0.95);
     this.voiceRibbonGroup.quaternion.copy(this.tempInvCoreQuat).multiply(this.camera.quaternion);
     this.voiceRibbonGroup.scale.setScalar(bootScale);
     this.voiceRibbonMats.forEach((mat, idx) => {
@@ -3592,9 +3770,13 @@ export class NeuralCoreScene {
       (u.uVocalFormant.value as number) = this.vocalFormant;
       (u.uBreathPhase.value as number) = this.vocalBreath;
       (u.uColor.value as THREE.Color).copy(activeAccent);
+      (u.uNearPlane.value as number) = this.camera.near;
       const layerMult = idx === 0 ? 0.96 : 0.58;
       (u.uOpacity.value as number) =
-        this.currentVoiceRibbonPresence * layerMult * (0.68 + this.vocalPulse * 0.78);
+        this.currentVoiceRibbonPresence *
+        ribbonInteriorCalm *
+        layerMult *
+        (0.68 + this.vocalPulse * 0.78);
     });
 
     // Particle Shader Uniforms
