@@ -1,5 +1,5 @@
-import { wrapAngleDeltaPi } from './hand-gestures';
-import type { SpatialHandFrameMessage, SpatialHandId, SpatialHandState } from './spatial-protocol';
+import { OneEuroFilter, wrapAngleDeltaPi } from './hand-gestures';
+import type { SpatialHandFrameMessage, SpatialHandId, SpatialHandPose, SpatialHandState } from './spatial-protocol';
 
 export type SpatialFlightManeuver =
   | 'IDLE'
@@ -11,8 +11,80 @@ export type SpatialFlightManeuver =
   | 'FIST_HOLD'
   | 'LOCKED';
 
+export interface OneEuroFilter3DOptions {
+  minCutoff?: number;
+  beta?: number;
+  dCutoff?: number;
+  /** Scales normalized [-1, 1] coordinates into velocity-adaptive units so beta ~0.04 locks fast motion. */
+  velocityScale?: number;
+}
+
+/**
+ * Single-stage 60 FPS velocity-adaptive 3D One-Euro filter for RH Y-up normalized coordinates.
+ * Defaults (`minCutoff: 1.65`, `beta: 0.04`, `velocityScale: 100`) give strong idle jitter suppression
+ * with fast cutoff lock during deliberate motion.
+ */
+export class OneEuroFilter3D {
+  private readonly fx: OneEuroFilter;
+  private readonly fy: OneEuroFilter;
+  private readonly fz: OneEuroFilter;
+  private readonly velocityScale: number;
+
+  constructor(opts?: OneEuroFilter3DOptions) {
+    const minCutoff =
+      opts?.minCutoff !== undefined && Number.isFinite(opts.minCutoff) && opts.minCutoff > 0
+        ? opts.minCutoff
+        : 1.65;
+    const beta =
+      opts?.beta !== undefined && Number.isFinite(opts.beta) && opts.beta >= 0
+        ? opts.beta
+        : 0.04;
+    const dCutoff =
+      opts?.dCutoff !== undefined && Number.isFinite(opts.dCutoff) && opts.dCutoff > 0
+        ? opts.dCutoff
+        : 1.0;
+    this.velocityScale =
+      opts?.velocityScale !== undefined &&
+      Number.isFinite(opts.velocityScale) &&
+      opts.velocityScale > 0
+        ? opts.velocityScale
+        : 100;
+
+    this.fx = new OneEuroFilter({ minCutoff, beta, dCutoff });
+    this.fy = new OneEuroFilter({ minCutoff, beta, dCutoff });
+    this.fz = new OneEuroFilter({ minCutoff, beta, dCutoff });
+  }
+
+  public reset(): void {
+    this.fx.reset();
+    this.fy.reset();
+    this.fz.reset();
+  }
+
+  public seed(x: number, y: number, z: number): void {
+    this.fx.seed(x * this.velocityScale);
+    this.fy.seed(y * this.velocityScale);
+    this.fz.seed(z * this.velocityScale);
+  }
+
+  public filter(x: number, y: number, z: number, dtSec: number): [number, number, number] {
+    const s = this.velocityScale;
+    const inv = 1 / s;
+    return [
+      this.fx.filter(x * s, dtSec) * inv,
+      this.fy.filter(y * s, dtSec) * inv,
+      this.fz.filter(z * s, dtSec) * inv
+    ];
+  }
+}
+
 export interface SpatialFlightConfig {
   enableHorizonRoll: boolean;
+  oneEuroMinCutoff: number;
+  oneEuroBeta: number;
+  oneEuroDCutoff: number;
+  interpMaxDurationSec: number;
+  handSlotResetMs: number;
   orbitYawGain: number;
   orbitPitchGain: number;
   orbitDeadzone: number;
@@ -29,10 +101,18 @@ export interface SpatialFlightConfig {
   depthGlideGain: number;
   depthDeadzone: number;
   maxDepthStep: number;
+  axisDominanceStartRatio: number;
+  axisDominanceFullRatio: number;
+  spreadDominanceDamp: number;
+  panDominanceDamp: number;
+  twoHandReleaseInertiaDecay: number;
+  twoHandMinReleaseSpeed: number;
+  twoHandMaxReleaseLogZoomSpeed: number;
+  twoHandMaxReleasePanSpeed: number;
+  twoHandMaxReleaseDollySpeed: number;
   rollGain: number;
   rollDeadzone: number;
   maxRollStepRad: number;
-  paceTauSec: number;
   staleFrameTimeoutMs: number;
   fistStationaryRadius: number;
   fistTtsDebounceMs: number;
@@ -74,6 +154,11 @@ export interface SpatialFlightTickOutput {
 
 export const DEFAULT_SPATIAL_FLIGHT_CONFIG: Readonly<SpatialFlightConfig> = {
   enableHorizonRoll: false,
+  oneEuroMinCutoff: 1.65,
+  oneEuroBeta: 0.04,
+  oneEuroDCutoff: 1.0,
+  interpMaxDurationSec: 0.036,
+  handSlotResetMs: 180,
   orbitYawGain: 3.1,
   orbitPitchGain: 2.2,
   orbitDeadzone: 0.0035,
@@ -90,10 +175,18 @@ export const DEFAULT_SPATIAL_FLIGHT_CONFIG: Readonly<SpatialFlightConfig> = {
   depthGlideGain: 0.45,
   depthDeadzone: 0.022,
   maxDepthStep: 0.1,
+  axisDominanceStartRatio: 1.15,
+  axisDominanceFullRatio: 2.15,
+  spreadDominanceDamp: 0.55,
+  panDominanceDamp: 0.58,
+  twoHandReleaseInertiaDecay: 11.5,
+  twoHandMinReleaseSpeed: 0.08,
+  twoHandMaxReleaseLogZoomSpeed: 3.2,
+  twoHandMaxReleasePanSpeed: 3.5,
+  twoHandMaxReleaseDollySpeed: 1.2,
   rollGain: 0.85,
   rollDeadzone: 0.035,
   maxRollStepRad: 0.18,
-  paceTauSec: 0.022,
   staleFrameTimeoutMs: 240,
   fistStationaryRadius: 0.08,
   fistTtsDebounceMs: 25,
@@ -103,20 +196,83 @@ export const DEFAULT_SPATIAL_FLIGHT_CONFIG: Readonly<SpatialFlightConfig> = {
 };
 
 const MIN_SPAN_FLOOR = 0.08;
-const PENDING_ZERO_EPS = 1e-6;
-const VEL_ZERO_EPS = 0.002;
-const BACKLOG_MULT = 2.5;
+const DELTA_ZERO_EPS = 1e-6;
+const ORBIT_VEL_ZERO_EPS = 0.002;
+const TWO_HAND_VEL_ZERO_EPS = 0.006;
+const VEL_EMA_TAU_SEC = 0.025;
 const BROWSER_MOUSE_TAKEOVER_PX = 4;
 
 type ClutchMode = 'NONE' | 'ORBIT_1H' | 'FLY_2H' | 'FIST_1H';
+
+interface SpatialHandSlot {
+  active: boolean;
+  pose: SpatialHandPose;
+  absentMs: number;
+  seeded: boolean;
+  interpFrom: [number, number, number];
+  interpTo: [number, number, number];
+  interpCurrent: [number, number, number];
+  interpElapsedSec: number;
+  interpDurationSec: number;
+  filter: OneEuroFilter3D;
+  filteredPalm: [number, number, number];
+}
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  if (edge1 <= edge0) return x >= edge1 ? 1 : 0;
+  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
 function deadzoneClamp(raw: number, deadzone: number, maxAbs: number): number {
   if (!Number.isFinite(raw) || Math.abs(raw) <= deadzone) return 0;
   return clamp(raw - Math.sign(raw) * deadzone, -maxAbs, maxAbs);
+}
+
+function createHandSlot(config: SpatialFlightConfig): SpatialHandSlot {
+  return {
+    active: false,
+    pose: 'OPEN',
+    absentMs: 0,
+    seeded: false,
+    interpFrom: [0, 0, 0],
+    interpTo: [0, 0, 0],
+    interpCurrent: [0, 0, 0],
+    interpElapsedSec: 0,
+    interpDurationSec: 1 / 30,
+    filter: new OneEuroFilter3D({
+      minCutoff: config.oneEuroMinCutoff,
+      beta: config.oneEuroBeta,
+      dCutoff: config.oneEuroDCutoff
+    }),
+    filteredPalm: [0, 0, 0]
+  };
+}
+
+function resetHandSlot(slot: SpatialHandSlot): void {
+  slot.active = false;
+  slot.pose = 'OPEN';
+  slot.absentMs = 0;
+  slot.seeded = false;
+  slot.interpFrom[0] = 0;
+  slot.interpFrom[1] = 0;
+  slot.interpFrom[2] = 0;
+  slot.interpTo[0] = 0;
+  slot.interpTo[1] = 0;
+  slot.interpTo[2] = 0;
+  slot.interpCurrent[0] = 0;
+  slot.interpCurrent[1] = 0;
+  slot.interpCurrent[2] = 0;
+  slot.interpElapsedSec = 0;
+  slot.interpDurationSec = 1 / 30;
+  slot.filteredPalm[0] = 0;
+  slot.filteredPalm[1] = 0;
+  slot.filteredPalm[2] = 0;
+  slot.filter.reset();
 }
 
 /**
@@ -133,21 +289,26 @@ export function shouldTriggerMouseTakeover(
 }
 
 /**
- * Pure, DOM-free 60 FPS Pinch-Clutch spatial flight mapper consuming 30 Hz `aegis-spatial-bus/v1` frames.
+ * Pure, DOM-free 60 FPS Pinch-Clutch spatial flight mapper consuming unsmoothed 30 Hz `aegis-spatial-bus/v1` frames.
+ * - Runs a single-stage 60 FPS `OneEuroFilter3D` per hand with minimal 30->60 Hz packet interpolation.
  * - Open palms / `POINT` produce strict zero drift (Stage 2 voice-safe).
- * - 1-hand `PINCH` orbits around the movable pivot with critically-damped release inertia.
+ * - 1-hand `PINCH` orbits around the movable pivot with exponential release inertia.
  * - 2-hand `PINCH` drives log zoom dolly-through, camera-relative 3D pan, and subtle deadzoned Z glide
- *   with Horizon Roll strictly disabled by default.
- * - 1-hand stationary `FIST` brakes inertia, triggers TTS barge-in when speaking, or toggles view lock.
+ *   with soft axis dominance and short exponential release coasting (~0.18-0.22s decay).
+ *   Horizon Roll remains strictly disabled by default.
+ * - 1-hand stationary `FIST` instantly brakes all 1H and 2H inertia, triggers TTS barge-in when speaking,
+ *   or toggles view lock.
  */
 export class SpatialFlightController {
   private readonly config: SpatialFlightConfig;
+  private readonly slots: Record<SpatialHandId, SpatialHandSlot>;
 
   private handsCount: 0 | 1 | 2 = 0;
   private timeSinceLastPacketMs = Infinity;
   private prevPacketTsMs: number | null = null;
 
   private clutchMode: ClutchMode = 'NONE';
+  private clutchNeedsAnchor = false;
   private pendingReleaseFocus = false;
 
   // 1-hand pinch orbit state
@@ -160,21 +321,22 @@ export class SpatialFlightController {
   private coastPitchVel = 0;
 
   // 2-hand pinch flight state
+  private flyLeftId: SpatialHandId = 'L';
+  private flyRightId: SpatialHandId = 'R';
   private prevSpan = MIN_SPAN_FLOOR;
   private prevMidX = 0;
   private prevMidY = 0;
   private prevMidZ = 0;
   private prevAngle = 0;
   private activeTwoHandLabel: 'FLY_IN' | 'FLY_OUT' | 'PAN' = 'PAN';
-
-  // Paced pending deltas distributed smoothly across 60-144 FPS ticks
-  private pendingYaw = 0;
-  private pendingPitch = 0;
-  private pendingLogZoom = 0;
-  private pendingDolly = 0;
-  private pendingPanRight = 0;
-  private pendingPanUp = 0;
-  private pendingRoll = 0;
+  private trackedLogZoomVel = 0;
+  private trackedDollyVel = 0;
+  private trackedPanRightVel = 0;
+  private trackedPanUpVel = 0;
+  private coastLogZoomVel = 0;
+  private coastDollyVel = 0;
+  private coastPanRightVel = 0;
+  private coastPanUpVel = 0;
 
   // 1-hand stationary fist state
   private fistHandId: SpatialHandId | null = null;
@@ -192,6 +354,10 @@ export class SpatialFlightController {
       ...DEFAULT_SPATIAL_FLIGHT_CONFIG,
       ...config
     };
+    this.slots = {
+      L: createHandSlot(this.config),
+      R: createHandSlot(this.config)
+    };
   }
 
   public getConfig(): Readonly<SpatialFlightConfig> {
@@ -208,6 +374,11 @@ export class SpatialFlightController {
       return;
     }
 
+    const seenL = this.ingestHandPacket(msg.hands, 'L', packetDtSec);
+    const seenR = this.ingestHandPacket(msg.hands, 'R', packetDtSec);
+    if (!seenL) this.slots.L.active = false;
+    if (!seenR) this.slots.R.active = false;
+
     const pinchingHands: SpatialHandState[] = [];
     const fistHands: SpatialHandState[] = [];
     for (let i = 0; i < msg.hands.length; i++) {
@@ -222,194 +393,76 @@ export class SpatialFlightController {
     // Priority 1: 2-Hand PINCH (continuous 6-DoF free-fly with horizon roll off by default)
     if (pinchingHands.length >= 2) {
       this.resetFistState();
-      this.coastYawVel = 0;
-      this.coastPitchVel = 0;
+      this.clearAllCoastVelocities();
       this.trackedYawVel = 0;
       this.trackedPitchVel = 0;
-      this.pendingYaw = 0;
-      this.pendingPitch = 0;
       this.orbitHandId = null;
 
       if (opts.viewLocked) {
         this.clutchMode = 'NONE';
-        this.clearPendingMotion();
+        this.clutchNeedsAnchor = false;
+        this.clearTwoHandTrackedVelocities();
         return;
       }
 
-      const sorted = pinchingHands.slice(0, 2).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-      const hL = sorted[0];
-      const hR = sorted[1];
-      const pL = hL.palm;
-      const pR = hR.palm;
+      const sorted = pinchingHands
+        .slice(0, 2)
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      const nextLeftId = sorted[0].id;
+      const nextRightId = sorted[1].id;
 
-      const span = Math.max(MIN_SPAN_FLOOR, Math.hypot(pR[0] - pL[0], pR[1] - pL[1]));
-      const midX = (pL[0] + pR[0]) * 0.5;
-      const midY = (pL[1] + pR[1]) * 0.5;
-      const midZ = (pL[2] + pR[2]) * 0.5;
-      const angle = Math.atan2(pR[1] - pL[1], pR[0] - pL[0]);
-
-      if (this.clutchMode !== 'FLY_2H') {
-        this.prevSpan = span;
-        this.prevMidX = midX;
-        this.prevMidY = midY;
-        this.prevMidZ = midZ;
-        this.prevAngle = angle;
+      if (
+        this.clutchMode !== 'FLY_2H' ||
+        this.flyLeftId !== nextLeftId ||
+        this.flyRightId !== nextRightId
+      ) {
+        this.flyLeftId = nextLeftId;
+        this.flyRightId = nextRightId;
         this.clutchMode = 'FLY_2H';
+        this.clutchNeedsAnchor = true;
         this.activeTwoHandLabel = 'PAN';
         this.pendingReleaseFocus = true;
-        return;
+        this.clearTwoHandTrackedVelocities();
       }
-
-      const rawLog = Math.log(span / this.prevSpan);
-      const maxLogInput = this.config.maxLogZoomStep / Math.max(1e-4, this.config.spreadLogGain);
-      const dLog =
-        -deadzoneClamp(rawLog, this.config.spreadLogDeadzone, maxLogInput) * this.config.spreadLogGain;
-
-      const maxPanInput = this.config.maxPanStep / Math.max(1e-4, this.config.panGain);
-      const dPanRight =
-        -deadzoneClamp(midX - this.prevMidX, this.config.panDeadzone, maxPanInput) * this.config.panGain;
-      const dPanUp =
-        -deadzoneClamp(midY - this.prevMidY, this.config.panDeadzone, maxPanInput) * this.config.panGain;
-
-      const maxDepthInput = this.config.maxDepthStep / Math.max(1e-4, this.config.depthGlideGain);
-      const dDolly =
-        -deadzoneClamp(midZ - this.prevMidZ, this.config.depthDeadzone, maxDepthInput) *
-        this.config.depthGlideGain;
-
-      let dRoll = 0;
-      if (this.config.enableHorizonRoll) {
-        const rawAngle = wrapAngleDeltaPi(angle - this.prevAngle);
-        const maxRollInput = this.config.maxRollStepRad / Math.max(1e-4, this.config.rollGain);
-        dRoll =
-          deadzoneClamp(rawAngle, this.config.rollDeadzone, maxRollInput) * this.config.rollGain;
-      }
-
-      this.pendingLogZoom = clamp(
-        this.pendingLogZoom + dLog,
-        -this.config.maxLogZoomStep * BACKLOG_MULT,
-        this.config.maxLogZoomStep * BACKLOG_MULT
-      );
-      this.pendingPanRight = clamp(
-        this.pendingPanRight + dPanRight,
-        -this.config.maxPanStep * BACKLOG_MULT,
-        this.config.maxPanStep * BACKLOG_MULT
-      );
-      this.pendingPanUp = clamp(
-        this.pendingPanUp + dPanUp,
-        -this.config.maxPanStep * BACKLOG_MULT,
-        this.config.maxPanStep * BACKLOG_MULT
-      );
-      this.pendingDolly = clamp(
-        this.pendingDolly + dDolly,
-        -this.config.maxDepthStep * BACKLOG_MULT,
-        this.config.maxDepthStep * BACKLOG_MULT
-      );
-      this.pendingRoll = this.config.enableHorizonRoll
-        ? clamp(
-            this.pendingRoll + dRoll,
-            -this.config.maxRollStepRad * BACKLOG_MULT,
-            this.config.maxRollStepRad * BACKLOG_MULT
-          )
-        : 0;
-
-      if (dLog < -0.002 || dDolly < -0.002) {
-        this.activeTwoHandLabel = 'FLY_IN';
-      } else if (dLog > 0.002 || dDolly > 0.002) {
-        this.activeTwoHandLabel = 'FLY_OUT';
-      } else if (Math.hypot(dPanRight, dPanUp) > 0.003) {
-        this.activeTwoHandLabel = 'PAN';
-      }
-
-      this.prevSpan = span;
-      this.prevMidX = midX;
-      this.prevMidY = midY;
-      this.prevMidZ = midZ;
-      this.prevAngle = angle;
       return;
     }
 
     // Priority 2: 1-Hand PINCH (360 deg orbit around freePivotPos with release inertia)
     if (pinchingHands.length === 1) {
       this.resetFistState();
-      this.coastYawVel = 0;
-      this.coastPitchVel = 0;
-      this.pendingLogZoom = 0;
-      this.pendingDolly = 0;
-      this.pendingPanRight = 0;
-      this.pendingPanUp = 0;
-      this.pendingRoll = 0;
+      this.clearAllCoastVelocities();
+      this.clearTwoHandTrackedVelocities();
 
       if (opts.viewLocked) {
         this.clutchMode = 'NONE';
+        this.clutchNeedsAnchor = false;
         this.orbitHandId = null;
         this.trackedYawVel = 0;
         this.trackedPitchVel = 0;
-        this.clearPendingMotion();
         return;
       }
 
       const hand = pinchingHands[0];
-      const px = hand.palm[0];
-      const py = hand.palm[1];
-
       if (this.clutchMode !== 'ORBIT_1H' || this.orbitHandId !== hand.id) {
-        this.prevOrbitX = px;
-        this.prevOrbitY = py;
         this.orbitHandId = hand.id;
         this.clutchMode = 'ORBIT_1H';
+        this.clutchNeedsAnchor = true;
         this.trackedYawVel = 0;
         this.trackedPitchVel = 0;
         this.pendingReleaseFocus = true;
-        return;
       }
-
-      const maxYawInput = this.config.maxOrbitStepRad / Math.max(1e-4, this.config.orbitYawGain);
-      const maxPitchInput = this.config.maxOrbitStepRad / Math.max(1e-4, this.config.orbitPitchGain);
-      const dYaw =
-        -deadzoneClamp(px - this.prevOrbitX, this.config.orbitDeadzone, maxYawInput) *
-        this.config.orbitYawGain;
-      const dPitch =
-        -deadzoneClamp(py - this.prevOrbitY, this.config.orbitDeadzone, maxPitchInput) *
-        this.config.orbitPitchGain;
-
-      this.pendingYaw = clamp(
-        this.pendingYaw + dYaw,
-        -this.config.maxOrbitStepRad * BACKLOG_MULT,
-        this.config.maxOrbitStepRad * BACKLOG_MULT
-      );
-      this.pendingPitch = clamp(
-        this.pendingPitch + dPitch,
-        -this.config.maxOrbitStepRad * BACKLOG_MULT,
-        this.config.maxOrbitStepRad * BACKLOG_MULT
-      );
-
-      const instYawVel = clamp(
-        dYaw / packetDtSec,
-        -this.config.orbitMaxReleaseSpeed,
-        this.config.orbitMaxReleaseSpeed
-      );
-      const instPitchVel = clamp(
-        dPitch / packetDtSec,
-        -this.config.orbitMaxReleaseSpeed,
-        this.config.orbitMaxReleaseSpeed
-      );
-      this.trackedYawVel = this.trackedYawVel * 0.45 + instYawVel * 0.55;
-      this.trackedPitchVel = this.trackedPitchVel * 0.45 + instPitchVel * 0.55;
-
-      this.prevOrbitX = px;
-      this.prevOrbitY = py;
       return;
     }
 
-    // Priority 3: 1-Hand Stationary FIST (brake inertia, TTS barge-in, lock/unlock even while locked)
+    // Priority 3: 1-Hand Stationary FIST (instant brake for all 1H & 2H inertia, TTS barge-in, lock/unlock)
     if (fistHands.length === 1) {
-      this.coastYawVel = 0;
-      this.coastPitchVel = 0;
+      this.clearAllCoastVelocities();
+      this.clearTwoHandTrackedVelocities();
       this.trackedYawVel = 0;
       this.trackedPitchVel = 0;
       this.orbitHandId = null;
+      this.clutchNeedsAnchor = false;
       this.pendingReleaseFocus = false;
-      this.clearPendingMotion();
 
       const hand = fistHands[0];
       const fx = hand.palm[0];
@@ -441,7 +494,7 @@ export class SpatialFlightController {
       return;
     }
 
-    // Priority 4: Open Palms / POINT / 0 Hands (strict neutral, zero drift)
+    // Priority 4: Open Palms / POINT / 0 Hands (release clutch cleanly into optional short inertia)
     this.releaseCurrentClutch(opts.viewLocked);
   }
 
@@ -455,6 +508,8 @@ export class SpatialFlightController {
       this.resetTransient();
       return this.emptyOutput(opts.viewLocked ? 'LOCKED' : 'IDLE');
     }
+
+    this.advanceSlotFilters(dt, dtMs);
 
     if (this.timeSinceLastPacketMs > this.config.staleFrameTimeoutMs && this.clutchMode !== 'NONE') {
       this.releaseCurrentClutch(opts.viewLocked);
@@ -494,11 +549,11 @@ export class SpatialFlightController {
         : 0;
 
     if (opts.viewLocked) {
-      this.clearPendingMotion();
-      this.coastYawVel = 0;
-      this.coastPitchVel = 0;
+      this.clearAllCoastVelocities();
+      this.clearTwoHandTrackedVelocities();
       this.trackedYawVel = 0;
       this.trackedPitchVel = 0;
+      this.clutchNeedsAnchor = false;
       this.pendingReleaseFocus = false;
       return {
         ...this.emptyOutput('LOCKED'),
@@ -509,44 +564,231 @@ export class SpatialFlightController {
       };
     }
 
-    const alpha = 1 - Math.exp(-dt / Math.max(0.004, this.config.paceTauSec));
-    let yawDelta = this.consumePending('pendingYaw', alpha);
-    let pitchDelta = this.consumePending('pendingPitch', alpha);
-    const logZoomDelta = this.consumePending('pendingLogZoom', alpha);
-    const dollyDelta = this.consumePending('pendingDolly', alpha);
+    let yawDelta = 0;
+    let pitchDelta = 0;
+    let logZoomDelta = 0;
+    let dollyDelta = 0;
+    let panRight = 0;
+    let panUp = 0;
+    let rollDelta = 0;
+    let orbitCoasting = false;
+    let twoHandCoasting = false;
+
     const panScale = clamp(
       Number.isFinite(opts.panSpeedScale) ? (opts.panSpeedScale as number) : 1.0,
       0.25,
       2.5
     );
-    const panRight = this.consumePending('pendingPanRight', alpha) * panScale;
-    const panUp = this.consumePending('pendingPanUp', alpha) * panScale;
-    const emittedRoll = this.consumePending('pendingRoll', alpha);
-    const rollDelta = this.config.enableHorizonRoll ? emittedRoll : 0;
+    const dtScale = dt * 30;
+    const velBlend = 1 - Math.exp(-dt / VEL_EMA_TAU_SEC);
 
-    const coastSpeed = Math.hypot(this.coastYawVel, this.coastPitchVel);
-    let coasting = false;
-    if (this.clutchMode === 'NONE' && coastSpeed > VEL_ZERO_EPS) {
-      coasting = true;
-      yawDelta += this.coastYawVel * dt;
-      pitchDelta += this.coastPitchVel * dt;
-      const damp = Math.exp(-this.config.orbitReleaseInertiaDecay * dt);
-      this.coastYawVel *= damp;
-      this.coastPitchVel *= damp;
-      if (Math.hypot(this.coastYawVel, this.coastPitchVel) <= VEL_ZERO_EPS) {
-        this.coastYawVel = 0;
-        this.coastPitchVel = 0;
+    if (this.clutchMode === 'FLY_2H') {
+      const slotL = this.slots[this.flyLeftId];
+      const slotR = this.slots[this.flyRightId];
+      const pL = slotL.filteredPalm;
+      const pR = slotR.filteredPalm;
+      const span = Math.max(MIN_SPAN_FLOOR, Math.hypot(pR[0] - pL[0], pR[1] - pL[1]));
+      const midX = (pL[0] + pR[0]) * 0.5;
+      const midY = (pL[1] + pR[1]) * 0.5;
+      const midZ = (pL[2] + pR[2]) * 0.5;
+      const angle = Math.atan2(pR[1] - pL[1], pR[0] - pL[0]);
+
+      if (this.clutchNeedsAnchor) {
+        this.prevSpan = span;
+        this.prevMidX = midX;
+        this.prevMidY = midY;
+        this.prevMidZ = midZ;
+        this.prevAngle = angle;
+        this.clutchNeedsAnchor = false;
+      } else {
+        const rawLog = Math.log(span / this.prevSpan);
+        const maxLogInput = this.config.maxLogZoomStep / Math.max(1e-4, this.config.spreadLogGain);
+        const rawDLog =
+          -deadzoneClamp(rawLog, this.config.spreadLogDeadzone * dtScale, maxLogInput) *
+          this.config.spreadLogGain;
+
+        const maxPanInput = this.config.maxPanStep / Math.max(1e-4, this.config.panGain);
+        const rawDPanRight =
+          -deadzoneClamp(midX - this.prevMidX, this.config.panDeadzone * dtScale, maxPanInput) *
+          this.config.panGain;
+        const rawDPanUp =
+          -deadzoneClamp(midY - this.prevMidY, this.config.panDeadzone * dtScale, maxPanInput) *
+          this.config.panGain;
+
+        const maxDepthInput = this.config.maxDepthStep / Math.max(1e-4, this.config.depthGlideGain);
+        const rawDDolly =
+          -deadzoneClamp(midZ - this.prevMidZ, this.config.depthDeadzone * dtScale, maxDepthInput) *
+          this.config.depthGlideGain;
+
+        // Soft axis dominance: keep straight zoom/dolly locked on rail and prevent pan jitter from zooming
+        const spreadEnergy = Math.abs(rawDLog);
+        const panEnergy = Math.hypot(rawDPanRight, rawDPanUp);
+        const spreadDomStrength =
+          spreadEnergy > DELTA_ZERO_EPS
+            ? smoothstep(
+                this.config.axisDominanceStartRatio,
+                this.config.axisDominanceFullRatio,
+                spreadEnergy / Math.max(panEnergy, DELTA_ZERO_EPS)
+              )
+            : 0;
+        const panDomStrength =
+          panEnergy > DELTA_ZERO_EPS
+            ? smoothstep(
+                this.config.axisDominanceStartRatio,
+                this.config.axisDominanceFullRatio,
+                panEnergy / Math.max(spreadEnergy, DELTA_ZERO_EPS)
+              )
+            : 0;
+
+        logZoomDelta = rawDLog * (1 - this.config.panDominanceDamp * panDomStrength) || 0;
+        const basePanRight =
+          rawDPanRight * (1 - this.config.spreadDominanceDamp * spreadDomStrength) || 0;
+        const basePanUp =
+          rawDPanUp * (1 - this.config.spreadDominanceDamp * spreadDomStrength) || 0;
+        dollyDelta =
+          rawDDolly *
+            (1 - this.config.spreadDominanceDamp * spreadDomStrength) *
+            (1 - this.config.panDominanceDamp * panDomStrength) || 0;
+
+        panRight = basePanRight * panScale || 0;
+        panUp = basePanUp * panScale || 0;
+
+        if (this.config.enableHorizonRoll) {
+          const rawAngle = wrapAngleDeltaPi(angle - this.prevAngle);
+          const maxRollInput = this.config.maxRollStepRad / Math.max(1e-4, this.config.rollGain);
+          rollDelta =
+            deadzoneClamp(rawAngle, this.config.rollDeadzone * dtScale, maxRollInput) *
+            this.config.rollGain;
+        }
+
+        const instLogZoomVel = clamp(
+          logZoomDelta / dt,
+          -this.config.twoHandMaxReleaseLogZoomSpeed,
+          this.config.twoHandMaxReleaseLogZoomSpeed
+        );
+        const instDollyVel = clamp(
+          dollyDelta / dt,
+          -this.config.twoHandMaxReleaseDollySpeed,
+          this.config.twoHandMaxReleaseDollySpeed
+        );
+        const instPanRightVel = clamp(
+          basePanRight / dt,
+          -this.config.twoHandMaxReleasePanSpeed,
+          this.config.twoHandMaxReleasePanSpeed
+        );
+        const instPanUpVel = clamp(
+          basePanUp / dt,
+          -this.config.twoHandMaxReleasePanSpeed,
+          this.config.twoHandMaxReleasePanSpeed
+        );
+
+        this.trackedLogZoomVel += (instLogZoomVel - this.trackedLogZoomVel) * velBlend;
+        this.trackedDollyVel += (instDollyVel - this.trackedDollyVel) * velBlend;
+        this.trackedPanRightVel += (instPanRightVel - this.trackedPanRightVel) * velBlend;
+        this.trackedPanUpVel += (instPanUpVel - this.trackedPanUpVel) * velBlend;
+
+        const outSpreadMag = Math.abs(logZoomDelta) + Math.abs(dollyDelta);
+        const outPanMag = Math.hypot(basePanRight, basePanUp);
+        if (outSpreadMag > 0.001 && outSpreadMag >= outPanMag) {
+          this.activeTwoHandLabel = logZoomDelta + dollyDelta <= 0 ? 'FLY_IN' : 'FLY_OUT';
+        } else if (outPanMag > 0.0015) {
+          this.activeTwoHandLabel = 'PAN';
+        }
+
+        this.prevSpan = span;
+        this.prevMidX = midX;
+        this.prevMidY = midY;
+        this.prevMidZ = midZ;
+        this.prevAngle = angle;
+      }
+    } else if (this.clutchMode === 'ORBIT_1H' && this.orbitHandId !== null) {
+      const palm = this.slots[this.orbitHandId].filteredPalm;
+      const px = palm[0];
+      const py = palm[1];
+
+      if (this.clutchNeedsAnchor) {
+        this.prevOrbitX = px;
+        this.prevOrbitY = py;
+        this.clutchNeedsAnchor = false;
+      } else {
+        const maxYawInput = this.config.maxOrbitStepRad / Math.max(1e-4, this.config.orbitYawGain);
+        const maxPitchInput = this.config.maxOrbitStepRad / Math.max(1e-4, this.config.orbitPitchGain);
+        yawDelta =
+          -deadzoneClamp(px - this.prevOrbitX, this.config.orbitDeadzone * dtScale, maxYawInput) *
+          this.config.orbitYawGain;
+        pitchDelta =
+          -deadzoneClamp(py - this.prevOrbitY, this.config.orbitDeadzone * dtScale, maxPitchInput) *
+          this.config.orbitPitchGain;
+
+        const instYawVel = clamp(
+          yawDelta / dt,
+          -this.config.orbitMaxReleaseSpeed,
+          this.config.orbitMaxReleaseSpeed
+        );
+        const instPitchVel = clamp(
+          pitchDelta / dt,
+          -this.config.orbitMaxReleaseSpeed,
+          this.config.orbitMaxReleaseSpeed
+        );
+        this.trackedYawVel += (instYawVel - this.trackedYawVel) * velBlend;
+        this.trackedPitchVel += (instPitchVel - this.trackedPitchVel) * velBlend;
+
+        this.prevOrbitX = px;
+        this.prevOrbitY = py;
+      }
+    } else if (this.clutchMode === 'NONE') {
+      const orbitSpeed = Math.hypot(this.coastYawVel, this.coastPitchVel);
+      if (orbitSpeed > ORBIT_VEL_ZERO_EPS) {
+        orbitCoasting = true;
+        yawDelta = this.coastYawVel * dt;
+        pitchDelta = this.coastPitchVel * dt;
+        const damp = Math.exp(-this.config.orbitReleaseInertiaDecay * dt);
+        this.coastYawVel *= damp;
+        this.coastPitchVel *= damp;
+        if (Math.hypot(this.coastYawVel, this.coastPitchVel) <= ORBIT_VEL_ZERO_EPS) {
+          this.coastYawVel = 0;
+          this.coastPitchVel = 0;
+        }
+      }
+
+      const twoHandSpeed = Math.hypot(
+        this.coastLogZoomVel,
+        this.coastDollyVel,
+        this.coastPanRightVel,
+        this.coastPanUpVel
+      );
+      if (twoHandSpeed > TWO_HAND_VEL_ZERO_EPS) {
+        twoHandCoasting = true;
+        logZoomDelta = this.coastLogZoomVel * dt;
+        dollyDelta = this.coastDollyVel * dt;
+        panRight = this.coastPanRightVel * dt * panScale;
+        panUp = this.coastPanUpVel * dt * panScale;
+        const damp2H = Math.exp(-this.config.twoHandReleaseInertiaDecay * dt);
+        this.coastLogZoomVel *= damp2H;
+        this.coastDollyVel *= damp2H;
+        this.coastPanRightVel *= damp2H;
+        this.coastPanUpVel *= damp2H;
+        if (
+          Math.hypot(
+            this.coastLogZoomVel,
+            this.coastDollyVel,
+            this.coastPanRightVel,
+            this.coastPanUpVel
+          ) <= TWO_HAND_VEL_ZERO_EPS
+        ) {
+          this.clearTwoHandCoastVelocities();
+        }
       }
     }
 
     const hasMotion =
-      Math.abs(yawDelta) > PENDING_ZERO_EPS ||
-      Math.abs(pitchDelta) > PENDING_ZERO_EPS ||
-      Math.abs(logZoomDelta) > PENDING_ZERO_EPS ||
-      Math.abs(dollyDelta) > PENDING_ZERO_EPS ||
-      Math.abs(panRight) > PENDING_ZERO_EPS ||
-      Math.abs(panUp) > PENDING_ZERO_EPS ||
-      Math.abs(rollDelta) > PENDING_ZERO_EPS;
+      Math.abs(yawDelta) > DELTA_ZERO_EPS ||
+      Math.abs(pitchDelta) > DELTA_ZERO_EPS ||
+      Math.abs(logZoomDelta) > DELTA_ZERO_EPS ||
+      Math.abs(dollyDelta) > DELTA_ZERO_EPS ||
+      Math.abs(panRight) > DELTA_ZERO_EPS ||
+      Math.abs(panUp) > DELTA_ZERO_EPS ||
+      Math.abs(rollDelta) > DELTA_ZERO_EPS;
 
     const activeFlight =
       this.clutchMode === 'ORBIT_1H' || this.clutchMode === 'FLY_2H' || hasMotion;
@@ -556,19 +798,12 @@ export class SpatialFlightController {
       this.pendingReleaseFocus = false;
     }
 
-    const hasTwoHandDrain =
-      Math.abs(logZoomDelta) > PENDING_ZERO_EPS ||
-      Math.abs(dollyDelta) > PENDING_ZERO_EPS ||
-      Math.abs(panRight) > PENDING_ZERO_EPS ||
-      Math.abs(panUp) > PENDING_ZERO_EPS ||
-      Math.abs(rollDelta) > PENDING_ZERO_EPS;
-
     let maneuver: SpatialFlightManeuver;
     if (this.clutchMode === 'FIST_1H') {
       maneuver = 'FIST_HOLD';
-    } else if (this.clutchMode === 'FLY_2H' || hasTwoHandDrain) {
+    } else if (this.clutchMode === 'FLY_2H' || twoHandCoasting) {
       maneuver = this.activeTwoHandLabel;
-    } else if (this.clutchMode === 'ORBIT_1H' || coasting) {
+    } else if (this.clutchMode === 'ORBIT_1H' || orbitCoasting) {
       maneuver = 'ORBIT';
     } else if (this.handsCount > 0) {
       maneuver = 'NEUTRAL';
@@ -602,8 +837,83 @@ export class SpatialFlightController {
     this.cooldownRemainingMs = 0;
   }
 
+  private ingestHandPacket(
+    hands: SpatialHandState[],
+    id: SpatialHandId,
+    packetDtSec: number
+  ): boolean {
+    const hand = hands.find((h) => h.id === id);
+    if (!hand) return false;
+
+    const slot = this.slots[id];
+    const [rx, ry, rz] = hand.palm;
+    slot.active = true;
+    slot.pose = hand.pose;
+    slot.absentMs = 0;
+
+    if (!slot.seeded) {
+      slot.seeded = true;
+      slot.interpFrom[0] = rx;
+      slot.interpFrom[1] = ry;
+      slot.interpFrom[2] = rz;
+      slot.interpTo[0] = rx;
+      slot.interpTo[1] = ry;
+      slot.interpTo[2] = rz;
+      slot.interpCurrent[0] = rx;
+      slot.interpCurrent[1] = ry;
+      slot.interpCurrent[2] = rz;
+      slot.interpElapsedSec = 0;
+      slot.interpDurationSec = clamp(packetDtSec, 1 / 120, this.config.interpMaxDurationSec);
+      slot.filteredPalm[0] = rx;
+      slot.filteredPalm[1] = ry;
+      slot.filteredPalm[2] = rz;
+      slot.filter.seed(rx, ry, rz);
+      return true;
+    }
+
+    slot.interpFrom[0] = slot.interpCurrent[0];
+    slot.interpFrom[1] = slot.interpCurrent[1];
+    slot.interpFrom[2] = slot.interpCurrent[2];
+    slot.interpTo[0] = rx;
+    slot.interpTo[1] = ry;
+    slot.interpTo[2] = rz;
+    slot.interpElapsedSec = 0;
+    slot.interpDurationSec = clamp(packetDtSec, 1 / 120, this.config.interpMaxDurationSec);
+    return true;
+  }
+
+  private advanceSlotFilters(dtSec: number, dtMs: number): void {
+    for (const id of ['L', 'R'] as const) {
+      const slot = this.slots[id];
+      if (!slot.active) {
+        if (slot.seeded) {
+          slot.absentMs += dtMs;
+          if (slot.absentMs >= this.config.handSlotResetMs) {
+            resetHandSlot(slot);
+          }
+        }
+        continue;
+      }
+
+      slot.interpElapsedSec += dtSec;
+      const u = clamp(slot.interpElapsedSec / Math.max(1 / 120, slot.interpDurationSec), 0, 1);
+      const ix = slot.interpFrom[0] + (slot.interpTo[0] - slot.interpFrom[0]) * u;
+      const iy = slot.interpFrom[1] + (slot.interpTo[1] - slot.interpFrom[1]) * u;
+      const iz = slot.interpFrom[2] + (slot.interpTo[2] - slot.interpFrom[2]) * u;
+      slot.interpCurrent[0] = ix;
+      slot.interpCurrent[1] = iy;
+      slot.interpCurrent[2] = iz;
+
+      const filtered = slot.filter.filter(ix, iy, iz, dtSec);
+      slot.filteredPalm[0] = filtered[0];
+      slot.filteredPalm[1] = filtered[1];
+      slot.filteredPalm[2] = filtered[2];
+    }
+  }
+
   private releaseCurrentClutch(viewLocked: boolean): void {
     if (this.clutchMode === 'ORBIT_1H' && !viewLocked) {
+      this.clearTwoHandCoastVelocities();
       const releaseSpeed = Math.hypot(this.trackedYawVel, this.trackedPitchVel);
       if (releaseSpeed >= this.config.orbitMinReleaseSpeed) {
         this.coastYawVel = clamp(
@@ -620,40 +930,83 @@ export class SpatialFlightController {
         this.coastYawVel = 0;
         this.coastPitchVel = 0;
       }
-    } else if (this.clutchMode === 'FLY_2H') {
-      // Zero coast after 2-hand fly so interior exploration stops rock-solid
+    } else if (this.clutchMode === 'FLY_2H' && !viewLocked) {
       this.coastYawVel = 0;
       this.coastPitchVel = 0;
+      const speed2H = Math.hypot(
+        this.trackedLogZoomVel,
+        this.trackedDollyVel,
+        this.trackedPanRightVel,
+        this.trackedPanUpVel
+      );
+      if (speed2H >= this.config.twoHandMinReleaseSpeed) {
+        this.coastLogZoomVel = clamp(
+          this.trackedLogZoomVel,
+          -this.config.twoHandMaxReleaseLogZoomSpeed,
+          this.config.twoHandMaxReleaseLogZoomSpeed
+        );
+        this.coastDollyVel = clamp(
+          this.trackedDollyVel,
+          -this.config.twoHandMaxReleaseDollySpeed,
+          this.config.twoHandMaxReleaseDollySpeed
+        );
+        this.coastPanRightVel = clamp(
+          this.trackedPanRightVel,
+          -this.config.twoHandMaxReleasePanSpeed,
+          this.config.twoHandMaxReleasePanSpeed
+        );
+        this.coastPanUpVel = clamp(
+          this.trackedPanUpVel,
+          -this.config.twoHandMaxReleasePanSpeed,
+          this.config.twoHandMaxReleasePanSpeed
+        );
+      } else {
+        this.clearTwoHandCoastVelocities();
+      }
     }
 
     this.clutchMode = 'NONE';
+    this.clutchNeedsAnchor = false;
     this.orbitHandId = null;
     this.trackedYawVel = 0;
     this.trackedPitchVel = 0;
+    this.clearTwoHandTrackedVelocities();
     this.pendingReleaseFocus = false;
     this.resetFistState();
   }
 
   private resetTransient(): void {
     this.clutchMode = 'NONE';
+    this.clutchNeedsAnchor = false;
     this.pendingReleaseFocus = false;
     this.orbitHandId = null;
     this.trackedYawVel = 0;
     this.trackedPitchVel = 0;
-    this.coastYawVel = 0;
-    this.coastPitchVel = 0;
-    this.clearPendingMotion();
+    this.clearTwoHandTrackedVelocities();
+    this.clearAllCoastVelocities();
+    resetHandSlot(this.slots.L);
+    resetHandSlot(this.slots.R);
     this.resetFistState();
   }
 
-  private clearPendingMotion(): void {
-    this.pendingYaw = 0;
-    this.pendingPitch = 0;
-    this.pendingLogZoom = 0;
-    this.pendingDolly = 0;
-    this.pendingPanRight = 0;
-    this.pendingPanUp = 0;
-    this.pendingRoll = 0;
+  private clearTwoHandTrackedVelocities(): void {
+    this.trackedLogZoomVel = 0;
+    this.trackedDollyVel = 0;
+    this.trackedPanRightVel = 0;
+    this.trackedPanUpVel = 0;
+  }
+
+  private clearTwoHandCoastVelocities(): void {
+    this.coastLogZoomVel = 0;
+    this.coastDollyVel = 0;
+    this.coastPanRightVel = 0;
+    this.coastPanUpVel = 0;
+  }
+
+  private clearAllCoastVelocities(): void {
+    this.coastYawVel = 0;
+    this.coastPitchVel = 0;
+    this.clearTwoHandCoastVelocities();
   }
 
   private resetFistState(): void {
@@ -675,28 +1028,6 @@ export class SpatialFlightController {
       return 1 / 30;
     }
     return clamp((tsMs - prev) / 1000, 0.016, 0.08);
-  }
-
-  private consumePending(
-    field:
-      | 'pendingYaw'
-      | 'pendingPitch'
-      | 'pendingLogZoom'
-      | 'pendingDolly'
-      | 'pendingPanRight'
-      | 'pendingPanUp'
-      | 'pendingRoll',
-    alpha: number
-  ): number {
-    const cur = this[field];
-    if (Math.abs(cur) <= PENDING_ZERO_EPS) {
-      this[field] = 0;
-      return 0;
-    }
-    const emitted = cur * alpha;
-    const rem = cur - emitted;
-    this[field] = Math.abs(rem) <= PENDING_ZERO_EPS ? 0 : rem;
-    return emitted;
   }
 
   private emptyOutput(maneuver: SpatialFlightManeuver): SpatialFlightTickOutput {

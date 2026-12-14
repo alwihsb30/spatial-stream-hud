@@ -573,6 +573,7 @@ export class NeuralCoreScene {
   private handViewLocked = false;
   private handMouseBusy = false;
   private currentHandExploreBlend = 0;
+  private currentNativeSpatialBlend = 0;
   private spatialFlightHoldSec = 0;
   private targetHandOrbitTimeScale = 1.0;
   private currentHandOrbitTimeScale = 1.0;
@@ -2193,6 +2194,7 @@ export class NeuralCoreScene {
   public recenterHandStage(): void {
     this.handViewLocked = false;
     this.currentHandExploreBlend = 0;
+    this.currentNativeSpatialBlend = 0;
     this.spatialFlightHoldSec = 0;
     this.targetHandOrbitTimeScale = 1.0;
     this.handSmoother.resetAll();
@@ -2211,6 +2213,7 @@ export class NeuralCoreScene {
   public resetHandControls(): void {
     this.handViewLocked = false;
     this.currentHandExploreBlend = 0;
+    this.currentNativeSpatialBlend = 0;
     this.spatialFlightHoldSec = 0;
     this.targetHandOrbitTimeScale = 1.0;
     this.lastHandPanX = 0;
@@ -2276,7 +2279,10 @@ export class NeuralCoreScene {
       applied = true;
     }
     if (applied) {
-      this.spatialFlightHoldSec = 0.2;
+      this.spatialFlightHoldSec = 0.22;
+      if (!this.isOrbitDragging) {
+        this.currentNativeSpatialBlend = Math.max(this.currentNativeSpatialBlend, 0.85);
+      }
     }
   }
 
@@ -2438,6 +2444,8 @@ export class NeuralCoreScene {
 
   public beginOrbitDrag(): void {
     this.isOrbitDragging = true;
+    this.spatialFlightHoldSec = 0;
+    this.currentNativeSpatialBlend = 0;
   }
 
   public addOrbitDelta(dx: number, dy: number): void {
@@ -2842,6 +2850,23 @@ export class NeuralCoreScene {
     const pivotOffsetSq = this.freePivotTarget.distanceToSquared(coreOriginNow);
 
     this.spatialFlightHoldSec = Math.max(0, this.spatialFlightHoldSec - clampedDt);
+    const nativeSpatialActive =
+      isFreeCamera &&
+      !this.isOrbitDragging &&
+      !this.handMouseBusy &&
+      !this.handViewLocked &&
+      this.spatialFlightHoldSec > 0;
+    const targetNativeSpatialBlend = nativeSpatialActive ? 1 : 0;
+    const nativeBlendRate =
+      targetNativeSpatialBlend > this.currentNativeSpatialBlend
+        ? 1 - Math.exp(-42 * clampedDt)
+        : 1 - Math.exp(-6.0 * clampedDt);
+    this.currentNativeSpatialBlend +=
+      (targetNativeSpatialBlend - this.currentNativeSpatialBlend) * nativeBlendRate;
+    if (this.currentNativeSpatialBlend < 0.002 && targetNativeSpatialBlend === 0) {
+      this.currentNativeSpatialBlend = 0;
+    }
+
     const handDirectExplore =
       isFreeCamera &&
       !this.isOrbitDragging &&
@@ -2915,7 +2940,11 @@ export class NeuralCoreScene {
       FREE_FLY_BOUNDS.minOrbitRadius,
       FREE_FLY_BOUNDS.maxOrbitRadius
     );
-    let smoothPosTime = THREE.MathUtils.lerp(0.28, 0.055, this.currentHandExploreBlend);
+    let smoothPosTime = THREE.MathUtils.lerp(
+      THREE.MathUtils.lerp(0.28, 0.055, this.currentHandExploreBlend),
+      0.008,
+      this.currentNativeSpatialBlend
+    );
 
     let focusRawAz = this.currentCamAzimuth;
     let focusDesElev = this.currentCamElev;
@@ -3100,7 +3129,11 @@ export class NeuralCoreScene {
       }
       this.desiredLookAt.copy(this.freePivotTarget);
       this.targetFov = 52.0;
-      smoothPosTime = THREE.MathUtils.lerp(0.28, 0.055, this.currentHandExploreBlend);
+      smoothPosTime = THREE.MathUtils.lerp(
+        THREE.MathUtils.lerp(0.28, 0.055, this.currentHandExploreBlend),
+        0.008,
+        this.currentNativeSpatialBlend
+      );
     }
 
     const smoothLookTime =
@@ -3108,9 +3141,13 @@ export class NeuralCoreScene {
         ? 0.095
         : !focusBeacon && !(this.directorActive && this.directorTarget === 'CORE_SPEAK')
           ? THREE.MathUtils.lerp(
-              Math.max(0.15, smoothPosTime * 0.85),
-              0.055,
-              this.currentHandExploreBlend
+              THREE.MathUtils.lerp(
+                Math.max(0.15, smoothPosTime * 0.85),
+                0.055,
+                this.currentHandExploreBlend
+              ),
+              0.008,
+              this.currentNativeSpatialBlend
             )
           : Math.max(0.15, smoothPosTime * 0.85);
     smoothDampVec3(this.currentLookAt, this.desiredLookAt, this.lookAtVel, smoothLookTime, clampedDt);
@@ -3123,7 +3160,11 @@ export class NeuralCoreScene {
     );
     const baseMaxAzSpeed = this.fastGearActive ? 6.6 : 4.8;
     const maxAzSpeed = !focusBeacon
-      ? THREE.MathUtils.lerp(baseMaxAzSpeed, 9.5, this.currentHandExploreBlend)
+      ? THREE.MathUtils.lerp(
+          THREE.MathUtils.lerp(baseMaxAzSpeed, 9.5, this.currentHandExploreBlend),
+          16.0,
+          this.currentNativeSpatialBlend
+        )
       : baseMaxAzSpeed;
     this.camAzimuthVel.value = THREE.MathUtils.clamp(
       this.camAzimuthVel.value,
