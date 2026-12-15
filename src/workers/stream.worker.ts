@@ -1,6 +1,5 @@
 import {
   AgentToolName,
-  CoreMood,
   GeminiContent,
   GeminiPart,
   StreamRequestConfig,
@@ -9,7 +8,26 @@ import {
   WorkerInMessage,
   WorkerOutMessage
 } from '../types/protocol';
-import { renderMarkdownSafe, splitMarkdownBlocks } from '../utils/safe-markdown';
+import {
+  buildLocalChatCompletionsUrl,
+  buildOpenAIChatRequestBody,
+  classifyLocalAIError,
+  DEFAULT_LOCAL_BASE_URL,
+  DEFAULT_LOCAL_MODEL,
+  HologramDirectiveStreamExtractor,
+  parseOpenAISSEDataLine,
+  shouldRetryWithoutStreamOptions,
+  ThinkTagStreamParser
+} from '../utils/local-ai-protocol';
+import {
+  budgetToLevel,
+  buildCompactRawLine,
+  maskUrlKey,
+  normalizeMood,
+  sanitizePayloadForWiretap
+} from '../utils/protocol-helpers';
+import { sanitizeDiagnosticString } from '../utils/runtime-snapshot';
+import { renderMarkdownSafe } from '../utils/safe-markdown';
 
 const ctx = self as unknown as {
   postMessage: (msg: WorkerOutMessage) => void;
@@ -23,15 +41,6 @@ const CONNECT_TIMEOUT_MS = 20000;
 const CHUNK_TIMEOUT_MS = 25000;
 const TOOL_EXEC_TIMEOUT_MS = 20000;
 const MAX_AGENT_STEPS = 3;
-
-const VALID_MOODS: ReadonlySet<CoreMood> = new Set([
-  'CALM',
-  'ANALYTICAL',
-  'EMPATHETIC',
-  'TACTICAL_ALERT',
-  'CREATIVE',
-  'RESOLUTE'
-]);
 
 const AGENT_FUNCTION_DECLARATIONS = [
   {
@@ -64,18 +73,20 @@ const AGENT_FUNCTION_DECLARATIONS = [
           type: 'STRING',
           enum: [
             'set_theme',
+            'set_focus_mode',
             'set_gfx',
             'set_vocal',
             'set_sfx_mute',
             'trigger_sonar_ping',
-            'new_session'
+            'new_session',
+            'open_pod'
           ],
           description: 'System visor action to execute.'
         },
         value: {
           type: 'STRING',
           description:
-            'Optional argument: theme id (OBSIDIAN_ARC|STARK_TITANIUM|PHOSPHOR_BLACKOPS), gfx (OVERDRIVE|ECO), on/off for vocal/sfx, or session title.'
+            'Optional argument: theme id (OBSIDIAN_ARC|STARK_TITANIUM|PHOSPHOR_BLACKOPS|DOOMSDAY|CLASSROOM), gfx (OVERDRIVE|ECO), on/off for focus/vocal/sfx, pod id (COGNITION|AGENT_OPS|ARTIFACT_BAY|MEMORY|TELEMETRY|CLOSE), or session title.'
         }
       },
       required: ['action']
@@ -139,22 +150,119 @@ const AGENT_FUNCTION_DECLARATIONS = [
       },
       required: ['mode']
     }
+  },
+  {
+    name: 'morph_hologram',
+    description:
+      'Morph the central AEGIS GPU particle orb into a 3D holographic model using 3D primitive blueprints, safe 2.5D SVG paths, parametric math equations x(u,v)/y(u,v)/z(u,v), built-in presets, or reset back to the Sovereign Core.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        mode: {
+          type: 'STRING',
+          enum: ['primitives', 'svg', 'parametric', 'preset', 'reset'],
+          description: 'Hologram generation mode or reset.'
+        },
+        label: {
+          type: 'STRING',
+          description: 'Short uppercase HUD label describing the projected 3D shape.'
+        },
+        preset: {
+          type: 'STRING',
+          enum: ['dna', 'mobius', 'latveria_crest', 'shield', 'atom', 'torus_knot'],
+          description: 'Built-in curated preset when mode is "preset".'
+        },
+        primitives: {
+          type: 'ARRAY',
+          description: 'Composite 3D primitive blueprint array when mode is "primitives".',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              kind: {
+                type: 'STRING',
+                enum: [
+                  'sphere',
+                  'box',
+                  'torus',
+                  'cylinder',
+                  'cone',
+                  'octahedron',
+                  'icosahedron',
+                  'ring'
+                ]
+              },
+              position: { type: 'ARRAY', items: { type: 'NUMBER' } },
+              rotation: { type: 'ARRAY', items: { type: 'NUMBER' } },
+              scale: { type: 'ARRAY', items: { type: 'NUMBER' } },
+              radius: { type: 'NUMBER' },
+              tube: { type: 'NUMBER' },
+              height: { type: 'NUMBER' },
+              weight: { type: 'NUMBER' }
+            },
+            required: ['kind']
+          }
+        },
+        svg: {
+          type: 'STRING',
+          description: 'Safe SVG markup or bare path data (no scripts/URLs) when mode is "svg".'
+        },
+        depth: {
+          type: 'NUMBER',
+          description: '2.5D Z-extrusion depth (0.04 to 0.72) for mode "svg".'
+        },
+        layers: {
+          type: 'INTEGER',
+          description: 'Number of discrete Z-extrusion layers (1 to 12) for mode "svg".'
+        },
+        x: {
+          type: 'STRING',
+          description: 'Safe math expression for x(u,v,t) when mode is "parametric".'
+        },
+        y: {
+          type: 'STRING',
+          description: 'Safe math expression for y(u,v,t) when mode is "parametric".'
+        },
+        z: {
+          type: 'STRING',
+          description: 'Safe math expression for z(u,v,t) when mode is "parametric".'
+        },
+        uRange: {
+          type: 'ARRAY',
+          items: { type: 'NUMBER' },
+          description: '[uMin, uMax] parameter range (default [0, 6.283185]).'
+        },
+        vRange: {
+          type: 'ARRAY',
+          items: { type: 'NUMBER' },
+          description: '[vMin, vMax] parameter range (default [0, 6.283185]).'
+        },
+        scale: {
+          type: 'NUMBER',
+          description: 'Optional stage scale multiplier (0.25 to 1.0).'
+        }
+      },
+      required: ['mode']
+    }
   }
 ];
 
 const AGENT_DIRECTIVE = [
-  'AEGIS V4.5 AUTONOMOUS ORBITAL AGENT PROTOCOL:',
+  'AEGIS V4.9 AUTONOMOUS ORBITAL AGENT PROTOCOL:',
   '- Internal Reasoning Discipline: Make your internal thinking process (`thought`) thorough, technical, and super-verbose before answering. Organize internal reasoning into explicit bold stage headings such as **INTENT_DECOMPOSITION**, **CONTEXT_&_CONSTRAINTS**, **SYSTEM_VERIFICATION**, and **SYNTHESIS_PLAN**, detailing trade-offs, memory signals, and verification checks.',
   '- Final Output Header: Always start your final spoken/user-facing text turn with this exact compact header: [MOOD:<CALM|ANALYTICAL|EMPATHETIC|TACTICAL_ALERT|CREATIVE|RESOLUTE>|FOCUS:<1-3_WORD_TOPIC>] followed by a single space and your natural spoken answer.',
   '- Never speak about, reference, or explain the [MOOD:...|FOCUS:...] tag in your text.',
   '- Keep spoken responses concise (1-3 crisp sentences, natural cadence when read aloud). Do NOT dump long code blocks or Markdown tables (>4 lines) in your spoken reply; instead invoke `deploy_orbital_artifact` first and summarize concisely in voice.',
-  '- Proactively invoke `query_neural_vault`, `execute_visor_command`, `inspect_system_telemetry`, and `activate_optical_link` whenever the directive benefits from real system state or actions.'
+  '- Proactively invoke `morph_hologram` to morph the center 3D particle orb when visualizing 3D geometry, molecules, math surfaces, or emblems (and `mode: "reset"` to restore the Core), alongside `query_neural_vault`, `execute_visor_command`, `inspect_system_telemetry`, and `activate_optical_link` whenever helpful.',
+  '- When an `[AEGIS_SPATIAL_CONTEXT]` block is provided in system instructions, resolve deictic references like "this", "ini", "yang ini", or "buka catatan" against the active focused node, pod pane, or active hologram without reading raw metadata aloud.'
 ].join('\n');
 
 let activeController: AbortController | null = null;
 let activeRequestId: string | null = null;
 let packetSeq = 0;
 let lastPacketPerfNow = performance.now();
+let pendingWirePackets: WiretapPacket[] = [];
+let pendingWireRequestId: string | null = null;
+let pendingWireFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
 interface PendingToolEntry {
   resolve: (result: Record<string, unknown>) => void;
@@ -169,41 +277,17 @@ function clearPendingToolsForRequest(reason: string): void {
   }
 }
 
-function sanitizePayloadForWiretap(body: unknown): string {
-  try {
-    const clone = JSON.parse(
-      JSON.stringify(body, (key, value) => {
-        if (key === 'data' && typeof value === 'string' && value.length > 100) {
-          return `[IMAGE_BLOB: ${Math.max(1, Math.round((value.length * 0.75) / 1024))}KB]`;
-        }
-        return value;
-      })
-    );
-    return JSON.stringify(clone, null, 2);
-  } catch {
-    return String(body);
+function flushWiretapPackets(): void {
+  if (pendingWireFlushTimer !== null) {
+    clearTimeout(pendingWireFlushTimer);
+    pendingWireFlushTimer = null;
   }
-}
-
-function buildCompactRawLine(rawObjOrStr: unknown): string {
-  try {
-    if (typeof rawObjOrStr === 'string') {
-      return rawObjOrStr.replace(/\s+/g, ' ').slice(0, 180);
-    }
-    const compact = JSON.stringify(rawObjOrStr, (key, value) => {
-      if (key === 'data' && typeof value === 'string' && value.length > 100) {
-        return `[IMAGE_BLOB:${Math.max(1, Math.round((value.length * 0.75) / 1024))}KB]`;
-      }
-      return value;
-    });
-    return compact.slice(0, 190);
-  } catch {
-    return String(rawObjOrStr).slice(0, 180);
-  }
-}
-
-function maskUrlKey(url: string): string {
-  return url.replace(/([?&]key=)[^&]+/gi, '$1***REDACTED***');
+  if (pendingWirePackets.length === 0 || pendingWireRequestId === null) return;
+  const packets = pendingWirePackets;
+  const requestId = pendingWireRequestId;
+  pendingWirePackets = [];
+  pendingWireRequestId = null;
+  ctx.postMessage({ type: 'WIRETAP_BATCH', requestId, packets });
 }
 
 function emitWiretap(
@@ -221,30 +305,27 @@ function emitWiretap(
     typeof rawObjOrStr === 'string' ? rawObjOrStr : sanitizePayloadForWiretap(rawObjOrStr);
   const rawLine = buildCompactRawLine(rawObjOrStr);
   const bytes = new TextEncoder().encode(rawJson).length;
-
-  ctx.postMessage({
-    type: 'WIRETAP_PACKET',
-    requestId,
-    packet: {
-      id: ++packetSeq,
-      dir,
-      ts: Date.now(),
-      bytes,
-      deltaMs,
-      summary,
-      rawLine,
-      kind,
-      rawJson
-    }
+  if (pendingWireRequestId !== null && pendingWireRequestId !== requestId) {
+    flushWiretapPackets();
+  }
+  pendingWireRequestId = requestId;
+  pendingWirePackets.push({
+    id: ++packetSeq,
+    dir,
+    ts: Date.now(),
+    bytes,
+    deltaMs,
+    summary,
+    rawLine,
+    kind,
+    rawJson
   });
+  if (dir === 'TX' || kind === 'ERR') {
+    flushWiretapPackets();
+  } else if (pendingWireFlushTimer === null) {
+    pendingWireFlushTimer = setTimeout(flushWiretapPackets, 18);
+  }
   return deltaMs;
-}
-
-function budgetToLevel(budget: number): ThinkingLevel {
-  if (budget <= 128) return 'MINIMAL';
-  if (budget <= 768) return 'LOW';
-  if (budget < 2048) return 'MEDIUM';
-  return 'HIGH';
 }
 
 function buildRequestBody(
@@ -284,21 +365,6 @@ function buildRequestBody(
 
   const protocolLabel = mode === 'LEVEL' ? `LVL:${level}` : `BDG:${cfg.thinkingBudget}`;
   return { body, protocolLabel };
-}
-
-function normalizeMood(rawMood: string): CoreMood {
-  const upper = rawMood.trim().toUpperCase();
-  if (VALID_MOODS.has(upper as CoreMood)) {
-    return upper as CoreMood;
-  }
-  if (upper.includes('ALERT') || upper.includes('WARN') || upper.includes('URGENT')) {
-    return 'TACTICAL_ALERT';
-  }
-  if (upper.includes('EMP')) return 'EMPATHETIC';
-  if (upper.includes('CREA')) return 'CREATIVE';
-  if (upper.includes('ANALY') || upper.includes('TECH')) return 'ANALYTICAL';
-  if (upper.includes('CALM')) return 'CALM';
-  return 'RESOLUTE';
 }
 
 interface ParsedGeminiCandidatePart {
@@ -348,7 +414,746 @@ function appendReplayPart(parts: GeminiPart[], nextPart: GeminiPart): void {
   parts.push(nextPart);
 }
 
+function createStreamHeadStripper(requestId: string): {
+  consume: (txt: string) => string;
+  flushRemainder: () => string;
+} {
+  let headResolved = false;
+  let headBuffer = '';
+
+  const resolveHeadTag = (rawLead: string): string => {
+    const tagMatch = rawLead.match(
+      /^\s*\[\s*MOOD\s*:\s*([A-Z_]+)(?:\s*\|\s*(?:FOCUS|INTENT)\s*:\s*([^\]\n]*?))?\s*\]\s*/i
+    );
+    if (tagMatch) {
+      const mood = normalizeMood(tagMatch[1]);
+      const focus = (tagMatch[2] || 'DIRECTIVE').trim().replace(/\s+/g, ' ').slice(0, 32);
+      ctx.postMessage({
+        type: 'AFFECTIVE_LOCK',
+        requestId,
+        mood,
+        focus
+      });
+      return rawLead.slice(tagMatch[0].length);
+    }
+    return rawLead;
+  };
+
+  return {
+    consume: (txt: string): string => {
+      if (!txt) return '';
+      if (headResolved) return txt;
+
+      headBuffer += txt;
+      const trimmedStart = headBuffer.trimStart();
+      if (trimmedStart.length === 0) {
+        if (headBuffer.length >= 16) {
+          headResolved = true;
+          const out = headBuffer;
+          headBuffer = '';
+          return out;
+        }
+        return '';
+      }
+
+      if (trimmedStart[0] !== '[') {
+        headResolved = true;
+        const out = headBuffer;
+        headBuffer = '';
+        return out;
+      }
+
+      // Potential [MOOD:...|FOCUS:...] header -> hold strictly until ']', '\n', or 52 chars
+      if (
+        !trimmedStart.includes(']') &&
+        !trimmedStart.includes('\n') &&
+        trimmedStart.length < 52
+      ) {
+        return '';
+      }
+
+      headResolved = true;
+      const stripped = resolveHeadTag(headBuffer);
+      headBuffer = '';
+      return stripped;
+    },
+    flushRemainder: (): string => {
+      if (headResolved || !headBuffer) return '';
+      headResolved = true;
+      const partialMatch = headBuffer.match(
+        /^\s*\[\s*MOOD\s*:\s*([A-Z_]+)(?:\s*\|\s*(?:FOCUS|INTENT)\s*:\s*([^\]\n]*?))?\s*(?:\]|$)\s*/i
+      );
+      let remainder = headBuffer;
+      if (partialMatch) {
+        const mood = normalizeMood(partialMatch[1]);
+        const focus = (partialMatch[2] || 'DIRECTIVE').trim().replace(/\s+/g, ' ').slice(0, 32);
+        ctx.postMessage({
+          type: 'AFFECTIVE_LOCK',
+          requestId,
+          mood,
+          focus
+        });
+        remainder = headBuffer.slice(partialMatch[0].length);
+      }
+      headBuffer = '';
+      return remainder;
+    }
+  };
+}
+
+async function runLocalOpenAIStream(cfg: StreamRequestConfig): Promise<void> {
+  flushWiretapPackets();
+  if (activeController) {
+    activeController.abort();
+    clearPendingToolsForRequest('Superseded by new stream.');
+  }
+
+  const controller = new AbortController();
+  activeController = controller;
+  activeRequestId = cfg.requestId;
+  lastPacketPerfNow = performance.now();
+
+  let watchdogId: ReturnType<typeof setTimeout> | null = null;
+  let watchdogReason: string | null = null;
+
+  const clearWatchdog = () => {
+    if (watchdogId !== null) {
+      clearTimeout(watchdogId);
+      watchdogId = null;
+    }
+  };
+
+  const armWatchdog = (ms: number, reason: string) => {
+    clearWatchdog();
+    watchdogId = setTimeout(() => {
+      watchdogReason = reason;
+      controller.abort();
+    }, ms);
+  };
+
+  const endpointUrl = buildLocalChatCompletionsUrl(cfg.localBaseUrl || DEFAULT_LOCAL_BASE_URL);
+  const configuredModel = (cfg.localModel || '').trim() || DEFAULT_LOCAL_MODEL;
+  const startTime = performance.now();
+
+  let protocolLabel = 'LOCAL:OPENAI';
+  let modelVersion = configuredModel;
+  let thoughtText = '';
+  let sawNativeThoughtTokens = false;
+  let syntheticLiveInjected = false;
+  let answerText = '';
+  let firstGenTime: number | null = null;
+  let firstAnswerTime: number | null = null;
+  let prevRatePerf = startTime;
+  let prevStreamedTokens = 0;
+  let smoothedTps = 0;
+  let ttfbMs = 0;
+  let promptTokens = 0;
+  let thoughtsTokens = 0;
+  let hasReportedThoughtsTokens = false;
+  let nativeThoughtTextLength = 0;
+  let outputTokens = 0;
+  let totalTokens = 0;
+  let finishReason = 'STOP';
+  let httpStatus = 0;
+  let lastDeltaMs = 0;
+
+  const updateThoughtTokenEstimate = (): void => {
+    if (!hasReportedThoughtsTokens && (nativeThoughtTextLength > 0 || thoughtText.length > 0)) {
+      const len = Math.max(nativeThoughtTextLength, thoughtText.length);
+      thoughtsTokens = Math.max(1, Math.ceil(len / 4));
+    }
+  };
+
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const trimmedKey = cfg.apiKey.trim();
+    if (trimmedKey) {
+      headers.Authorization = `Bearer ${trimmedKey}`;
+    }
+
+    let body = buildOpenAIChatRequestBody({
+      model: configuredModel,
+      contents: cfg.contents,
+      systemInstruction: cfg.systemInstruction,
+      temperature: cfg.temperature,
+      includeUsage: true
+    });
+
+    emitWiretap(
+      cfg.requestId,
+      'TX',
+      'REQ',
+      `POST LOCAL ${sanitizeDiagnosticString(maskUrlKey(endpointUrl))} [${configuredModel}]`,
+      body
+    );
+
+    armWatchdog(
+      CONNECT_TIMEOUT_MS,
+      `Local AI handshake timed out after ${CONNECT_TIMEOUT_MS / 1000}s.`
+    );
+    let response = await fetch(endpointUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
+    clearWatchdog();
+
+    if (response.status === 400) {
+      const errRaw = await response.text();
+      if (shouldRetryWithoutStreamOptions(response.status, errRaw)) {
+        const fromProtocol = protocolLabel;
+        protocolLabel = 'LOCAL:SSE';
+        body = buildOpenAIChatRequestBody({
+          model: configuredModel,
+          contents: cfg.contents,
+          systemInstruction: cfg.systemInstruction,
+          temperature: cfg.temperature,
+          includeUsage: false
+        });
+
+        ctx.postMessage({
+          type: 'PROTOCOL_FALLBACK',
+          requestId: cfg.requestId,
+          fromProtocol,
+          toProtocol: protocolLabel,
+          reason: 'Endpoint rejected stream_options; switched to baseline OpenAI SSE.'
+        });
+        emitWiretap(
+          cfg.requestId,
+          'SYS',
+          'REQ',
+          `AUTO-FALLBACK ${fromProtocol} -> ${protocolLabel}`,
+          body
+        );
+
+        armWatchdog(
+          CONNECT_TIMEOUT_MS,
+          `Local AI fallback handshake timed out after ${CONNECT_TIMEOUT_MS / 1000}s.`
+        );
+        response = await fetch(endpointUrl, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+          signal: controller.signal
+        });
+        clearWatchdog();
+      } else {
+        const classified = classifyLocalAIError({
+          status: response.status,
+          rawMessage: errRaw,
+          endpointUrl,
+          model: configuredModel
+        });
+        emitWiretap(
+          cfg.requestId,
+          'RX',
+          'ERR',
+          `ERR ${classified.status} // ${classified.code}`,
+          sanitizeDiagnosticString(errRaw)
+        );
+        flushWiretapPackets();
+        ctx.postMessage({
+          type: 'STREAM_ERROR',
+          requestId: cfg.requestId,
+          status: classified.status,
+          code: classified.code,
+          message: classified.message,
+          isAuthError: classified.isAuthError,
+          isRateLimit: false
+        });
+        return;
+      }
+    }
+
+    httpStatus = response.status;
+    if (!response.ok || !response.body) {
+      const errRaw = await response.text();
+      const classified = classifyLocalAIError({
+        status: response.status,
+        rawMessage: errRaw,
+        endpointUrl,
+        model: configuredModel
+      });
+      emitWiretap(
+        cfg.requestId,
+        'RX',
+        'ERR',
+        `ERR ${classified.status} // ${classified.code}`,
+        sanitizeDiagnosticString(errRaw || classified.message)
+      );
+      flushWiretapPackets();
+      ctx.postMessage({
+        type: 'STREAM_ERROR',
+        requestId: cfg.requestId,
+        status: classified.status,
+        code: classified.code,
+        message: classified.message,
+        isAuthError: classified.isAuthError,
+        isRateLimit: response.status === 429
+      });
+      return;
+    }
+
+    ctx.postMessage({
+      type: 'STREAM_OPEN',
+      requestId: cfg.requestId,
+      status: response.status,
+      protocolUsed: protocolLabel
+    });
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    const thinkParser = new ThinkTagStreamParser();
+    const headStripper = createStreamHeadStripper(cfg.requestId);
+    const hologramExtractor = new HologramDirectiveStreamExtractor();
+    const localToolBuffers = new Map<number, { id: string; name: string; argsBuf: string }>();
+    let localToolSeq = 0;
+
+    const dispatchLocalHologramCall = (args: Record<string, unknown>, rawBytes: number): void => {
+      const callId = `local_holo_${++localToolSeq}_${Date.now().toString(36)}`;
+      ctx.postMessage({
+        type: 'AGENT_TOOL_CALL',
+        requestId: cfg.requestId,
+        callId,
+        step: localToolSeq,
+        name: 'morph_hologram',
+        args,
+        rawBytes
+      });
+    };
+
+    let lineBuffer = '';
+    let pendingThoughtDelta = '';
+    let pendingAnswerDelta = '';
+    let lastEmitTs = 0;
+    let lastPhase: 'COGNITION' | 'SYNTHESIS' = 'COGNITION';
+
+    const ensureLiveTraceBeforeSynthesis = () => {
+      if (sawNativeThoughtTokens || thoughtsTokens > 0 || thoughtText.trim() || syntheticLiveInjected) {
+        return;
+      }
+      syntheticLiveInjected = true;
+      const liveTrace = [
+        '**LOCAL_UPLINK_HANDSHAKE**',
+        `Connected via ${protocolLabel} to model "${modelVersion}" (HTTP ${httpStatus || 200}); processing ${cfg.contents.length} context frame(s).`,
+        '**SMALL_MODEL_FALLBACK**',
+        `Direct synthesis stream active (no native thought blocks emitted yet at temp=${cfg.temperature.toFixed(2)}).`
+      ].join('\n\n');
+      thoughtText = liveTrace;
+      pendingThoughtDelta += liveTrace;
+    };
+
+    const appendThoughtChunk = (txt: string): { added: boolean; firstNative: boolean } => {
+      if (!txt) return { added: false, firstNative: false };
+      const firstNative = !sawNativeThoughtTokens;
+      lastPhase = 'COGNITION';
+      if (firstGenTime === null) {
+        firstGenTime = performance.now();
+      }
+      sawNativeThoughtTokens = true;
+      nativeThoughtTextLength += txt.length;
+      thoughtText += txt;
+      pendingThoughtDelta += txt;
+      return { added: true, firstNative };
+    };
+
+    const appendAnswerChunk = (cleanTxt: string): void => {
+      if (!cleanTxt) return;
+      ensureLiveTraceBeforeSynthesis();
+      if (firstGenTime === null) {
+        firstGenTime = performance.now();
+      }
+      if (firstAnswerTime === null) {
+        firstAnswerTime = performance.now();
+        ttfbMs = Math.round(firstAnswerTime - startTime);
+      }
+      lastPhase = 'SYNTHESIS';
+      answerText += cleanTxt;
+      pendingAnswerDelta += cleanTxt;
+    };
+
+    const flushFrame = (force = false) => {
+      const now = performance.now();
+      if (!force && now - lastEmitTs < 33) return;
+      if (!pendingThoughtDelta && !pendingAnswerDelta && !force) return;
+
+      updateThoughtTokenEstimate();
+      const estCharsTokens = Math.ceil((thoughtText.length + answerText.length) / 4);
+      const estOut = outputTokens > 0 ? outputTokens : Math.ceil(answerText.length / 4);
+      const curStreamedTokens = Math.max(thoughtsTokens + estOut, estCharsTokens);
+      if (curStreamedTokens > prevStreamedTokens) {
+        const dtSec = Math.max(0.033, (now - prevRatePerf) / 1000);
+        const deltaTok = curStreamedTokens - prevStreamedTokens;
+        const instTps = deltaTok / dtSec;
+        smoothedTps = smoothedTps > 0 ? smoothedTps * 0.65 + instTps * 0.35 : instTps;
+        prevStreamedTokens = curStreamedTokens;
+        prevRatePerf = now;
+      }
+      const activeElapsed = firstGenTime
+        ? Math.max(0.08, (now - firstGenTime) / 1000)
+        : Math.max(0.08, (now - startTime) / 1000);
+      const fallbackAvg = curStreamedTokens / activeElapsed;
+      const tokPerSec = Number(
+        Math.min(999.9, smoothedTps > 0 ? smoothedTps : fallbackAvg).toFixed(1)
+      );
+
+      ctx.postMessage({
+        type: 'STREAM_FRAME',
+        requestId: cfg.requestId,
+        phase: lastPhase,
+        thoughtDelta: pendingThoughtDelta,
+        answerDelta: pendingAnswerDelta,
+        hasNativeThought: sawNativeThoughtTokens,
+        tokPerSec,
+        ttfbMs,
+        metrics: {
+          status: httpStatus,
+          promptTokens,
+          thoughtsTokens,
+          outputTokens: estOut,
+          totalTokens: totalTokens || promptTokens + thoughtsTokens + estOut,
+          protocolUsed: protocolLabel,
+          modelVersion,
+          lastDeltaMs,
+          sigBytes: 0
+        }
+      });
+
+      pendingThoughtDelta = '';
+      pendingAnswerDelta = '';
+      lastEmitTs = now;
+    };
+
+    const processLine = (rawLine: string): boolean => {
+      const parsedLine = parseOpenAISSEDataLine(rawLine);
+      if (parsedLine.kind === 'IGNORE' || parsedLine.kind === 'DONE') {
+        return true;
+      }
+      if (parsedLine.kind === 'ERROR') {
+        const classified = classifyLocalAIError({
+          status: parsedLine.status,
+          rawMessage: parsedLine.message,
+          endpointUrl,
+          model: configuredModel
+        });
+        emitWiretap(
+          cfg.requestId,
+          'RX',
+          'ERR',
+          `ERR ${classified.status} // ${classified.code}`,
+          parsedLine.parsed
+        );
+        flushWiretapPackets();
+        ctx.postMessage({
+          type: 'STREAM_ERROR',
+          requestId: cfg.requestId,
+          status: classified.status,
+          code: classified.code,
+          message: classified.message,
+          isAuthError: classified.isAuthError,
+          isRateLimit: parsedLine.status === 429
+        });
+        return false;
+      }
+
+      if (parsedLine.model) {
+        modelVersion = parsedLine.model;
+      }
+      if (parsedLine.finishReason) {
+        finishReason = parsedLine.finishReason.toUpperCase();
+      }
+      if (parsedLine.usage) {
+        promptTokens = parsedLine.usage.promptTokens ?? promptTokens;
+        if (
+          typeof parsedLine.usage.thoughtsTokens === 'number' &&
+          parsedLine.usage.thoughtsTokens > 0
+        ) {
+          thoughtsTokens = parsedLine.usage.thoughtsTokens;
+          hasReportedThoughtsTokens = true;
+        }
+        outputTokens = parsedLine.usage.outputTokens ?? outputTokens;
+        totalTokens = parsedLine.usage.totalTokens ?? totalTokens;
+      }
+
+      let sawThoughtInChunk = false;
+      let forceFlushThought = false;
+
+      if (parsedLine.reasoningDelta) {
+        const res = appendThoughtChunk(parsedLine.reasoningDelta);
+        sawThoughtInChunk = sawThoughtInChunk || res.added;
+        forceFlushThought = forceFlushThought || res.firstNative;
+      }
+
+      if (parsedLine.toolCallDeltas) {
+        for (const tcDelta of parsedLine.toolCallDeltas) {
+          const existing = localToolBuffers.get(tcDelta.index) ?? {
+            id: tcDelta.id || `local_tc_${tcDelta.index}`,
+            name: '',
+            argsBuf: ''
+          };
+          if (tcDelta.id) existing.id = tcDelta.id;
+          if (tcDelta.name) existing.name = tcDelta.name;
+          if (tcDelta.argumentsDelta) existing.argsBuf += tcDelta.argumentsDelta;
+          localToolBuffers.set(tcDelta.index, existing);
+        }
+      }
+
+      if (parsedLine.contentDelta) {
+        const tagRes = thinkParser.push(parsedLine.contentDelta);
+        if (tagRes.thoughtDelta) {
+          const res = appendThoughtChunk(tagRes.thoughtDelta);
+          sawThoughtInChunk = sawThoughtInChunk || res.added;
+          forceFlushThought = forceFlushThought || res.firstNative;
+        }
+        if (tagRes.answerDelta) {
+          const strippedHead = headStripper.consume(tagRes.answerDelta);
+          if (strippedHead) {
+            const holoRes = hologramExtractor.push(strippedHead);
+            for (const dirArgs of holoRes.directives) {
+              dispatchLocalHologramCall(dirArgs, JSON.stringify(dirArgs).length);
+            }
+            if (holoRes.cleanDelta) {
+              appendAnswerChunk(holoRes.cleanDelta);
+            }
+          }
+        }
+      }
+
+      const summaryKind: WiretapPacket['kind'] = parsedLine.hasToolCalls
+        ? 'META'
+        : sawThoughtInChunk
+          ? 'THOUGHT'
+          : 'SYNTH';
+      const totalNow = totalTokens || promptTokens + thoughtsTokens + outputTokens;
+      lastDeltaMs = emitWiretap(
+        cfg.requestId,
+        'RX',
+        summaryKind,
+        `LOCAL // ${summaryKind} // TOT:${totalNow}`,
+        parsedLine.parsed
+      );
+
+      flushFrame(forceFlushThought);
+      return true;
+    };
+
+    while (true) {
+      armWatchdog(
+        CHUNK_TIMEOUT_MS,
+        `Local AI stream stalled for ${CHUNK_TIMEOUT_MS / 1000}s without data.`
+      );
+      const { value, done } = await reader.read();
+      clearWatchdog();
+      if (done) break;
+
+      lineBuffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      let nlIdx: number;
+      while ((nlIdx = lineBuffer.indexOf('\n')) !== -1) {
+        const rawLine = lineBuffer.slice(0, nlIdx);
+        lineBuffer = lineBuffer.slice(nlIdx + 1);
+        if (!processLine(rawLine)) return;
+      }
+    }
+
+    lineBuffer += decoder.decode();
+    if (lineBuffer.trim().length > 0) {
+      if (!processLine(lineBuffer)) return;
+    }
+
+    const flushedTags = thinkParser.flush();
+    if (flushedTags.thoughtDelta) {
+      appendThoughtChunk(flushedTags.thoughtDelta);
+    }
+    if (flushedTags.answerDelta) {
+      const stripped = headStripper.consume(flushedTags.answerDelta);
+      if (stripped) {
+        const holoRes = hologramExtractor.push(stripped);
+        for (const dirArgs of holoRes.directives) {
+          dispatchLocalHologramCall(dirArgs, JSON.stringify(dirArgs).length);
+        }
+        if (holoRes.cleanDelta) {
+          appendAnswerChunk(holoRes.cleanDelta);
+        }
+      }
+    }
+    const trailingAnswer = headStripper.flushRemainder();
+    if (trailingAnswer) {
+      const holoRes = hologramExtractor.push(trailingAnswer);
+      for (const dirArgs of holoRes.directives) {
+        dispatchLocalHologramCall(dirArgs, JSON.stringify(dirArgs).length);
+      }
+      if (holoRes.cleanDelta) {
+        appendAnswerChunk(holoRes.cleanDelta);
+      }
+    }
+    const flushedHolo = hologramExtractor.flush();
+    if (flushedHolo.cleanDelta) {
+      appendAnswerChunk(flushedHolo.cleanDelta);
+    }
+
+    // Dispatch any native OpenAI tool_calls targeting morph_hologram
+    for (const tc of localToolBuffers.values()) {
+      if (tc.name === 'morph_hologram' && tc.argsBuf.trim()) {
+        try {
+          const parsedArgs = JSON.parse(tc.argsBuf);
+          if (parsedArgs && typeof parsedArgs === 'object' && !Array.isArray(parsedArgs)) {
+            dispatchLocalHologramCall(
+              parsedArgs as Record<string, unknown>,
+              tc.argsBuf.length
+            );
+          }
+        } catch {
+          // Ignore malformed local model tool JSON safely
+        }
+      }
+    }
+
+    flushFrame(true);
+
+    const durationMs = Math.round(performance.now() - startTime);
+    updateThoughtTokenEstimate();
+    if (!outputTokens && answerText.length > 0) {
+      outputTokens = Math.max(1, Math.ceil(answerText.length / 4));
+    }
+    if (!totalTokens) {
+      totalTokens = promptTokens + thoughtsTokens + outputTokens;
+    }
+
+    const genSec = firstGenTime
+      ? Math.max(0.08, (performance.now() - firstGenTime) / 1000)
+      : Math.max(0.08, durationMs / 1000);
+    const finalTokens =
+      thoughtsTokens + outputTokens > 0
+        ? thoughtsTokens + outputTokens
+        : Math.ceil((thoughtText.length + answerText.length) / 4);
+    const tokPerSec = Number(Math.min(999.9, finalTokens / genSec).toFixed(1));
+
+    const usedSyntheticThought = !sawNativeThoughtTokens && !hasReportedThoughtsTokens;
+    if (usedSyntheticThought && !thoughtText.trim()) {
+      thoughtText = [
+        `[LOCAL_SYNTHESIS_TRACE // DIRECT MODEL OUTPUT]`,
+        `> UPLINK PROTOCOL : ${protocolLabel}`,
+        `> MODEL VERSION   : ${modelVersion}`,
+        `> TTFB LATENCY    : ${ttfbMs} ms`,
+        `> THROUGHPUT      : ${tokPerSec} tok/s`,
+        `> TOKEN TELEMETRY : IN=${promptTokens} | COG=${thoughtsTokens} | OUT=${outputTokens}`,
+        `> FINISH REASON   : ${finishReason}`
+      ].join('\n');
+    }
+
+    const fullRenderedHtml = renderMarkdownSafe(answerText);
+    flushWiretapPackets();
+    ctx.postMessage({
+      type: 'STREAM_DONE',
+      requestId: cfg.requestId,
+      modelText: answerText,
+      thoughtText,
+      fullRenderedHtml,
+      usedSyntheticThought,
+      metrics: {
+        status: httpStatus,
+        ttfbMs,
+        durationMs,
+        tokPerSec,
+        promptTokens,
+        thoughtsTokens,
+        outputTokens,
+        totalTokens,
+        finishReason,
+        protocolUsed: protocolLabel,
+        modelVersion,
+        lastDeltaMs,
+        sigBytes: 0
+      }
+    });
+  } catch (err) {
+    clearWatchdog();
+    clearPendingToolsForRequest('Stream interrupted.');
+
+    if (watchdogReason) {
+      const classified = classifyLocalAIError({
+        status: 408,
+        rawMessage: watchdogReason,
+        endpointUrl,
+        model: configuredModel
+      });
+      emitWiretap(cfg.requestId, 'SYS', 'ERR', `TIMEOUT // ${classified.code}`, classified.message);
+      flushWiretapPackets();
+      ctx.postMessage({
+        type: 'STREAM_ERROR',
+        requestId: cfg.requestId,
+        status: 408,
+        code: classified.code,
+        message: classified.message,
+        isAuthError: false,
+        isRateLimit: false
+      });
+      return;
+    }
+
+    if (controller.signal.aborted) {
+      const durationMs = Math.round(performance.now() - startTime);
+      const fullHtml = renderMarkdownSafe(answerText);
+      flushWiretapPackets();
+      ctx.postMessage({
+        type: 'STREAM_ABORTED',
+        requestId: cfg.requestId,
+        modelText: answerText,
+        thoughtText,
+        fullRenderedHtml: fullHtml,
+        metrics: {
+          status: httpStatus,
+          ttfbMs,
+          durationMs,
+          tokPerSec: 0,
+          promptTokens,
+          thoughtsTokens,
+          outputTokens,
+          totalTokens,
+          finishReason: 'ABORTED',
+          protocolUsed: protocolLabel,
+          modelVersion,
+          sigBytes: 0
+        }
+      });
+      return;
+    }
+
+    const rawMsg = err instanceof Error ? err.message : 'Network connection failed';
+    const classified = classifyLocalAIError({
+      status: httpStatus || 0,
+      rawMessage: rawMsg,
+      endpointUrl,
+      model: configuredModel,
+      isNetworkError: !httpStatus
+    });
+    emitWiretap(cfg.requestId, 'SYS', 'ERR', `ERR // ${classified.code}`, classified.message);
+    flushWiretapPackets();
+    ctx.postMessage({
+      type: 'STREAM_ERROR',
+      requestId: cfg.requestId,
+      status: classified.status,
+      code: classified.code,
+      message: classified.message,
+      isAuthError: classified.isAuthError,
+      isRateLimit: false
+    });
+  } finally {
+    clearWatchdog();
+    if (activeController === controller) {
+      activeController = null;
+      activeRequestId = null;
+    }
+  }
+}
+
 async function runStream(cfg: StreamRequestConfig): Promise<void> {
+  if (cfg.providerMode === 'LOCAL_OPENAI') {
+    await runLocalOpenAIStream(cfg);
+    return;
+  }
+  flushWiretapPackets();
   if (activeController) {
     activeController.abort();
     clearPendingToolsForRequest('Superseded by new stream.');
@@ -394,17 +1199,28 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
   let answerText = '';
   let thoughtSignature: string | undefined;
   let modelVersion = 'gemini-3.1-flash-lite';
+  let firstGenTime: number | null = null;
   let firstAnswerTime: number | null = null;
+  let prevRatePerf = startTime;
+  let prevStreamedTokens = 0;
+  let smoothedTps = 0;
   let ttfbMs = 0;
   let promptTokens = 0;
   let thoughtsTokens = 0;
+  let hasReportedThoughtsTokens = false;
+  let nativeThoughtTextLength = 0;
   let outputTokens = 0;
   let totalTokens = 0;
   let finishReason = 'STOP';
   let httpStatus = 0;
   let lastDeltaMs = 0;
 
-  const compiledCommitted: string[] = [];
+  const updateThoughtTokenEstimate = (): void => {
+    if (!hasReportedThoughtsTokens && (nativeThoughtTextLength > 0 || thoughtText.length > 0)) {
+      const len = Math.max(nativeThoughtTextLength, thoughtText.length);
+      thoughtsTokens = Math.max(1, Math.ceil(len / 4));
+    }
+  };
 
   try {
     for (let step = 1; step <= MAX_AGENT_STEPS; step++) {
@@ -577,7 +1393,7 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
       };
 
       const ensureLiveTraceBeforeSynthesis = () => {
-        if (thoughtText.trim() || syntheticLiveInjected) return;
+        if (sawNativeThoughtTokens || thoughtsTokens > 0 || thoughtText.trim() || syntheticLiveInjected) return;
         syntheticLiveInjected = true;
         const promptParts = workingContents.reduce((acc, c) => acc + c.parts.length, 0);
         const liveTrace = [
@@ -628,20 +1444,24 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
         if (!force && now - lastEmitTs < 33) return;
         if (!pendingThoughtDelta && !pendingAnswerDelta && !thoughtSignature && !force) return;
 
-        const { committed, tail } = splitMarkdownBlocks(answerText);
-        const newlyCommitted: string[] = [];
-        for (let i = compiledCommitted.length; i < committed.length; i++) {
-          const html = renderMarkdownSafe(committed[i]);
-          compiledCommitted.push(html);
-          newlyCommitted.push(html);
+        updateThoughtTokenEstimate();
+        const estCharsTokens = Math.ceil((thoughtText.length + answerText.length) / 4);
+        const curStreamedTokens = Math.max(thoughtsTokens + outputTokens, estCharsTokens);
+        if (curStreamedTokens > prevStreamedTokens) {
+          const dtSec = Math.max(0.033, (now - prevRatePerf) / 1000);
+          const deltaTok = curStreamedTokens - prevStreamedTokens;
+          const instTps = deltaTok / dtSec;
+          smoothedTps = smoothedTps > 0 ? smoothedTps * 0.65 + instTps * 0.35 : instTps;
+          prevStreamedTokens = curStreamedTokens;
+          prevRatePerf = now;
         }
-
-        const tailHtml = renderMarkdownSafe(tail);
-        const elapsedGenSec = firstAnswerTime
-          ? Math.max(0.05, (now - firstAnswerTime) / 1000)
-          : Math.max(0.05, (now - startTime) / 1000);
-        const approxTokens = outputTokens > 0 ? outputTokens : Math.ceil(answerText.length / 4);
-        const tokPerSec = Number((approxTokens / elapsedGenSec).toFixed(1));
+        const activeElapsed = firstGenTime
+          ? Math.max(0.08, (now - firstGenTime) / 1000)
+          : Math.max(0.08, (now - startTime) / 1000);
+        const fallbackAvg = curStreamedTokens / activeElapsed;
+        const tokPerSec = Number(
+          Math.min(999.9, smoothedTps > 0 ? smoothedTps : fallbackAvg).toFixed(1)
+        );
 
         ctx.postMessage({
           type: 'STREAM_FRAME',
@@ -649,9 +1469,8 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
           phase: lastPhase,
           thoughtDelta: pendingThoughtDelta,
           answerDelta: pendingAnswerDelta,
+          hasNativeThought: sawNativeThoughtTokens,
           thoughtSignature,
-          committedBlockHtmls: newlyCommitted,
-          tailHtml,
           tokPerSec,
           ttfbMs,
           metrics: {
@@ -700,7 +1519,15 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
 
         if (parsed.usageMetadata) {
           promptTokens = parsed.usageMetadata.promptTokenCount ?? promptTokens;
-          thoughtsTokens = parsed.usageMetadata.thoughtsTokenCount ?? thoughtsTokens;
+          const reportedThoughtsTokens = parsed.usageMetadata.thoughtsTokenCount;
+          if (
+            typeof reportedThoughtsTokens === 'number' &&
+            Number.isFinite(reportedThoughtsTokens) &&
+            reportedThoughtsTokens > 0
+          ) {
+            thoughtsTokens = Math.max(1, Math.floor(reportedThoughtsTokens));
+            hasReportedThoughtsTokens = true;
+          }
           outputTokens = parsed.usageMetadata.candidatesTokenCount ?? outputTokens;
           totalTokens = parsed.usageMetadata.totalTokenCount ?? totalTokens;
         }
@@ -713,6 +1540,7 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
         const parts = cand?.content?.parts ?? [];
         let sawThoughtInChunk = false;
         let sawToolInChunk = false;
+        let forceFlushThought = false;
 
         for (const part of parts) {
           if (part.thoughtSignature) {
@@ -723,9 +1551,16 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
           if (part.thought === true) {
             sawThoughtInChunk = true;
             lastPhase = 'COGNITION';
+            if (firstGenTime === null) {
+              firstGenTime = performance.now();
+            }
             const txt = part.text ?? '';
             if (txt) {
-              if (txt.trim()) sawNativeThoughtTokens = true;
+              if (!sawNativeThoughtTokens) {
+                forceFlushThought = true;
+              }
+              sawNativeThoughtTokens = true;
+              nativeThoughtTextLength += txt.length;
               thoughtText += txt;
               pendingThoughtDelta += txt;
             }
@@ -774,6 +1609,9 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
               const cleanTxt = consumeAnswerText(rawTxt);
               if (cleanTxt) {
                 ensureLiveTraceBeforeSynthesis();
+                if (firstGenTime === null) {
+                  firstGenTime = performance.now();
+                }
                 if (firstAnswerTime === null) {
                   firstAnswerTime = performance.now();
                   ttfbMs = Math.round(firstAnswerTime - startTime);
@@ -799,7 +1637,7 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
           parsed
         );
 
-        flushFrame(false);
+        flushFrame(forceFlushThought);
         return true;
       };
 
@@ -873,36 +1711,66 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
             throw new DOMException('Aborted', 'AbortError');
           }
 
-          const toolResult = await new Promise<Record<string, unknown>>((resolve, reject) => {
-            const timeoutId = setTimeout(() => {
-              pendingToolResolvers.delete(fc.callId);
-              resolve({
-                status: 'TIMEOUT',
-                note: `Tool ${fc.name} exceeded ${TOOL_EXEC_TIMEOUT_MS / 1000}s execution limit.`
-              });
-            }, TOOL_EXEC_TIMEOUT_MS);
-
-            pendingToolResolvers.set(fc.callId, {
-              resolve: (res) => {
-                clearTimeout(timeoutId);
-                resolve(res);
-              },
-              reject: (err) => {
-                clearTimeout(timeoutId);
-                reject(err);
+          const toolStartedAt = performance.now();
+          const toolHeartbeatId = setInterval(() => {
+            const elapsedMs = Math.round(performance.now() - toolStartedAt);
+            emitWiretap(
+              cfg.requestId,
+              'SYS',
+              'META',
+              `TOOL_EXEC // ${fc.name} · ${elapsedMs}ms`,
+              {
+                toolExecution: {
+                  id: fc.callId,
+                  name: fc.name,
+                  status: 'RUNNING',
+                  elapsedMs,
+                  args: fc.args
+                },
+                usageMetadata: {
+                  promptTokenCount: promptTokens,
+                  thoughtsTokenCount: thoughtsTokens,
+                  candidatesTokenCount: outputTokens,
+                  totalTokenCount: totalTokens
+                }
               }
-            });
+            );
+          }, 150);
+          let toolResult: Record<string, unknown>;
+          try {
+            toolResult = await new Promise<Record<string, unknown>>((resolve, reject) => {
+              const timeoutId = setTimeout(() => {
+                pendingToolResolvers.delete(fc.callId);
+                resolve({
+                  status: 'TIMEOUT',
+                  note: `Tool ${fc.name} exceeded ${TOOL_EXEC_TIMEOUT_MS / 1000}s execution limit.`
+                });
+              }, TOOL_EXEC_TIMEOUT_MS);
 
-            ctx.postMessage({
-              type: 'AGENT_TOOL_CALL',
-              requestId: cfg.requestId,
-              callId: fc.callId,
-              step,
-              name: fc.name,
-              args: fc.args,
-              rawBytes: fc.rawBytes
+              pendingToolResolvers.set(fc.callId, {
+                resolve: (res) => {
+                  clearTimeout(timeoutId);
+                  resolve(res);
+                },
+                reject: (err) => {
+                  clearTimeout(timeoutId);
+                  reject(err);
+                }
+              });
+
+              ctx.postMessage({
+                type: 'AGENT_TOOL_CALL',
+                requestId: cfg.requestId,
+                callId: fc.callId,
+                step,
+                name: fc.name,
+                args: fc.args,
+                rawBytes: fc.rawBytes
+              });
             });
-          });
+          } finally {
+            clearInterval(toolHeartbeatId);
+          }
 
           emitWiretap(
             cfg.requestId,
@@ -933,14 +1801,18 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
     }
 
     const durationMs = Math.round(performance.now() - startTime);
-    const genSec = firstAnswerTime
-      ? Math.max(0.05, (performance.now() - firstAnswerTime) / 1000)
-      : Math.max(0.05, durationMs / 1000);
-    const finalOutTokens = outputTokens > 0 ? outputTokens : Math.ceil(answerText.length / 4);
-    const tokPerSec = Number((finalOutTokens / genSec).toFixed(1));
+    updateThoughtTokenEstimate();
+    const genSec = firstGenTime
+      ? Math.max(0.08, (performance.now() - firstGenTime) / 1000)
+      : Math.max(0.08, durationMs / 1000);
+    const finalTokens =
+      thoughtsTokens + outputTokens > 0
+        ? thoughtsTokens + outputTokens
+        : Math.ceil((thoughtText.length + answerText.length) / 4);
+    const tokPerSec = Number(Math.min(999.9, finalTokens / genSec).toFixed(1));
 
-    const usedSyntheticThought = !sawNativeThoughtTokens;
-    if (!thoughtText.trim()) {
+    const usedSyntheticThought = !sawNativeThoughtTokens && !hasReportedThoughtsTokens;
+    if (usedSyntheticThought && !thoughtText.trim()) {
       thoughtText = [
         `[SYNTHETIC_TRACE // NO EXPLICIT THOUGHT TOKENS EMITTED]`,
         `> UPLINK PROTOCOL : ${protocolLabel}`,
@@ -950,9 +1822,12 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
         `> TOKEN TELEMETRY : IN=${promptTokens} | COG=${thoughtsTokens} | OUT=${outputTokens}`,
         `> FINISH REASON   : ${finishReason}`
       ].join('\n');
+    } else if (!thoughtText.trim() && thoughtsTokens > 0) {
+      thoughtText = `[NATIVE_THOUGHT_ENCRYPTED // ${thoughtsTokens} THOUGHT TOKENS CONSUMED]`;
     }
 
     const fullRenderedHtml = renderMarkdownSafe(answerText);
+    flushWiretapPackets();
     ctx.postMessage({
       type: 'STREAM_DONE',
       requestId: cfg.requestId,
@@ -983,6 +1858,7 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
 
     if (watchdogReason) {
       emitWiretap(cfg.requestId, 'SYS', 'ERR', `TIMEOUT // ${watchdogReason}`, watchdogReason);
+      flushWiretapPackets();
       ctx.postMessage({
         type: 'STREAM_ERROR',
         requestId: cfg.requestId,
@@ -998,6 +1874,7 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
     if (controller.signal.aborted) {
       const durationMs = Math.round(performance.now() - startTime);
       const fullHtml = renderMarkdownSafe(answerText);
+      flushWiretapPackets();
       ctx.postMessage({
         type: 'STREAM_ABORTED',
         requestId: cfg.requestId,
@@ -1025,6 +1902,7 @@ async function runStream(cfg: StreamRequestConfig): Promise<void> {
 
     const message = err instanceof Error ? err.message : 'Network connection failed';
     emitWiretap(cfg.requestId, 'SYS', 'ERR', `ERR // ${message}`, message);
+    flushWiretapPackets();
     ctx.postMessage({
       type: 'STREAM_ERROR',
       requestId: cfg.requestId,
@@ -1061,6 +1939,7 @@ function handleHttpError(requestId: string, status: number, rawBody: string): vo
   }
 
   emitWiretap(requestId, 'RX', 'ERR', `ERR ${status} // ${code}`, rawBody);
+  flushWiretapPackets();
 
   ctx.postMessage({
     type: 'STREAM_ERROR',
@@ -1080,6 +1959,7 @@ ctx.onmessage = (ev: MessageEvent<WorkerInMessage>) => {
   const msg = ev.data;
   if (msg.type === 'START_STREAM') {
     void runStream(msg.payload).catch((err) => {
+      flushWiretapPackets();
       ctx.postMessage({
         type: 'STREAM_ERROR',
         requestId: msg.payload.requestId,

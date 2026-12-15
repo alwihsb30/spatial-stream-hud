@@ -62,8 +62,8 @@
     <!-- Unified 2D FX Overlay Canvas (Keystroke Sparks, Conduit Beams, Radar Sonar) -->
     <canvas id="fx-overlay-canvas" aria-hidden="true"></canvas>
 
-    <!-- Authentic Machine Telemetry: 1-Line Compact Live Wire Ticker -->
-    <div class="live-wire-ticker is-idle" id="live-wire-ticker" aria-hidden="true">
+    <!-- Legacy 1-Line Live Wire Ticker (Superseded by Bottom-Left 4-Line JSON Protocol Rail) -->
+    <div class="live-wire-ticker is-idle" id="live-wire-ticker" aria-hidden="true" hidden>
       <span class="live-wire-ticker__dot"></span>
       <span class="live-wire-ticker__tag">WIRE //</span>
       <span class="live-wire-ticker__body" id="live-wire-body">IDLE</span>
@@ -150,6 +150,33 @@
           <button
             type="button"
             class="hud-chip"
+            id="btn-hand-control"
+            data-tactile
+            title="Hand Gesture Control (Alt+Shift+H)"
+          >
+            [HANDS]
+          </button>
+          <button
+            type="button"
+            class="hud-chip"
+            id="btn-focus-mode"
+            data-tactile
+            title="Focus / Workspace Mode (Alt+Shift+F)"
+          >
+            [FOCUS]
+          </button>
+          <button
+            type="button"
+            class="hud-chip"
+            id="btn-theme-cycle"
+            data-tactile
+            title="Cycle Theme (MK-85 / Doomsday / Classroom)"
+          >
+            [ARC]
+          </button>
+          <button
+            type="button"
+            class="hud-chip"
             id="btn-sonar-ping"
             data-tactile
             title="Spacebar: 360° Radar Sonar Ping"
@@ -169,7 +196,52 @@
         </div>
       </header>
 
-      <!-- Single Spatial Inspector Pod (Blooms dynamically across 4 safe zones during thinking & on click) -->
+      <!-- Opt-In Hand Gesture Tracking HUD Indicator + 21-Point Wireframe Radar (Zero backdrop-filter, pointer-events: none) -->
+      <div
+        class="hand-hud-indicator"
+        id="hand-hud-indicator"
+        data-hand-status="OFF"
+        data-hand-gesture="NONE"
+        aria-live="polite"
+        hidden
+      >
+        <div class="hand-hud-indicator__header">
+          <svg class="hand-hud-ring" viewBox="0 0 28 28" aria-hidden="true">
+            <circle class="hand-hud-ring__track" cx="14" cy="14" r="10.5" />
+            <circle
+              class="hand-hud-ring__fill"
+              id="hand-hud-dwell-arc"
+              cx="14"
+              cy="14"
+              r="10.5"
+              stroke-dasharray="65.97"
+              stroke-dashoffset="65.97"
+            />
+          </svg>
+          <div class="hand-hud-indicator__meta">
+            <div class="hand-hud-indicator__row">
+              <span class="hand-hud-indicator__status" id="hand-hud-status">HANDS // OFF</span>
+              <span class="hand-hud-indicator__badge" id="hand-hud-gesture">INIT</span>
+            </div>
+            <div class="hand-hud-indicator__sub" id="hand-hud-sub">320x240 · 18 FPS</div>
+          </div>
+        </div>
+        <div class="hand-hud-radar" id="hand-hud-radar" hidden>
+          <canvas
+            id="hand-radar-canvas"
+            class="hand-hud-radar__canvas"
+            width="148"
+            height="110"
+            aria-hidden="true"
+          ></canvas>
+          <div class="hand-hud-radar__footer">
+            <span id="hand-radar-label">NO HAND IN FRAME</span>
+            <span id="hand-radar-frame">320x240</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Single Spatial Inspector Pod (Wide-Stage 1/4 Header : 3/4 Content across Safe Corridor) -->
       <section
         class="orbital-inspector-pod"
         id="orbital-inspector-pod"
@@ -183,73 +255,72 @@
         <span class="holo-bracket holo-bracket--br"></span>
         <div class="laser-scan-bar" id="synth-laser-wipe"></div>
 
-        <div class="orbital-pod__head">
-          <div class="holo-head__title">
-            <span class="holo-tag" id="pod-node-tag">NODE 01 // COGNITION</span>
-            <span class="cognition-badge" id="pod-node-badge">STANDBY</span>
+        <div class="orbital-pod__chrome">
+          <div class="orbital-pod__head">
+            <div class="holo-head__title">
+              <span class="holo-tag" id="pod-node-tag">NODE 01 // COGNITION</span>
+              <span class="cognition-badge" id="pod-node-badge">STANDBY</span>
+            </div>
+            <div class="holo-actions">
+              <span class="cognition-stopwatch" id="cognition-stopwatch">T+00.00s</span>
+              <button
+                type="button"
+                class="hud-btn hud-btn--icon"
+                id="btn-close-orbital-pod"
+                data-tactile
+                title="Close Orbital Pod (ESC)"
+              >
+                ✕
+              </button>
+            </div>
           </div>
-          <div class="holo-actions">
-            <span class="cognition-stopwatch" id="cognition-stopwatch">T+00.00s</span>
-            <button
-              type="button"
-              class="hud-btn hud-btn--icon"
-              id="btn-close-orbital-pod"
-              data-tactile
-              title="Close Orbital Pod (ESC)"
-            >
-              ✕
-            </button>
-          </div>
-        </div>
 
-        <div class="pod-node-switcher" id="pod-node-switcher" role="tablist" aria-label="Orbital Node Switcher">
-          <button type="button" class="pod-switch-btn" data-pod-switch="COGNITION" data-tactile>01 COG</button>
-          <button type="button" class="pod-switch-btn" data-pod-switch="AGENT_OPS" data-tactile>02 OPS</button>
-          <button type="button" class="pod-switch-btn" data-pod-switch="ARTIFACT_BAY" data-tactile>03 ART</button>
-          <button type="button" class="pod-switch-btn" data-pod-switch="MEMORY" data-tactile>04 MEM</button>
-          <button type="button" class="pod-switch-btn" data-pod-switch="TELEMETRY" data-tactile>05 TEL</button>
+          <div class="pod-node-switcher" id="pod-node-switcher" role="tablist" aria-label="Orbital Node Switcher">
+            <button type="button" class="pod-switch-btn" data-pod-switch="COGNITION" data-tactile>01 COG</button>
+            <button type="button" class="pod-switch-btn" data-pod-switch="AGENT_OPS" data-tactile>02 OPS</button>
+            <button type="button" class="pod-switch-btn" data-pod-switch="ARTIFACT_BAY" data-tactile>03 ART</button>
+            <button type="button" class="pod-switch-btn" data-pod-switch="MEMORY" data-tactile>04 MEM</button>
+            <button type="button" class="pod-switch-btn" data-pod-switch="TELEMETRY" data-tactile>05 TEL</button>
+          </div>
         </div>
 
         <div class="orbital-pod__body">
           <!-- Pane 1: COGNITION -->
           <div class="pod-pane" data-pod-pane="COGNITION">
-            <div class="pod-submeta-row">
-              <span class="drawer-label" style="margin:0;">NEURAL REASONING TRACE</span>
-              <div class="holo-actions">
-                <button type="button" class="hud-btn hud-btn--compact" id="btn-cog-view-mode" data-tactile>
-                  STAGES
-                </button>
-                <button type="button" class="hud-btn hud-btn--compact" id="btn-cog-copy" data-tactile>
-                  COPY
-                </button>
-                <span class="cognition-badge" id="cognition-badge">IDLE</span>
+            <div class="pod-pane-header">
+              <div class="pod-submeta-row">
+                <div class="pod-quick-strip" role="group" aria-label="Thinking Depth">
+                  <span class="drawer-label" style="margin:0;">DEPTH:</span>
+                  <button type="button" class="pod-mini-btn" data-pod-think="MINIMAL" data-tactile>MIN</button>
+                  <button type="button" class="pod-mini-btn" data-pod-think="LOW" data-tactile>LOW</button>
+                  <button type="button" class="pod-mini-btn" data-pod-think="MEDIUM" data-tactile>MED</button>
+                  <button type="button" class="pod-mini-btn" data-pod-think="HIGH" data-tactile>HIGH</button>
+                </div>
+                <div class="holo-actions">
+                  <button type="button" class="hud-btn hud-btn--compact is-active" id="btn-cog-view-mode" data-tactile>
+                    RAW
+                  </button>
+                  <button type="button" class="hud-btn hud-btn--compact" id="btn-cog-copy" data-tactile>
+                    COPY
+                  </button>
+                  <span class="cognition-badge" id="cognition-badge">IDLE</span>
+                </div>
               </div>
-            </div>
 
-            <div class="pod-quick-strip" role="group" aria-label="Thinking Depth">
-              <span class="drawer-label" style="margin:0;">DEPTH:</span>
-              <button type="button" class="pod-mini-btn" data-pod-think="MINIMAL" data-tactile>MIN</button>
-              <button type="button" class="pod-mini-btn" data-pod-think="LOW" data-tactile>LOW</button>
-              <button type="button" class="pod-mini-btn" data-pod-think="MEDIUM" data-tactile>MED</button>
-              <button type="button" class="pod-mini-btn" data-pod-think="HIGH" data-tactile>HIGH</button>
-            </div>
-
-            <div class="cog-telemetry-row">
-              <div class="scope-frame">
-                <canvas id="cognition-scope" width="230" height="46"></canvas>
-              </div>
-              <div class="synapse-frame">
-                <canvas id="synapse-graph" width="124" height="46"></canvas>
-              </div>
-            </div>
-
-            <div class="sig-matrix-panel" id="sig-matrix-panel">
-              <div class="sig-matrix__head">
-                <span>LATENT_SIG // VECTOR</span>
-                <span id="sig-matrix-meta">AWAITING_SIG</span>
-              </div>
-              <div class="sig-matrix__dump" id="sig-matrix-dump">
-                // Listening for cryptographic thoughtSignature vector...
+              <div class="cog-telemetry-row">
+                <div class="scope-frame">
+                  <canvas id="cognition-scope" width="230" height="32"></canvas>
+                </div>
+                <div class="synapse-frame">
+                  <canvas id="synapse-graph" width="124" height="32"></canvas>
+                </div>
+                <div class="sig-matrix-panel" id="sig-matrix-panel">
+                  <div class="sig-matrix__head">
+                    <span>LATENT_SIG</span>
+                    <span id="sig-matrix-meta">AWAITING_SIG</span>
+                  </div>
+                  <div class="sig-matrix__dump" id="sig-matrix-dump">// Awaiting cryptographic signature...</div>
+                </div>
               </div>
             </div>
 
@@ -258,41 +329,44 @@
 
           <!-- Pane 2: AGENT_OPS -->
           <div class="pod-pane" data-pod-pane="AGENT_OPS">
-            <div class="agent-mood-banner" id="agent-mood-banner">
-              <span>MOOD: <strong id="agent-mood-label">CALM</strong></span>
-              <span>FOCUS: <strong id="agent-focus-label">STANDBY</strong></span>
+            <div class="pod-pane-header">
+              <div class="agent-ops-toprow">
+                <div class="agent-mood-banner" id="agent-mood-banner">
+                  <span>MOOD: <strong id="agent-mood-label">CALM</strong></span>
+                  <span>FOCUS: <strong id="agent-focus-label">STANDBY</strong></span>
+                </div>
+                <div class="pod-mood-grid" id="pod-mood-grid">
+                  <button type="button" class="pod-mini-btn" data-pod-mood="CALM" data-tactile>CALM</button>
+                  <button type="button" class="pod-mini-btn" data-pod-mood="ANALYTICAL" data-tactile>ANALYTIC</button>
+                  <button type="button" class="pod-mini-btn" data-pod-mood="EMPATHETIC" data-tactile>EMPATH</button>
+                  <button type="button" class="pod-mini-btn" data-pod-mood="TACTICAL_ALERT" data-tactile>ALERT</button>
+                  <button type="button" class="pod-mini-btn" data-pod-mood="CREATIVE" data-tactile>CREATIVE</button>
+                  <button type="button" class="pod-mini-btn" data-pod-mood="RESOLUTE" data-tactile>RESOLUTE</button>
+                </div>
+              </div>
+
+              <div class="pod-ops-deck" id="pod-ops-deck">
+                <button type="button" class="hud-btn hud-btn--compact" data-ops-exec="query_neural_vault" data-tactile>
+                  [SCAN VAULT]
+                </button>
+                <button type="button" class="hud-btn hud-btn--compact" data-ops-exec="trigger_sonar_ping" data-tactile>
+                  [SONAR PING]
+                </button>
+                <button type="button" class="hud-btn hud-btn--compact" data-ops-exec="inspect_system_telemetry" data-tactile>
+                  [SYS DIAG]
+                </button>
+                <button type="button" class="hud-btn hud-btn--compact" data-ops-exec="activate_optical_link" data-tactile>
+                  [OPTICAL CAM]
+                </button>
+                <button type="button" class="hud-btn hud-btn--compact" data-ops-exec="deploy_snapshot" data-tactile>
+                  [DEPLOY SNAP]
+                </button>
+                <button type="button" class="hud-btn hud-btn--compact" data-ops-exec="morph_hologram" data-tactile>
+                  [HOLO MORPH]
+                </button>
+              </div>
             </div>
 
-            <div class="drawer-label" style="margin:0;">AFFECTIVE CORE OVERRIDE</div>
-            <div class="pod-mood-grid" id="pod-mood-grid">
-              <button type="button" class="pod-mini-btn" data-pod-mood="CALM" data-tactile>CALM</button>
-              <button type="button" class="pod-mini-btn" data-pod-mood="ANALYTICAL" data-tactile>ANALYTIC</button>
-              <button type="button" class="pod-mini-btn" data-pod-mood="EMPATHETIC" data-tactile>EMPATH</button>
-              <button type="button" class="pod-mini-btn" data-pod-mood="TACTICAL_ALERT" data-tactile>ALERT</button>
-              <button type="button" class="pod-mini-btn" data-pod-mood="CREATIVE" data-tactile>CREATIVE</button>
-              <button type="button" class="pod-mini-btn" data-pod-mood="RESOLUTE" data-tactile>RESOLUTE</button>
-            </div>
-
-            <div class="drawer-label" style="margin:0;">DIRECT TOOL EXECUTION DECK</div>
-            <div class="pod-ops-deck" id="pod-ops-deck">
-              <button type="button" class="hud-btn hud-btn--compact" data-ops-exec="query_neural_vault" data-tactile>
-                [SCAN VAULT]
-              </button>
-              <button type="button" class="hud-btn hud-btn--compact" data-ops-exec="trigger_sonar_ping" data-tactile>
-                [SONAR PING]
-              </button>
-              <button type="button" class="hud-btn hud-btn--compact" data-ops-exec="inspect_system_telemetry" data-tactile>
-                [SYS DIAG]
-              </button>
-              <button type="button" class="hud-btn hud-btn--compact" data-ops-exec="activate_optical_link" data-tactile>
-                [OPTICAL CAM]
-              </button>
-              <button type="button" class="hud-btn hud-btn--compact" data-ops-exec="deploy_snapshot" data-tactile>
-                [DEPLOY SNAP]
-              </button>
-            </div>
-
-            <div class="drawer-label" style="margin:0;">AUTONOMOUS TOOL PIPELINE LOG</div>
             <div class="agent-steps-list" id="agent-steps-list">
               <div class="cognition-empty">
                 // Use the Execution Deck above or submit a directive to run autonomous tools.
@@ -302,36 +376,38 @@
 
           <!-- Pane 3: ARTIFACT_BAY -->
           <div class="pod-pane" data-pod-pane="ARTIFACT_BAY">
-            <div class="artifact-header-stack">
-              <div class="artifact-tabs" id="artifact-tabs"></div>
-              <div class="artifact-actions-row">
-                <div class="artifact-meta" id="artifact-meta">ARTIFACT_BAY // EMPTY</div>
-                <div class="holo-actions">
-                  <button type="button" class="hud-btn hud-btn--compact" id="btn-artifact-mode" data-tactile>
-                    RENDER
-                  </button>
-                  <button type="button" class="hud-btn hud-btn--compact" id="btn-artifact-iterate" data-tactile>
-                    REFACTOR
-                  </button>
-                  <button type="button" class="hud-btn hud-btn--compact" id="btn-artifact-copy" data-tactile>
-                    COPY
-                  </button>
-                  <button type="button" class="hud-btn hud-btn--compact" id="btn-artifact-download" data-tactile>
-                    SAVE
-                  </button>
+            <div class="pod-pane-header">
+              <div class="artifact-header-stack">
+                <div class="artifact-tabs" id="artifact-tabs"></div>
+                <div class="artifact-actions-row">
+                  <div class="artifact-meta" id="artifact-meta">ARTIFACT_BAY // EMPTY</div>
+                  <div class="holo-actions">
+                    <button type="button" class="hud-btn hud-btn--compact is-active" id="btn-artifact-mode" data-tactile>
+                      SOURCE
+                    </button>
+                    <button type="button" class="hud-btn hud-btn--compact" id="btn-artifact-iterate" data-tactile>
+                      REFACTOR
+                    </button>
+                    <button type="button" class="hud-btn hud-btn--compact" id="btn-artifact-copy" data-tactile>
+                      COPY
+                    </button>
+                    <button type="button" class="hud-btn hud-btn--compact" id="btn-artifact-download" data-tactile>
+                      SAVE
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
-            <div class="pod-ops-deck" id="artifact-empty-deck">
-              <button type="button" class="hud-btn hud-btn--compact" data-art-quick="snapshot" data-tactile>
-                [+ SNAPSHOT KERNEL JSON]
-              </button>
-              <button type="button" class="hud-btn hud-btn--compact" data-art-quick="code" data-tactile>
-                [+ CODE PROMPT]
-              </button>
-              <button type="button" class="hud-btn hud-btn--compact" data-art-quick="table" data-tactile>
-                [+ ARCH TABLE PROMPT]
-              </button>
+              <div class="pod-ops-deck" id="artifact-empty-deck">
+                <button type="button" class="hud-btn hud-btn--compact" data-art-quick="snapshot" data-tactile>
+                  [+ SNAPSHOT KERNEL JSON]
+                </button>
+                <button type="button" class="hud-btn hud-btn--compact" data-art-quick="code" data-tactile>
+                  [+ CODE PROMPT]
+                </button>
+                <button type="button" class="hud-btn hud-btn--compact" data-art-quick="table" data-tactile>
+                  [+ ARCH TABLE PROMPT]
+                </button>
+              </div>
             </div>
             <div class="artifact-viewer dossier-response" id="artifact-viewer">
               <div class="cognition-empty">
@@ -342,37 +418,37 @@
 
           <!-- Pane 4: MEMORY -->
           <div class="pod-pane" data-pod-pane="MEMORY">
-            <div class="bay-toolbar">
-              <select class="session-select" id="pod-session-select" aria-label="Vault Session"></select>
-              <button
-                type="button"
-                class="hud-btn hud-btn--compact"
-                id="btn-pod-new-session"
-                data-tactile
-              >
-                +NEW
-              </button>
-              <button
-                type="button"
-                class="hud-btn hud-btn--compact"
-                id="btn-pod-export"
-                data-tactile
-              >
-                .MD
-              </button>
-            </div>
-            <div class="bay-toolbar">
-              <input
-                type="search"
-                id="pod-memory-search"
-                class="pod-search-input"
-                placeholder="Live search vault across all sessions..."
-                autocomplete="off"
-                spellcheck="false"
-              />
+            <div class="pod-pane-header">
+              <div class="bay-toolbar">
+                <select class="session-select" id="pod-session-select" aria-label="Vault Session"></select>
+                <input
+                  type="search"
+                  id="pod-memory-search"
+                  class="pod-search-input"
+                  placeholder="Search vault across sessions..."
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button
+                  type="button"
+                  class="hud-btn hud-btn--compact"
+                  id="btn-pod-new-session"
+                  data-tactile
+                >
+                  +NEW
+                </button>
+                <button
+                  type="button"
+                  class="hud-btn hud-btn--compact"
+                  id="btn-pod-export"
+                  data-tactile
+                >
+                  .MD
+                </button>
+              </div>
+              <div class="pod-memory-turns" id="pod-memory-turns"></div>
             </div>
             <div class="pod-memory-live-log" id="pod-memory-live-log" hidden></div>
-            <div class="pod-memory-turns" id="pod-memory-turns"></div>
             <div class="pod-turn-dossier">
               <div class="holo-head">
                 <div class="holo-head__title">
@@ -421,57 +497,63 @@
 
           <!-- Pane 5: TELEMETRY & COMMAND MATRIX -->
           <div class="pod-pane" data-pod-pane="TELEMETRY">
-            <div class="metric-grid">
-              <div class="metric-cell">
-                <div class="metric-cell__label">HTTP // PIPE</div>
-                <div class="metric-cell__val" id="pod-tel-http">IDLE</div>
+            <div class="pod-pane-header">
+              <div class="metric-grid metric-grid--pod">
+                <div class="metric-cell">
+                  <div class="metric-cell__label">HTTP // PIPE</div>
+                  <div class="metric-cell__val" id="pod-tel-http">IDLE</div>
+                </div>
+                <div class="metric-cell">
+                  <div class="metric-cell__label">TTFB // VELOCITY</div>
+                  <div class="metric-cell__val" id="pod-tel-ttfb">-- ms · 0.0 t/s</div>
+                </div>
+                <div class="metric-cell">
+                  <div class="metric-cell__label">TOKENS (IN/COG/OUT)</div>
+                  <div class="metric-cell__val" id="pod-tel-tokens">0 / 0 / 0</div>
+                </div>
+                <div class="metric-cell">
+                  <div class="metric-cell__label">HDR // FRESNEL CORE</div>
+                  <div class="metric-cell__val" id="pod-tel-gl">EXP 0.96 · THR 0.64</div>
+                </div>
               </div>
-              <div class="metric-cell">
-                <div class="metric-cell__label">TTFB // VELOCITY</div>
-                <div class="metric-cell__val" id="pod-tel-ttfb">-- ms · 0.0 t/s</div>
+              <div class="bay-toolbar">
+                <div class="pod-ops-deck">
+                  <button type="button" class="hud-btn hud-btn--compact" id="btn-pod-gfx" data-tactile>
+                    GFX: OVERDRIVE
+                  </button>
+                  <button type="button" class="hud-btn hud-btn--compact" id="btn-pod-vocal" data-tactile>
+                    VOCAL: ON
+                  </button>
+                  <button type="button" class="hud-btn hud-btn--compact" id="btn-pod-sfx" data-tactile>
+                    SFX: ON
+                  </button>
+                  <button type="button" class="hud-btn hud-btn--compact" id="btn-pod-director-mode" data-tactile>
+                    CAM: AUTO
+                  </button>
+                </div>
+                <div class="holo-actions">
+                  <button type="button" class="hud-btn hud-btn--compact" id="btn-pod-open-kernel" data-tactile>
+                    [KERNEL]
+                  </button>
+                  <button type="button" class="hud-btn hud-btn--compact" id="btn-pod-open-wiretap" data-tactile>
+                    [WIRETAP]
+                  </button>
+                </div>
               </div>
-              <div class="metric-cell">
-                <div class="metric-cell__label">TOKENS (IN/COG/OUT)</div>
-                <div class="metric-cell__val" id="pod-tel-tokens">0 / 0 / 0</div>
+            </div>
+            <div class="pod-tel-content">
+              <div class="pod-system-card" id="pod-system-card"></div>
+              <div class="pod-submeta-row">
+                <span class="drawer-label" style="margin:0;">RECENT WIRE STREAM PACKETS (CLICK TO INSPECT)</span>
+                <button type="button" class="hud-btn hud-btn--compact" id="btn-pod-clear-wire" data-tactile>
+                  CLR
+                </button>
               </div>
-              <div class="metric-cell">
-                <div class="metric-cell__label">HDR // FRESNEL CORE</div>
-                <div class="metric-cell__val" id="pod-tel-gl">EXP 0.96 · THR 0.64</div>
+              <div class="pod-wiretap-preview" id="pod-wiretap-preview">
+                <div class="cognition-empty">// Awaiting live wire packets.</div>
               </div>
+              <pre class="pod-inline-json" id="pod-inline-wiretap-json">// Click any packet row above to inspect full raw JSON payload.</pre>
             </div>
-            <div class="pod-ops-deck">
-              <button type="button" class="hud-btn hud-btn--compact" id="btn-pod-gfx" data-tactile>
-                GFX: OVERDRIVE
-              </button>
-              <button type="button" class="hud-btn hud-btn--compact" id="btn-pod-vocal" data-tactile>
-                VOCAL: ON
-              </button>
-              <button type="button" class="hud-btn hud-btn--compact" id="btn-pod-sfx" data-tactile>
-                SFX: ON
-              </button>
-              <button type="button" class="hud-btn hud-btn--compact" id="btn-pod-director-mode" data-tactile>
-                CAM: AUTO
-              </button>
-            </div>
-            <div class="bay-toolbar">
-              <button type="button" class="hud-btn hud-btn--compact" id="btn-pod-open-kernel" data-tactile>
-                [OPEN KERNEL MATRIX]
-              </button>
-              <button type="button" class="hud-btn hud-btn--compact" id="btn-pod-open-wiretap" data-tactile>
-                [OPEN FULL WIRETAP]
-              </button>
-            </div>
-            <div class="pod-system-card" id="pod-system-card"></div>
-            <div class="pod-submeta-row">
-              <span class="drawer-label" style="margin:0;">RECENT WIRE STREAM PACKETS (CLICK TO INSPECT)</span>
-              <button type="button" class="hud-btn hud-btn--compact" id="btn-pod-clear-wire" data-tactile>
-                CLR
-              </button>
-            </div>
-            <div class="pod-wiretap-preview" id="pod-wiretap-preview">
-              <div class="cognition-empty">// Awaiting live wire packets.</div>
-            </div>
-            <pre class="pod-inline-json" id="pod-inline-wiretap-json">// Click any packet row above to inspect full raw JSON payload.</pre>
           </div>
         </div>
       </section>
@@ -499,6 +581,15 @@
         </div>
       </div>
 
+      <!-- Layer 4A: Bottom-Left 4-Line Ambient Protocol Rail (Live JSON Wire Stream) -->
+      <div
+        class="ambient-protocol-rail"
+        id="ambient-protocol-rail"
+        aria-hidden="true"
+      >
+        <div class="ambient-protocol-rail__lines" id="ambient-protocol-lines"></div>
+      </div>
+
       <!-- Layer 4: Floating Command Crosshair -->
       <section class="command-crosshair" id="command-crosshair" aria-label="Command Crosshair">
         <span class="holo-bracket holo-bracket--tl"></span>
@@ -508,6 +599,7 @@
 
         <div class="slash-popover" id="slash-popover" role="listbox" aria-label="Slash Commands"></div>
         <div class="staging-strip" id="staging-strip"></div>
+        <div class="voice-toast" id="voice-toast" role="status" aria-live="polite" hidden></div>
 
         <div class="command-row">
           <button
@@ -528,7 +620,7 @@
           >
             MIC
           </button>
-          <span class="command-prompt-prefix">CMD://</span>
+          <span class="command-prompt-prefix" id="command-prompt-prefix">CMD://</span>
           <textarea
             id="command-input"
             class="command-input"
@@ -634,6 +726,12 @@
               <button type="button" class="theme-chip" data-theme-pick="PHOSPHOR_BLACKOPS" data-tactile>
                 BLACKOPS
               </button>
+              <button type="button" class="theme-chip" data-theme-pick="DOOMSDAY" data-tactile>
+                DOOMSDAY
+              </button>
+              <button type="button" class="theme-chip" data-theme-pick="CLASSROOM" data-tactile>
+                CLASSROOM
+              </button>
             </div>
             <button type="button" class="hud-btn" id="gfx-toggle" data-tactile>GFX: OVERDRIVE</button>
           </div>
@@ -728,35 +826,113 @@
       </div>
     </div>
 
-    <!-- Security Key Vault Modal -->
+    <!-- Security Key Vault & AI Provider Modal -->
     <div class="hud-modal-backdrop" id="vault-modal" role="dialog" aria-modal="true" aria-labelledby="vault-modal-title">
       <div class="hud-modal">
         <div class="hud-modal__head">
-          <span id="vault-modal-title">SECURITY VAULT // GEMINI API KEY</span>
+          <span id="vault-modal-title">SECURITY VAULT // AI PROVIDER MATRIX</span>
           <button type="button" class="hud-btn hud-btn--icon" id="btn-vault-close" data-tactile>✕</button>
         </div>
         <div class="hud-modal__body">
-          <p class="vault-note">
-            Enter your Google AI Studio Gemini API Key. Keys are persisted only in your local browser storage and sent directly to <code>generativelanguage.googleapis.com</code>.
-          </p>
-          <div class="vault-input-row">
-            <input
-              type="password"
-              id="vault-key-input"
-              class="vault-input"
-              placeholder="Paste Gemini API Key..."
-              autocomplete="off"
-              spellcheck="false"
-            />
-            <button type="button" class="hud-btn" id="btn-vault-reveal" data-tactile>SHOW</button>
+          <div class="provider-tabs" role="tablist" aria-label="AI Provider Mode">
+            <button type="button" class="provider-tab is-active" data-provider-pick="GEMINI" data-tactile>
+              GEMINI CLOUD
+            </button>
+            <button type="button" class="provider-tab" data-provider-pick="LOCAL_OPENAI" data-tactile>
+              LOCAL AI (OLLAMA)
+            </button>
+            <button type="button" class="provider-tab" data-provider-pick="SANDBOX" data-tactile>
+              ZERO-KEY SANDBOX
+            </button>
           </div>
-          <p class="vault-note" id="vault-status-text">STATUS: LOCKED // NO KEY CONFIGURED</p>
-          <div class="vault-input-row" style="justify-content: flex-end;">
+
+          <div class="vault-pane" id="vault-pane-gemini">
+            <p class="vault-note">
+              Enter your Google AI Studio Gemini API Key. Keys are stored only in your local browser storage and sent directly to <code>generativelanguage.googleapis.com</code>.
+            </p>
+            <div class="vault-input-row">
+              <input
+                type="password"
+                id="vault-key-input"
+                class="vault-input"
+                placeholder="Paste Gemini API Key..."
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button type="button" class="hud-btn" id="btn-vault-reveal" data-tactile>SHOW</button>
+            </div>
+          </div>
+
+          <div class="vault-pane" id="vault-pane-local" hidden>
+            <p class="vault-note">
+              Connect directly to local Ollama or any OpenAI-compatible <code>/v1/chat/completions</code> server. Thinking tags (<code>&lt;think&gt;...&lt;/think&gt;</code>) stream into Cognition automatically; 7B–14B models without tools fall back cleanly to direct synthesis.
+            </p>
+            <div class="vault-field-group">
+              <label class="vault-field-label" for="vault-local-url">OPENAI-COMPATIBLE BASE URL</label>
+              <input
+                type="url"
+                id="vault-local-url"
+                class="vault-input"
+                placeholder="http://localhost:11434/v1"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </div>
+            <div class="vault-field-group">
+              <label class="vault-field-label" for="vault-local-model">MODEL TAG</label>
+              <input
+                type="text"
+                id="vault-local-model"
+                class="vault-input"
+                placeholder="llama3.2 (or qwen2.5:7b, deepseek-r1:8b)"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </div>
+            <div class="vault-field-group">
+              <label class="vault-field-label" for="vault-local-key">OPTIONAL API / BEARER KEY (BLANK FOR OLLAMA)</label>
+              <div class="vault-input-row">
+                <input
+                  type="password"
+                  id="vault-local-key"
+                  class="vault-input"
+                  placeholder="Optional Bearer token..."
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button type="button" class="hud-btn" id="btn-vault-local-reveal" data-tactile>SHOW</button>
+              </div>
+            </div>
+            <div class="vault-cors-tip">
+              <strong>CORS CHECK (OLLAMA):</strong> If Ollama blocks browser requests, launch it with <code>OLLAMA_ORIGINS="*"</code> (or <code>OLLAMA_ORIGINS="http://127.0.0.1:5173"</code>) before running <code>ollama serve</code>.
+            </div>
+          </div>
+
+          <div class="vault-pane" id="vault-pane-sandbox" hidden>
+            <div class="vault-sandbox-banner">
+              <strong>ZERO-KEY SANDBOX // ISOLATED MODE</strong><br />
+              Explore AEGIS immediately with zero API keys or local servers. Interactive sandbox replies and <code>/demo</code> runs stay strictly isolated from live IndexedDB Vault sessions.
+            </div>
+            <div class="vault-input-row" style="justify-content: flex-start; flex-wrap: wrap;">
+              <button type="button" class="hud-btn hud-btn--primary" id="btn-vault-sandbox-now" data-tactile>
+                LAUNCH INTERACTIVE SANDBOX
+              </button>
+              <button type="button" class="hud-btn" id="btn-vault-run-demo" data-tactile>
+                RUN /demo SHOWCASE
+              </button>
+            </div>
+          </div>
+
+          <p class="vault-note" id="vault-status-text">STATUS: SANDBOX // ZERO-KEY READY</p>
+          <div class="vault-input-row" style="justify-content: flex-end; flex-wrap: wrap;">
+            <button type="button" class="hud-btn" id="btn-vault-quick-sandbox" data-tactile style="margin-right: auto;">
+              USE SANDBOX (NO KEY)
+            </button>
             <button type="button" class="hud-btn hud-btn--danger" id="btn-vault-purge" data-tactile>
               PURGE KEY
             </button>
             <button type="button" class="hud-btn hud-btn--primary" id="btn-vault-save" data-tactile>
-              LOCK_IN_KEY
+              APPLY_CONFIG
             </button>
           </div>
         </div>
@@ -803,6 +979,83 @@
       <span class="reticle-corner reticle-corner--tr"></span>
       <span class="reticle-corner reticle-corner--bl"></span>
       <span class="reticle-corner reticle-corner--br"></span>
+    </div>
+
+    <!-- Full-Viewport Virtual Air Cursor Layer (60fps transform-only, pointer-events: none, zero backdrop-filter) -->
+    <div id="hand-air-cursor-layer" class="hand-air-cursor-layer" aria-hidden="true">
+      <svg id="hand-air-span-svg" class="hand-air-span-svg" aria-hidden="true" hidden>
+        <line id="hand-air-span-line" class="hand-air-span-line" x1="0" y1="0" x2="0" y2="0" />
+        <line
+          id="hand-air-span-line-core"
+          class="hand-air-span-line-core"
+          x1="0"
+          y1="0"
+          x2="0"
+          y2="0"
+        />
+      </svg>
+      <div id="hand-air-span-badge" class="hand-air-span-badge" hidden>SPREAD // SCALE</div>
+
+      <div
+        id="hand-air-cursor-secondary"
+        class="hand-air-cursor-secondary"
+        aria-hidden="true"
+        hidden
+      >
+        <svg viewBox="0 0 44 44" aria-hidden="true">
+          <circle class="hand-air-secondary__ring" cx="22" cy="22" r="14" />
+          <line class="hand-air-secondary__tick" x1="22" y1="3" x2="22" y2="9" />
+          <line class="hand-air-secondary__tick" x1="22" y1="35" x2="22" y2="41" />
+          <line class="hand-air-secondary__tick" x1="3" y1="22" x2="9" y2="22" />
+          <line class="hand-air-secondary__tick" x1="35" y1="22" x2="41" y2="22" />
+          <circle class="hand-air-secondary__dot" cx="22" cy="22" r="2.5" />
+        </svg>
+      </div>
+
+      <div
+        id="hand-air-cursor"
+        class="hand-air-cursor"
+        data-gesture="NONE"
+        data-pinch-phase="IDLE"
+        data-target-lock="0"
+        data-hand-locked="0"
+      >
+        <svg class="hand-air-cursor__svg" viewBox="0 0 68 68" aria-hidden="true">
+          <circle class="hand-air-cursor__outer" cx="34" cy="34" r="24" />
+          <line class="hand-air-cursor__tick" x1="34" y1="4" x2="34" y2="11" />
+          <line class="hand-air-cursor__tick" x1="34" y1="57" x2="34" y2="64" />
+          <line class="hand-air-cursor__tick" x1="4" y1="34" x2="11" y2="34" />
+          <line class="hand-air-cursor__tick" x1="57" y1="34" x2="64" y2="34" />
+
+          <g class="hand-air-cursor__brackets">
+            <polyline points="11,19 11,11 19,11" />
+            <polyline points="49,11 57,11 57,19" />
+            <polyline points="11,49 11,57 19,57" />
+            <polyline points="49,57 57,57 57,49" />
+          </g>
+
+          <circle
+            id="hand-air-cursor-dwell-arc"
+            class="hand-air-cursor__dwell-arc"
+            cx="34"
+            cy="34"
+            r="28"
+            stroke-dasharray="175.93"
+            stroke-dashoffset="175.93"
+          />
+
+          <circle
+            id="hand-air-cursor-pinch-ring"
+            class="hand-air-cursor__pinch-ring"
+            cx="34"
+            cy="34"
+            r="19"
+          />
+
+          <circle class="hand-air-cursor__pip" cx="34" cy="34" r="2.6" />
+        </svg>
+        <span class="hand-air-cursor__tag" id="hand-air-cursor-tag">AIR</span>
+      </div>
     </div>
 
     <script type="module" src="/src/main.ts"></script>

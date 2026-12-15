@@ -8,3 +8,20 @@ dist-ssr/
 *.log
 .DS_Store
 Thumbs.db
+
+# Local AI agent governance & instruction files
+.antigravity/
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.cursor/
+.cursorrules
+.windsurfrules
+
+# Native spatial daemon local runtime & model cache
+daemon/.venv/
+daemon/models/
+daemon/uv.lock
+daemon/**/__pycache__/
+daemon/.pytest_cache/
+*.pyc

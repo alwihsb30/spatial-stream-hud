@@ -1,16 +1,48 @@
 import { CoreMood, MOOD_PROFILES } from '../types/protocol';
 import { SpeechRecognitionInstance } from '../types/speech';
+import { SpokenTimingSnapshot } from '../ui/core-pulse-word';
 
 const MUTE_KEY = 'aegis_mk85_sfx_mute';
 const VOCAL_KEY = 'aegis_mk85_vocal_v2';
 
+export interface SpeechSafeGainInput {
+  baseGain: number;
+  intensity?: number;
+  ttsSpeaking: boolean;
+  muted: boolean;
+  maxGain?: number;
+}
+
+/**
+ * Pure gain-staging helper ensuring heavy machinery SFX yield cleanly to TTS voice
+ * (`0.28x` ducking) and never clip or exceed master headroom (`<= 0.44`).
+ */
+export function computeSpeechSafeSfxGain(input: SpeechSafeGainInput): number {
+  if (input.muted) return 0;
+  const safeBase = Number.isFinite(input.baseGain) ? Math.max(0, input.baseGain) : 0;
+  const rawIntensity = input.intensity ?? 1;
+  const safeIntensity = Number.isFinite(rawIntensity) ? Math.max(0, Math.min(1.5, rawIntensity)) : 1;
+  const rawMax = input.maxGain ?? 0.44;
+  const maxCeiling = Number.isFinite(rawMax) ? Math.max(0, Math.min(0.44, rawMax)) : 0.44;
+  const duckScale = input.ttsSpeaking ? 0.28 : 1.0;
+  return Math.min(maxCeiling, safeBase * safeIntensity * duckScale);
+}
+
+export interface VoiceTranscriptUpdate {
+  committed: string;
+  interim: string;
+  isFinal: boolean;
+}
+
 export interface VoiceCallbacks {
-  onTranscript: (text: string, isFinal: boolean) => void;
-  onStatus: (statusText: string, active: boolean) => void;
+  onTranscript: (update: VoiceTranscriptUpdate) => void;
+  onStatus: (statusText: string, active: boolean, isError?: boolean) => void;
+  onComplete?: (finalText: string, hadError: boolean) => void;
 }
 
 interface SyllableBeat {
   charIndex: number;
+  wordEndChar: number;
   wordIndex: number;
   startSec: number;
   durSec: number;
@@ -21,10 +53,23 @@ interface SyllableBeat {
 }
 
 interface QueuedUtterance {
+  id: number;
   cleanText: string;
   lang: 'id' | 'en';
   wordCount: number;
   timeline: SyllableBeat[];
+}
+
+interface ActiveUtteranceState {
+  item: QueuedUtterance;
+  genId: number;
+  started: boolean;
+  ended: boolean;
+  startPerf: number;
+  hasRealWordBoundaries: boolean;
+  fallbackActive: boolean;
+  activeCharIndex: number;
+  activeWordIndex: number;
 }
 
 const STOP_WORDS = new Set([
@@ -88,9 +133,11 @@ function cleanSpeechText(raw: string): string {
   return raw
     .replace(/\[MOOD:[^\]\n]*\]/gi, ' ')
     .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/```[\s\S]*$/g, ' ')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/https?:\/\/\S+/g, ' ')
     .replace(/`([^`]+)`/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
     .replace(/[*_~>#|]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -110,7 +157,8 @@ function compileSyllableTimeline(
     const tok = tokens[tIdx];
     const foundAt = text.indexOf(tok, searchPos);
     const charIndex = foundAt >= 0 ? foundAt : searchPos;
-    searchPos = charIndex + tok.length;
+    const wordEndChar = charIndex + tok.length;
+    searchPos = wordEndChar;
 
     if (/^[.,;!?—]+$/.test(tok)) {
       const isMajor = /[.!?]/.test(tok);
@@ -118,6 +166,7 @@ function compileSyllableTimeline(
       const formant = tok.includes('?') ? 0.88 : isMajor ? 0.22 : 0.34;
       beats.push({
         charIndex,
+        wordEndChar,
         wordIndex: Math.max(0, wordCounter - 1),
         startSec: cursorTime,
         durSec: pauseSec,
@@ -161,6 +210,7 @@ function compileSyllableTimeline(
       const strength = Math.max(0.04, Math.min(0.88, rawStrength));
       beats.push({
         charIndex,
+        wordEndChar,
         wordIndex: thisWordIdx,
         startSec: cursorTime,
         durSec: baseSylDur,
@@ -183,7 +233,8 @@ class AudioEngine {
   private preCompressorBus: GainNode | null = null;
   private masterGain: GainNode | null = null;
   private turbineNoiseBuffer: AudioBuffer | null = null;
-  private muted: boolean = localStorage.getItem(MUTE_KEY) === '1';
+  private muted: boolean =
+    typeof localStorage !== 'undefined' && localStorage.getItem(MUTE_KEY) === '1';
 
   // Voice Input & Dual-Feed Mic FFT
   private recognition: SpeechRecognitionInstance | null = null;
@@ -192,17 +243,32 @@ class AudioEngine {
   private micAnalyser: AnalyserNode | null = null;
   private voiceActive = false;
   private useSyntheticMicWave = false;
+  private voiceGenId = 0;
+  private voiceCommittedText = '';
+  private voiceLatestInterim = '';
+  private voiceHadError = false;
+  private skipMicAnalyserForSession = false;
+  private micAttachedPerf = 0;
+  private activeVoiceCallbacks: VoiceCallbacks | null = null;
 
   // Natural Spoken AI (VOCAL: ON Default) + Dual-Lock Syllable Envelope
-  private vocalOutEnabled: boolean = localStorage.getItem(VOCAL_KEY) !== '0';
+  private vocalOutEnabled: boolean =
+    typeof localStorage === 'undefined' || localStorage.getItem(VOCAL_KEY) !== '0';
   private cachedVoices: SpeechSynthesisVoice[] = [];
   private turnLangLock: 'id' | 'en' | null = null;
+  private preferredLocaleLock: string | null = null;
   private ttsRawBuffer = '';
+  private ttsFenceCarry = '';
   private ttsInCodeFence = false;
   private ttsSpeaking = false;
   private ttsStartedInTurn = false;
+  private nextUtteranceId = 0;
+  private speechGenId = 0;
+  private cancelCooldownUntil = 0;
+  private pumpTimer: number | null = null;
+  private currentSynthUtterance: SpeechSynthesisUtterance | null = null;
   private utteranceQueue: QueuedUtterance[] = [];
-  private activeQueueItem: QueuedUtterance | null = null;
+  private activeUtterance: ActiveUtteranceState | null = null;
   private activeBeatIdx = 0;
   private utterStartPerf = 0;
   private vocalPulse = 0;
@@ -217,8 +283,16 @@ class AudioEngine {
   // Continuous Overcharge Turbine Synth
   private overchargeOsc1: OscillatorNode | null = null;
   private overchargeOsc2: OscillatorNode | null = null;
+  private overchargeSubOsc: OscillatorNode | null = null;
   private overchargeFilter: BiquadFilterNode | null = null;
   private overchargeGain: GainNode | null = null;
+
+  // Rate limiters for Core Sovereign OS tactile machinery cues
+  private lastVernierRatchetPerf = 0;
+  private lastBrakePerf = 0;
+  private lastResonanceTapPerf = 0;
+  private lastFocusLockPerf = 0;
+  private lastSonarPerf = 0;
 
   // Heavy Reactor Compute Turbine (42Hz + 84Hz + 126Hz + Detuned Saw + LFO Modulated Resonant Lowpass)
   private cogOscSub42: OscillatorNode | null = null;
@@ -237,7 +311,9 @@ class AudioEngine {
   private cogRevSmooth = 0;
   private dataBusImpulse = 0;
   private lastDataBusPerf = 0;
+  private lastStageBusPerf = 0;
   private dataBusStepIdx = 0;
+  private nextDataTickJitterMs = 0;
 
   constructor() {
     this.initVoiceCatalog();
@@ -271,23 +347,36 @@ class AudioEngine {
     if (this.cachedVoices.length === 0) return null;
 
     const matching = this.cachedVoices.filter((v) => v.lang.toLowerCase().startsWith(lang));
-    const pool =
-      matching.length > 0
-        ? matching
-        : this.cachedVoices.filter((v) => v.lang.toLowerCase().startsWith('en'));
-    const candidates = pool.length > 0 ? pool : this.cachedVoices;
+    if (matching.length === 0) {
+      return null;
+    }
 
     let best: SpeechSynthesisVoice | null = null;
     let bestScore = -1;
+    const preferredLocale =
+      this.preferredLocaleLock || (lang === 'id' ? 'id-id' : 'en-us');
 
-    for (const v of candidates) {
+    for (const v of matching) {
       let score = 0;
-      if (/online.*natural|neural/i.test(v.name)) score += 120;
-      else if (/natural/i.test(v.name)) score += 95;
-      if (/google/i.test(v.name)) score += 80;
-      if (!v.localService) score += 30;
-      if (/gadis|ardi|ryan|aria|andrew|guy|jenny|sonia/i.test(v.name)) score += 20;
-      if (v.default) score += 5;
+      const vLang = v.lang.toLowerCase();
+      if (v.localService) {
+        // Strongly prioritize local Chrome/OS voices for low startup latency and reliable onboundary events
+        score += 1000;
+        if (v.default) score += 25;
+        if (vLang === preferredLocale) score += 35;
+        else if (lang === 'en' && (vLang === 'en-us' || vLang === 'en-gb')) score += 18;
+        if (/natural|neural/i.test(v.name)) score += 20;
+        if (/andika|david|zira|mark|aria|guy|jenny|ryan|sonia|samantha|daniel/i.test(v.name)) {
+          score += 10;
+        }
+      } else {
+        if (vLang === preferredLocale) score += 20;
+        if (/online.*natural|neural/i.test(v.name)) score += 120;
+        else if (/natural/i.test(v.name)) score += 95;
+        if (/google/i.test(v.name)) score += 80;
+        if (/gadis|ardi|ryan|aria|andrew|guy|jenny|sonia/i.test(v.name)) score += 20;
+        if (v.default) score += 5;
+      }
 
       if (score > bestScore) {
         bestScore = score;
@@ -311,7 +400,9 @@ class AudioEngine {
 
   public setMuted(mute: boolean): void {
     this.muted = mute;
-    localStorage.setItem(MUTE_KEY, mute ? '1' : '0');
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(MUTE_KEY, mute ? '1' : '0');
+    }
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(mute ? 0 : 0.46, this.ctx.currentTime, 0.02);
     }
@@ -319,7 +410,9 @@ class AudioEngine {
 
   public setVocalOutEnabled(enabled: boolean): void {
     this.vocalOutEnabled = enabled;
-    localStorage.setItem(VOCAL_KEY, enabled ? '1' : '0');
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(VOCAL_KEY, enabled ? '1' : '0');
+    }
     if (!enabled) {
       this.cancelSpeech();
     }
@@ -546,6 +639,8 @@ class AudioEngine {
     tokPerSec: number;
     entropyNorm: number;
     stateB: boolean;
+    standby: boolean;
+    speaking: boolean;
     panX: number;
   }): void {
     this.cognitionHumActive = params.active;
@@ -595,20 +690,20 @@ class AudioEngine {
         lfo.type = 'sine';
 
         filter.type = 'lowpass';
-        filter.Q.value = 3.4;
+        filter.Q.value = 1.35;
         gain.gain.setValueAtTime(0.0001, now);
 
         const subMix = this.ctx.createGain();
-        subMix.gain.value = 0.85;
+        subMix.gain.value = 0.48;
         const octMix = this.ctx.createGain();
-        octMix.gain.value = 0.44;
+        octMix.gain.value = 0.09;
         const detMix = this.ctx.createGain();
-        detMix.gain.value = 0.28;
+        detMix.gain.value = 0.05;
         const fifthMix = this.ctx.createGain();
-        fifthMix.gain.value = 0.30;
+        fifthMix.gain.value = 0.06;
 
         lfo.frequency.setValueAtTime(3.2, now);
-        lfoGain.gain.setValueAtTime(65, now);
+        lfoGain.gain.setValueAtTime(24, now);
         lfo.connect(lfoGain);
         lfoGain.connect(filter.frequency);
 
@@ -655,22 +750,28 @@ class AudioEngine {
       this.cogOscFifth.frequency.setTargetAtTime(126.0 * pitchMult, now, 0.09);
 
       const lfoHz = 3.1 + this.cogRevSmooth * 5.2 + this.cognitionEntropy * 1.4;
-      const lfoDepth = 60 + this.cogRevSmooth * 155;
+      const lfoDepth = 24 + this.cogRevSmooth * 58;
       this.cogLfo.frequency.setTargetAtTime(lfoHz, now, 0.08);
       this.cogLfoGain.gain.setTargetAtTime(lfoDepth, now, 0.08);
 
       const cutoff =
-        210 +
-        Math.min(280, params.tokPerSec * 0.78) +
-        this.cognitionEntropy * 110 +
-        this.cogRevSmooth * 420;
+        165 +
+        Math.min(150, params.tokPerSec * 0.45) +
+        this.cognitionEntropy * 60 +
+        this.cogRevSmooth * 210;
       this.cogFilter.frequency.setTargetAtTime(cutoff, now, 0.07);
 
       const targetVol =
-        0.20 +
-        Math.min(0.08, params.tokPerSec * 0.00022) +
-        this.cogRevSmooth * 0.12;
-      this.cogGain.gain.setTargetAtTime(targetVol, now, 0.06);
+        0.027 +
+        Math.min(0.013, params.tokPerSec * 0.00004) +
+        this.cogRevSmooth * 0.018;
+      const standbyScale = params.standby ? 0.18 : 1;
+      const speechDuckScale = params.speaking ? 0.2 : 1;
+      this.cogGain.gain.setTargetAtTime(
+        targetVol * standbyScale * speechDuckScale,
+        now,
+        params.speaking ? 0.06 : 0.2
+      );
 
       if (this.cogPanner) {
         this.cogPanner.pan.setTargetAtTime(
@@ -694,15 +795,24 @@ class AudioEngine {
     variant: 'prose' | 'telemetry' | 'stage' = 'prose'
   ): void {
     const nowPerf = performance.now();
-    const minIntervalMs = variant === 'stage' ? 0 : stateB ? 30 : 46;
-    if (nowPerf - this.lastDataBusPerf < minIntervalMs) return;
-    this.lastDataBusPerf = nowPerf;
+    if (variant === 'stage') {
+      if (nowPerf - this.lastStageBusPerf < 320) return;
+      this.lastStageBusPerf = nowPerf;
+      this.lastDataBusPerf = nowPerf;
+    } else {
+      const minIntervalMs = (stateB ? 72 : 96) + this.nextDataTickJitterMs;
+      if (nowPerf - this.lastDataBusPerf < minIntervalMs) return;
+      this.lastDataBusPerf = nowPerf;
+      this.nextDataTickJitterMs = Math.round((Math.random() * 2 - 1) * 8);
+    }
 
-    this.dataBusImpulse = Math.min(1, this.dataBusImpulse + (variant === 'stage' ? 0.65 : 0.28));
+    this.dataBusImpulse = Math.min(1, this.dataBusImpulse + (variant === 'stage' ? 0.35 : 0.16));
 
     if (!this.canPlaySfx() || !this.ctx || !this.preCompressorBus) return;
     const now = this.ctx.currentTime;
     const driftedPan = Math.max(-0.8, Math.min(0.8, panX + (Math.random() - 0.5) * 0.16));
+    const pitchJitter = 1 + (Math.random() * 2 - 1) * 0.05;
+    const sweepJitter = 1 + (Math.random() * 2 - 1) * 0.015;
 
     const fireMainframePulse = (
       timeOffset: number,
@@ -755,21 +865,24 @@ class AudioEngine {
     };
 
     if (variant === 'stage') {
-      const gearMult = stateB ? 1.25 : 1.0;
-      fireMainframePulse(0.0, 220 * gearMult, 330 * gearMult, 0.055, 0.19);
-      fireMainframePulse(0.036, 330 * gearMult, 493.88 * gearMult, 0.058, 0.21);
-      fireMainframePulse(0.072, 440 * gearMult, 659.25 * gearMult, 0.075, 0.22);
+      const gearMult = (stateB ? 1.25 : 1.0) * pitchJitter;
+      fireMainframePulse(0.0, 220 * gearMult, 330 * gearMult * sweepJitter, 0.055, 0.048);
+      fireMainframePulse(0.036, 330 * gearMult, 493.88 * gearMult * sweepJitter, 0.058, 0.054);
+      fireMainframePulse(0.072, 440 * gearMult, 659.25 * gearMult * sweepJitter, 0.075, 0.057);
       return;
     }
 
-    this.dataBusStepIdx = (this.dataBusStepIdx + 1) % MAINFRAME_BUS_FREQS.length;
-    const nextIdx = (this.dataBusStepIdx + (variant === 'telemetry' ? 3 : 2)) % MAINFRAME_BUS_FREQS.length;
+    this.dataBusStepIdx =
+      (this.dataBusStepIdx + (Math.random() < 0.28 ? 2 : 1)) % MAINFRAME_BUS_FREQS.length;
+    const nextIdx =
+      (this.dataBusStepIdx + (variant === 'telemetry' ? 3 : 2)) % MAINFRAME_BUS_FREQS.length;
     const gearScale = (stateB ? 1.26 : 1.0) * (variant === 'telemetry' ? 1.12 : 0.94);
 
-    const f0 = MAINFRAME_BUS_FREQS[this.dataBusStepIdx] * gearScale;
-    const f1 = MAINFRAME_BUS_FREQS[nextIdx] * gearScale;
+    const f0 = MAINFRAME_BUS_FREQS[this.dataBusStepIdx] * gearScale * pitchJitter;
+    const f1 = MAINFRAME_BUS_FREQS[nextIdx] * gearScale * pitchJitter * sweepJitter;
     const dur = stateB ? 0.034 : 0.044;
-    const peak = stateB ? 0.145 : 0.125;
+    const basePeak = stateB ? 0.035 : 0.0275;
+    const peak = basePeak * (0.94 + Math.random() * 0.12);
 
     fireMainframePulse(0, f0, f1, dur, peak);
   }
@@ -1010,103 +1123,196 @@ class AudioEngine {
     this.cancelSpeech();
 
     if (this.voiceActive) {
-      this.stopVoiceInput(callbacks.onStatus);
+      this.stopVoiceInput({ reason: 'manual' });
       return;
     }
 
     const SpeechCtor = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechCtor) {
-      callbacks.onStatus('VOICE // SPEECH RECOGNITION UNSUPPORTED', false);
+      const msg = 'VOICE ERR // SPEECH RECOGNITION UNSUPPORTED IN THIS BROWSER';
+      callbacks.onStatus(msg, false, true);
       this.playFault();
+      callbacks.onComplete?.('', true);
       return;
     }
 
+    this.voiceCommittedText = '';
+    this.voiceLatestInterim = '';
+    this.voiceHadError = false;
+    this.activeVoiceCallbacks = callbacks;
+    this.launchSpeechRecognition(SpeechCtor, callbacks, false);
+  }
+
+  private launchSpeechRecognition(
+    SpeechCtor: NonNullable<Window['SpeechRecognition']>,
+    callbacks: VoiceCallbacks,
+    retriedWithoutMic: boolean
+  ): void {
+    const genId = ++this.voiceGenId;
     this.voiceActive = true;
-    this.useSyntheticMicWave = false;
-    callbacks.onStatus('VOICE // LISTENING (FFT ARMED)', true);
+    this.useSyntheticMicWave = this.skipMicAnalyserForSession;
+    callbacks.onStatus('VOICE // ARMING MIC...', true, false);
 
     const rec = new SpeechCtor();
-    rec.continuous = true;
+    rec.continuous = false;
     rec.interimResults = true;
+    rec.maxAlternatives = 1;
     rec.lang = navigator.language || 'en-US';
     this.recognition = rec;
 
+    rec.onstart = () => {
+      if (genId !== this.voiceGenId || !this.voiceActive) return;
+      callbacks.onStatus('VOICE // LISTENING — SPEAK NOW', true, false);
+      if (!this.skipMicAnalyserForSession) {
+        void this.attachMicAnalyser(genId);
+      } else {
+        this.useSyntheticMicWave = true;
+      }
+    };
+
     rec.onresult = (event) => {
+      if (genId !== this.voiceGenId || !this.voiceActive) return;
       let interim = '';
       let finalChunk = '';
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const res = event.results[i];
         const txt = res[0]?.transcript ?? '';
         if (res.isFinal) {
-          finalChunk += txt;
+          finalChunk += `${txt} `;
         } else {
-          interim += txt;
+          interim += `${txt} `;
         }
       }
-      if (finalChunk.trim()) {
-        callbacks.onTranscript(finalChunk.trim(), true);
-      } else if (interim.trim()) {
-        callbacks.onTranscript(interim.trim(), false);
+      const cleanFinal = finalChunk.replace(/\s+/g, ' ').trim();
+      if (cleanFinal) {
+        this.voiceCommittedText = [this.voiceCommittedText, cleanFinal].filter(Boolean).join(' ');
       }
+      this.voiceLatestInterim = interim.replace(/\s+/g, ' ').trim();
+      callbacks.onTranscript({
+        committed: this.voiceCommittedText,
+        interim: this.voiceLatestInterim,
+        isFinal: Boolean(cleanFinal) && !this.voiceLatestInterim
+      });
     };
 
     rec.onerror = (err) => {
-      callbacks.onStatus(`VOICE // ${err.error.toUpperCase()}`, false);
-      this.stopVoiceInput(callbacks.onStatus);
+      if (genId !== this.voiceGenId) return;
+      const code = (err.error || 'unknown').toLowerCase();
+
+      // Recover automatically if Windows WebRTC/AudioSession conflicts with webkitSpeechRecognition
+      if (
+        (code === 'audio-capture' || code === 'aborted') &&
+        this.micStream &&
+        !retriedWithoutMic &&
+        !this.skipMicAnalyserForSession &&
+        performance.now() - this.micAttachedPerf < 2200
+      ) {
+        this.skipMicAnalyserForSession = true;
+        this.useSyntheticMicWave = true;
+        this.teardownMicAnalyser();
+        this.detachRecognition(rec);
+        this.launchSpeechRecognition(SpeechCtor, callbacks, true);
+        return;
+      }
+
+      const msg = this.formatVoiceError(code);
+      this.voiceHadError = true;
+      this.playFault();
+      this.stopVoiceInput({ reason: 'error', statusText: msg, isError: true });
     };
 
     rec.onend = () => {
+      if (genId !== this.voiceGenId) return;
       if (this.voiceActive) {
-        this.stopVoiceInput(callbacks.onStatus);
+        this.stopVoiceInput({ reason: 'ended' });
       }
     };
 
     try {
       rec.start();
     } catch {
-      this.voiceActive = false;
-      callbacks.onStatus('VOICE // FAILED TO START RECOGNITION', false);
-      return;
-    }
-
-    try {
-      if (navigator.mediaDevices?.getUserMedia && this.ctx) {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true }
-        });
-        if (!this.voiceActive) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        this.micStream = stream;
-        this.micSource = this.ctx.createMediaStreamSource(stream);
-        this.micAnalyser = this.ctx.createAnalyser();
-        this.micAnalyser.fftSize = 128;
-        this.micAnalyser.smoothingTimeConstant = 0.72;
-        this.micSource.connect(this.micAnalyser);
-      } else {
-        this.useSyntheticMicWave = true;
-      }
-    } catch {
-      this.useSyntheticMicWave = true;
-      callbacks.onStatus('VOICE // DICTATION ACTIVE (SYNTH FFT)', true);
+      if (genId !== this.voiceGenId) return;
+      this.voiceHadError = true;
+      this.playFault();
+      this.stopVoiceInput({
+        reason: 'error',
+        statusText: 'VOICE ERR // FAILED TO START RECOGNITION',
+        isError: true
+      });
     }
   }
 
-  public stopVoiceInput(onStatus?: (statusText: string, active: boolean) => void): void {
-    this.voiceActive = false;
-    this.useSyntheticMicWave = false;
-
-    if (this.recognition) {
-      const rec = this.recognition;
-      this.recognition = null;
+  private async attachMicAnalyser(genId: number): Promise<void> {
+    if (!navigator.mediaDevices?.getUserMedia || !this.ctx) {
+      this.useSyntheticMicWave = true;
+      return;
+    }
+    try {
+      let stream: MediaStream;
       try {
-        rec.stop();
+        // Non-APM passive mic tap avoids Windows communication-mode conflict with webkitSpeechRecognition
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+        });
       } catch {
-        // ignore
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+      if (genId !== this.voiceGenId || !this.voiceActive) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      this.micStream = stream;
+      this.micAttachedPerf = performance.now();
+      this.micSource = this.ctx.createMediaStreamSource(stream);
+      this.micAnalyser = this.ctx.createAnalyser();
+      this.micAnalyser.fftSize = 128;
+      this.micAnalyser.minDecibels = -85;
+      this.micAnalyser.maxDecibels = -22;
+      this.micAnalyser.smoothingTimeConstant = 0.72;
+      this.micSource.connect(this.micAnalyser);
+      this.useSyntheticMicWave = false;
+    } catch {
+      if (genId === this.voiceGenId && this.voiceActive) {
+        this.useSyntheticMicWave = true;
       }
     }
+  }
 
+  private formatVoiceError(code: string): string {
+    switch (code) {
+      case 'not-allowed':
+      case 'service-not-allowed':
+        return 'VOICE ERR // MIC PERMISSION DENIED OR BLOCKED';
+      case 'network':
+        return 'VOICE ERR // STT NETWORK UNAVAILABLE IN WEBVIEW';
+      case 'no-speech':
+        return 'VOICE // NO SPEECH DETECTED — CHECK MIC INPUT';
+      case 'audio-capture':
+        return 'VOICE ERR // NO MICROPHONE DEVICE DETECTED';
+      case 'aborted':
+        return 'VOICE // CAPTURE ABORTED';
+      default:
+        return `VOICE ERR // ${code.toUpperCase()}`;
+    }
+  }
+
+  private detachRecognition(rec: SpeechRecognitionInstance | null): void {
+    if (!rec) return;
+    rec.onstart = null;
+    rec.onresult = null;
+    rec.onerror = null;
+    rec.onend = null;
+    try {
+      rec.stop();
+    } catch {
+      // ignore
+    }
+    if (this.recognition === rec) {
+      this.recognition = null;
+    }
+  }
+
+  private teardownMicAnalyser(): void {
     if (this.micSource) {
       try {
         this.micSource.disconnect();
@@ -1121,43 +1327,169 @@ class AudioEngine {
       this.micStream.getTracks().forEach((track) => track.stop());
       this.micStream = null;
     }
-
-    onStatus?.('VOICE // STANDBY', false);
   }
 
-  public prepareVocalTurn(promptHint: string): void {
+  public stopVoiceInput(opts?: {
+    reason?: 'manual' | 'ended' | 'error';
+    statusText?: string;
+    isError?: boolean;
+  }): void {
+    this.voiceGenId++;
+    const wasActive = this.voiceActive || this.recognition !== null || this.micStream !== null;
+    this.voiceActive = false;
+    this.useSyntheticMicWave = false;
+
+    const callbacks = this.activeVoiceCallbacks;
+    this.activeVoiceCallbacks = null;
+
+    if (this.recognition) {
+      const rec = this.recognition;
+      this.recognition = null;
+      rec.onstart = null;
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.stop();
+      } catch {
+        // ignore
+      }
+    }
+
+    this.teardownMicAnalyser();
+
+    if (!wasActive && !opts?.statusText) return;
+
+    if (!this.voiceHadError && this.voiceLatestInterim) {
+      this.voiceCommittedText = [this.voiceCommittedText, this.voiceLatestInterim]
+        .filter(Boolean)
+        .join(' ');
+    }
+    const finalText = this.voiceCommittedText.trim();
+    this.voiceLatestInterim = '';
+    this.voiceCommittedText = '';
+
+    const isError = Boolean(opts?.isError || this.voiceHadError);
+    const statusText =
+      opts?.statusText ??
+      (finalText
+        ? 'VOICE // CAPTURED — PRESS ENTER OR EXEC TO SEND'
+        : 'VOICE // STANDBY');
+
+    callbacks?.onStatus(statusText, false, isError);
+    callbacks?.onComplete?.(finalText, isError);
+  }
+
+  public prepareVocalTurn(
+    promptHint: string,
+    langHint?: 'en-US' | 'en-GB' | 'id-ID' | 'en' | 'id'
+  ): void {
     this.cancelSpeech();
+    if (langHint) {
+      const lower = langHint.toLowerCase();
+      this.turnLangLock = lower.startsWith('id') ? 'id' : 'en';
+      this.preferredLocaleLock =
+        lower === 'id' ? 'id-id' : lower === 'en' ? 'en-us' : lower;
+      return;
+    }
     const trimmed = promptHint.trim();
     this.turnLangLock = trimmed.length >= 8 ? detectDominantLang(trimmed) : null;
   }
 
   public enqueueStreamingText(delta: string): void {
     if (!this.vocalOutEnabled || !('speechSynthesis' in window) || !delta) return;
-    this.ttsRawBuffer += delta;
-    this.ttsRawBuffer = this.ttsRawBuffer.replace(/```[\s\S]*?```/g, ' ');
 
-    const fenceIdx = this.ttsRawBuffer.indexOf('```');
-    const speakablePrefix = fenceIdx >= 0 ? this.ttsRawBuffer.slice(0, fenceIdx) : this.ttsRawBuffer;
-    const heldSuffix = fenceIdx >= 0 ? this.ttsRawBuffer.slice(fenceIdx) : '';
+    const incoming = this.ttsFenceCarry + delta;
+    this.ttsFenceCarry = '';
 
-    if (!speakablePrefix) return;
+    let pos = 0;
+    const prevBufLen = this.ttsRawBuffer.length;
 
-    const match = speakablePrefix.match(/[\s\S]*?[.!?;—\n]+(?=\s|$)/);
-    if (match && match[0].trim().length >= 18) {
-      const segment = match[0];
-      const remainder = speakablePrefix.slice(segment.length);
-      this.ttsRawBuffer = remainder + heldSuffix;
-      this.queueSpokenSegment(segment);
+    while (pos < incoming.length) {
+      const fenceIdx = incoming.indexOf('```', pos);
+      if (!this.ttsInCodeFence) {
+        if (fenceIdx !== -1) {
+          if (fenceIdx > pos) {
+            this.ttsRawBuffer += incoming.slice(pos, fenceIdx);
+          }
+          this.ttsInCodeFence = true;
+          pos = fenceIdx + 3;
+          continue;
+        }
+        const trailingTicks = incoming.endsWith('``') ? 2 : incoming.endsWith('`') ? 1 : 0;
+        const end = incoming.length - trailingTicks;
+        if (end > pos) {
+          this.ttsRawBuffer += incoming.slice(pos, end);
+        }
+        if (trailingTicks > 0) {
+          this.ttsFenceCarry = incoming.slice(end);
+        }
+        break;
+      } else {
+        if (fenceIdx !== -1) {
+          this.ttsRawBuffer += ' ';
+          this.ttsInCodeFence = false;
+          pos = fenceIdx + 3;
+          continue;
+        }
+        const trailingTicks = incoming.endsWith('``') ? 2 : incoming.endsWith('`') ? 1 : 0;
+        if (trailingTicks > 0) {
+          this.ttsFenceCarry = incoming.slice(incoming.length - trailingTicks);
+        }
+        break;
+      }
+    }
+
+    if (this.ttsRawBuffer.length === prevBufLen || this.ttsRawBuffer.length < 18) return;
+
+    // Scan incrementally from the newly appended boundary for sentence breaks
+    const scanStart = Math.max(0, prevBufLen - 1);
+    let splitAt = -1;
+    for (let i = scanStart; i < this.ttsRawBuffer.length; i++) {
+      const ch = this.ttsRawBuffer[i];
+      if (ch === '.' || ch === '!' || ch === '?' || ch === ';' || ch === '—' || ch === '\n') {
+        const nextCh = this.ttsRawBuffer[i + 1];
+        if (nextCh === undefined || /\s/.test(nextCh)) {
+          if (i + 1 >= 18) {
+            splitAt = i + 1;
+          }
+        }
+      }
+    }
+
+    // Prevent Chrome cloud TTS cutoff on ultra-long clauses without sentence punctuation
+    if (splitAt <= 0 && this.ttsRawBuffer.length >= 220) {
+      for (let i = 210; i >= 90; i--) {
+        const ch = this.ttsRawBuffer[i];
+        if (ch === ',' || ch === ':' || /\s/.test(ch)) {
+          splitAt = i + 1;
+          break;
+        }
+      }
+    }
+
+    if (splitAt > 0) {
+      const segment = this.ttsRawBuffer.slice(0, splitAt);
+      this.ttsRawBuffer = this.ttsRawBuffer.slice(splitAt);
+      if (segment.trim()) {
+        this.queueSpokenSegment(segment);
+      }
     }
   }
 
   public flushStreamingSpeech(): void {
     if (!this.vocalOutEnabled || !('speechSynthesis' in window)) {
       this.ttsRawBuffer = '';
+      this.ttsFenceCarry = '';
+      this.ttsInCodeFence = false;
       return;
     }
-    const cleanTail = this.ttsRawBuffer.replace(/```[\s\S]*$/g, '').trim();
+    if (!this.ttsInCodeFence && this.ttsFenceCarry) {
+      this.ttsRawBuffer += this.ttsFenceCarry;
+    }
+    const cleanTail = this.ttsRawBuffer.trim();
     this.ttsRawBuffer = '';
+    this.ttsFenceCarry = '';
     this.ttsInCodeFence = false;
     if (cleanTail) {
       this.queueSpokenSegment(cleanTail);
@@ -1170,39 +1502,86 @@ class AudioEngine {
     this.moodPitch = p.ttsPitch;
   }
 
-  public getSpokenCursorInfo(): {
-    vocalEnabled: boolean;
-    speakingOrQueued: boolean;
-    ttsActuallyStarted: boolean;
-    revealedWords: number;
-    currentWordGlobalIndex: number;
-  } {
-    const hasPending =
-      this.ttsSpeaking || this.activeQueueItem !== null || this.utteranceQueue.length > 0;
-    if (!this.vocalOutEnabled || !hasPending) {
+  public hasPendingOrActiveSpeech(): boolean {
+    if (!this.vocalOutEnabled || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      return false;
+    }
+    return (
+      this.activeUtterance !== null ||
+      this.utteranceQueue.length > 0 ||
+      this.ttsRawBuffer.trim().length > 0 ||
+      this.ttsSpeaking
+    );
+  }
+
+  public isTtsSpeaking(): boolean {
+    return this.ttsSpeaking;
+  }
+
+  public getSpokenCursorInfo(): SpokenTimingSnapshot {
+    const vocalSupported =
+      this.vocalOutEnabled && typeof window !== 'undefined' && 'speechSynthesis' in window;
+    const active = this.activeUtterance;
+    const hasPending = active !== null || this.utteranceQueue.length > 0;
+    if (!vocalSupported || !hasPending) {
       return {
-        vocalEnabled: this.vocalOutEnabled,
+        vocalEnabled: vocalSupported,
         speakingOrQueued: false,
         ttsActuallyStarted: this.ttsStartedInTurn,
-        revealedWords: Number.MAX_SAFE_INTEGER,
-        currentWordGlobalIndex: -1
+        currentWordGlobalIndex: -1,
+        utteranceId: 0,
+        utteranceText: '',
+        utteranceStarted: false,
+        utteranceEnded: true,
+        activeCharIndex: -1
       };
     }
     const curGlobal = Math.max(0, this.turnCompletedWords + this.activeUtteranceWordOffset);
     return {
       vocalEnabled: true,
       speakingOrQueued: true,
-      ttsActuallyStarted: this.ttsStartedInTurn,
-      revealedWords: curGlobal + 2,
-      currentWordGlobalIndex: curGlobal
+      ttsActuallyStarted: Boolean(active?.started && !active?.ended),
+      currentWordGlobalIndex: curGlobal,
+      utteranceId: active?.item.id ?? 0,
+      utteranceText: active?.item.cleanText ?? '',
+      utteranceStarted: Boolean(active?.started && !active?.ended),
+      utteranceEnded: Boolean(active?.ended),
+      activeCharIndex: active?.activeCharIndex ?? -1
     };
   }
 
   public cancelSpeech(): void {
+    const synthAvailable = typeof window !== 'undefined' && 'speechSynthesis' in window;
+    const wasBusy =
+      this.ttsSpeaking ||
+      this.activeUtterance !== null ||
+      this.utteranceQueue.length > 0 ||
+      this.pumpTimer !== null ||
+      (synthAvailable && (window.speechSynthesis.speaking || window.speechSynthesis.pending));
+
+    this.speechGenId++;
+    if (this.pumpTimer !== null) {
+      window.clearTimeout(this.pumpTimer);
+      this.pumpTimer = null;
+    }
+    if (this.currentSynthUtterance) {
+      this.currentSynthUtterance.onstart = null;
+      this.currentSynthUtterance.onboundary = null;
+      this.currentSynthUtterance.onend = null;
+      this.currentSynthUtterance.onerror = null;
+      this.currentSynthUtterance = null;
+    }
+    if (this.activeUtterance) {
+      this.activeUtterance.ended = true;
+      this.activeUtterance.started = false;
+      this.activeUtterance.fallbackActive = false;
+      this.activeUtterance = null;
+    }
+
     this.ttsRawBuffer = '';
+    this.ttsFenceCarry = '';
     this.ttsInCodeFence = false;
     this.utteranceQueue = [];
-    this.activeQueueItem = null;
     this.activeBeatIdx = 0;
     this.ttsSpeaking = false;
     this.ttsStartedInTurn = false;
@@ -1211,9 +1590,14 @@ class AudioEngine {
     this.vocalBreath = 0;
     this.boundaryPulseBoost = 0;
     this.turnLangLock = null;
+    this.preferredLocaleLock = null;
     this.turnCompletedWords = 0;
     this.activeUtteranceWordOffset = 0;
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+
+    if (synthAvailable) {
+      if (wasBusy) {
+        this.cancelCooldownUntil = performance.now() + 65;
+      }
       try {
         window.speechSynthesis.cancel();
       } catch {
@@ -1224,7 +1608,7 @@ class AudioEngine {
 
   private queueSpokenSegment(rawSegment: string): void {
     const cleanText = cleanSpeechText(rawSegment);
-    if (!cleanText || this.ttsInCodeFence) return;
+    if (!cleanText) return;
 
     if (!this.turnLangLock) {
       this.turnLangLock = detectDominantLang(cleanText);
@@ -1233,6 +1617,7 @@ class AudioEngine {
     const rate = this.moodRate;
     const compiled = compileSyllableTimeline(cleanText, rate);
     const item: QueuedUtterance = {
+      id: ++this.nextUtteranceId,
       cleanText,
       lang: this.turnLangLock,
       wordCount: compiled.wordCount,
@@ -1240,49 +1625,118 @@ class AudioEngine {
     };
     this.utteranceQueue.push(item);
 
-    if (!this.activeQueueItem) {
+    if (!this.activeUtterance && this.pumpTimer === null) {
       this.pumpUtteranceQueue();
     }
   }
 
   private pumpUtteranceQueue(): void {
     if (!this.vocalOutEnabled || !('speechSynthesis' in window)) return;
-    const next = this.utteranceQueue.shift();
-    if (!next) {
-      this.activeQueueItem = null;
+    if (this.activeUtterance && !this.activeUtterance.ended) return;
+
+    if (this.utteranceQueue.length === 0) {
+      this.activeUtterance = null;
       this.ttsSpeaking = false;
       this.activeUtteranceWordOffset = 0;
       return;
     }
 
-    this.activeQueueItem = next;
+    const myGenId = this.speechGenId;
+    const waitMs = this.cancelCooldownUntil - performance.now();
+    if (waitMs > 0) {
+      if (this.pumpTimer !== null) {
+        window.clearTimeout(this.pumpTimer);
+      }
+      this.pumpTimer = window.setTimeout(() => {
+        this.pumpTimer = null;
+        if (myGenId !== this.speechGenId) return;
+        this.pumpUtteranceQueue();
+      }, Math.ceil(waitMs));
+      return;
+    }
+
+    const next = this.utteranceQueue.shift();
+    if (!next) {
+      this.activeUtterance = null;
+      this.ttsSpeaking = false;
+      this.activeUtteranceWordOffset = 0;
+      return;
+    }
+
+    const state: ActiveUtteranceState = {
+      item: next,
+      genId: myGenId,
+      started: false,
+      ended: false,
+      startPerf: 0,
+      hasRealWordBoundaries: false,
+      fallbackActive: false,
+      activeCharIndex: -1,
+      activeWordIndex: -1
+    };
+    this.activeUtterance = state;
     this.activeBeatIdx = 0;
     this.activeUtteranceWordOffset = 0;
 
     const utter = new SpeechSynthesisUtterance(next.cleanText);
+    this.currentSynthUtterance = utter;
     const voice = this.pickBestVoice(next.lang);
     if (voice) {
       utter.voice = voice;
       utter.lang = voice.lang;
+    } else if (this.preferredLocaleLock === 'en-gb') {
+      utter.lang = 'en-GB';
     } else {
       utter.lang = next.lang === 'id' ? 'id-ID' : 'en-US';
     }
     utter.rate = this.moodRate;
     utter.pitch = this.moodPitch;
 
+    const detachHandlers = () => {
+      utter.onstart = null;
+      utter.onboundary = null;
+      utter.onend = null;
+      utter.onerror = null;
+      if (this.currentSynthUtterance === utter) {
+        this.currentSynthUtterance = null;
+      }
+    };
+
     utter.onstart = () => {
-      if (this.activeQueueItem !== next) return;
+      if (myGenId !== this.speechGenId || this.activeUtterance !== state || state.ended) return;
+      state.started = true;
+      state.startPerf = performance.now();
+      state.activeCharIndex = 0;
+      state.activeWordIndex = 0;
       this.ttsSpeaking = true;
       this.ttsStartedInTurn = true;
-      this.utterStartPerf = performance.now();
+      this.utterStartPerf = state.startPerf;
       this.activeBeatIdx = 0;
+      this.activeUtteranceWordOffset = 0;
     };
 
     utter.onboundary = (ev) => {
-      if (this.activeQueueItem !== next || ev.name === 'sentence') return;
-      const idx = next.timeline.findIndex((b) => !b.isPause && b.charIndex >= ev.charIndex);
+      if (
+        myGenId !== this.speechGenId ||
+        this.activeUtterance !== state ||
+        state.ended ||
+        !state.started ||
+        ev.name === 'sentence'
+      ) {
+        return;
+      }
+      let idx = next.timeline.findIndex((b) => !b.isPause && ev.charIndex < b.wordEndChar);
+      if (idx < 0) {
+        idx = next.timeline.findIndex((b) => !b.isPause && b.charIndex >= ev.charIndex);
+      }
       if (idx >= 0) {
         const beat = next.timeline[idx];
+        if (ev.charIndex > 0 || beat.wordIndex > 0 || next.wordCount <= 1) {
+          state.hasRealWordBoundaries = true;
+          state.fallbackActive = false;
+        }
+        state.activeCharIndex = ev.charIndex;
+        state.activeWordIndex = beat.wordIndex;
         this.activeBeatIdx = idx;
         this.activeUtteranceWordOffset = beat.wordIndex;
         this.utterStartPerf = performance.now() - beat.startSec * 1000;
@@ -1291,22 +1745,38 @@ class AudioEngine {
       }
     };
 
-    const finish = () => {
-      if (this.activeQueueItem !== next) return;
+    const finish = (stopQueue: boolean) => {
+      detachHandlers();
+      if (myGenId !== this.speechGenId || this.activeUtterance !== state || state.ended) return;
+      state.ended = true;
+      state.started = false;
+      state.fallbackActive = false;
       this.turnCompletedWords += next.wordCount;
       this.activeUtteranceWordOffset = 0;
-      this.activeQueueItem = null;
+      this.activeUtterance = null;
       this.ttsSpeaking = false;
+      if (stopQueue) {
+        this.utteranceQueue = [];
+        return;
+      }
       this.pumpUtteranceQueue();
     };
 
-    utter.onend = finish;
-    utter.onerror = finish;
+    utter.onend = () => finish(false);
+    utter.onerror = (ev) => {
+      const errCode = (ev as unknown as { error?: string }).error ?? '';
+      const stopQueue =
+        errCode === 'canceled' || errCode === 'interrupted' || errCode === 'not-allowed';
+      finish(stopQueue);
+    };
 
     try {
+      if (window.speechSynthesis.paused) {
+        window.speechSynthesis.resume();
+      }
       window.speechSynthesis.speak(utter);
     } catch {
-      finish();
+      finish(true);
     }
   }
 
@@ -1318,32 +1788,67 @@ class AudioEngine {
     let targetFormant = this.vocalFormant;
     let targetBreath = 0;
 
-    if (this.ttsSpeaking && this.activeQueueItem) {
-      const elapsedSec = Math.max(0, (performance.now() - this.utterStartPerf) / 1000);
-      const tl = this.activeQueueItem.timeline;
+    const st = this.activeUtterance;
+    if (this.ttsSpeaking && st && st.started && !st.ended) {
+      const nowPerf = performance.now();
+      const elapsedSec = Math.max(0, (nowPerf - st.startPerf) / 1000);
+      const tl = st.item.timeline;
 
-      while (
-        this.activeBeatIdx + 1 < tl.length &&
-        elapsedSec >= tl[this.activeBeatIdx + 1].startSec
-      ) {
-        this.activeBeatIdx++;
+      // Chrome cloud voices often omit onboundary: engage utterance-locked fallback after ~250ms
+      if (!st.hasRealWordBoundaries && !st.fallbackActive && nowPerf - st.startPerf >= 250) {
+        st.fallbackActive = true;
       }
 
-      const beat = tl[this.activeBeatIdx];
-      if (beat) {
-        this.activeUtteranceWordOffset = beat.wordIndex;
-        targetFormant = beat.formant;
-        if (beat.isPause) {
-          targetBreath = beat.breath;
-        } else {
-          const localT = elapsedSec - beat.startSec;
+      if (st.fallbackActive) {
+        while (
+          this.activeBeatIdx + 1 < tl.length &&
+          elapsedSec >= tl[this.activeBeatIdx + 1].startSec
+        ) {
+          this.activeBeatIdx++;
+        }
+        const beat = tl[this.activeBeatIdx];
+        if (beat) {
+          st.activeCharIndex = beat.charIndex;
+          st.activeWordIndex = beat.wordIndex;
+          this.activeUtteranceWordOffset = beat.wordIndex;
+          targetFormant = beat.formant;
+          if (beat.isPause) {
+            targetBreath = beat.breath;
+          } else {
+            const localT = elapsedSec - beat.startSec;
+            if (localT >= 0 && localT <= beat.durSec) {
+              const u = localT / Math.max(0.02, beat.durSec);
+              const hann = 0.5 - 0.5 * Math.cos(u * Math.PI * 2);
+              const floor = beat.strength * 0.28;
+              targetPulse = floor + (beat.strength - floor) * hann;
+            } else {
+              targetPulse = beat.strength * 0.18;
+            }
+          }
+        }
+      } else {
+        // Real onboundary mode: animate intra-word pulse without advancing words ahead of onboundary
+        const wordElapsedSec = Math.max(0, (nowPerf - this.utterStartPerf) / 1000);
+        let beatIdx = this.activeBeatIdx;
+        while (
+          beatIdx + 1 < tl.length &&
+          tl[beatIdx + 1].wordIndex === st.activeWordIndex &&
+          wordElapsedSec >= tl[beatIdx + 1].startSec
+        ) {
+          beatIdx++;
+        }
+        this.activeBeatIdx = beatIdx;
+        const beat = tl[beatIdx];
+        if (beat) {
+          targetFormant = beat.formant;
+          const localT = wordElapsedSec - beat.startSec;
           if (localT >= 0 && localT <= beat.durSec) {
             const u = localT / Math.max(0.02, beat.durSec);
             const hann = 0.5 - 0.5 * Math.cos(u * Math.PI * 2);
             const floor = beat.strength * 0.28;
             targetPulse = floor + (beat.strength - floor) * hann;
           } else {
-            targetPulse = beat.strength * 0.18;
+            targetPulse = beat.strength * 0.16;
           }
         }
       }
@@ -1381,14 +1886,24 @@ class AudioEngine {
 
     const now = this.ctx.currentTime;
     if (clamped > 0.02) {
-      if (!this.overchargeOsc1 || !this.overchargeOsc2 || !this.overchargeGain || !this.overchargeFilter) {
+      if (
+        !this.overchargeOsc1 ||
+        !this.overchargeOsc2 ||
+        !this.overchargeSubOsc ||
+        !this.overchargeGain ||
+        !this.overchargeFilter
+      ) {
         const osc1 = this.ctx.createOscillator();
         const osc2 = this.ctx.createOscillator();
+        const subOsc = this.ctx.createOscillator();
+        const subMix = this.ctx.createGain();
         const filter = this.ctx.createBiquadFilter();
         const gain = this.ctx.createGain();
 
         osc1.type = 'sawtooth';
         osc2.type = 'triangle';
+        subOsc.type = 'sine';
+        subMix.gain.value = 0.45;
         filter.type = 'lowpass';
         filter.Q.value = 3.6;
 
@@ -1396,20 +1911,32 @@ class AudioEngine {
         osc1.connect(filter);
         osc2.connect(filter);
         filter.connect(gain);
+        subOsc.connect(subMix);
+        subMix.connect(gain);
         gain.connect(this.preCompressorBus);
 
         osc1.start(now);
         osc2.start(now);
+        subOsc.start(now);
         this.overchargeOsc1 = osc1;
         this.overchargeOsc2 = osc2;
+        this.overchargeSubOsc = subOsc;
         this.overchargeFilter = filter;
         this.overchargeGain = gain;
       }
 
+      const targetGain = computeSpeechSafeSfxGain({
+        baseGain: 0.06 + clamped * 0.24,
+        intensity: 1.0,
+        ttsSpeaking: this.ttsSpeaking,
+        muted: this.muted,
+        maxGain: 0.32
+      });
       this.overchargeOsc1.frequency.setTargetAtTime(52 + clamped * 240, now, 0.04);
       this.overchargeOsc2.frequency.setTargetAtTime(104 + clamped * 480, now, 0.04);
+      this.overchargeSubOsc.frequency.setTargetAtTime(36 + clamped * 22, now, 0.04);
       this.overchargeFilter.frequency.setTargetAtTime(240 + clamped * 2400, now, 0.05);
-      this.overchargeGain.gain.setTargetAtTime(0.06 + clamped * 0.28, now, 0.04);
+      this.overchargeGain.gain.setTargetAtTime(Math.max(0.0001, targetGain), now, 0.04);
     } else if (this.overchargeGain) {
       this.overchargeGain.gain.setTargetAtTime(0.0001, now, 0.035);
     }
@@ -1419,61 +1946,510 @@ class AudioEngine {
     this.setOverchargeLevel(0);
     if (!this.canPlaySfx() || !this.ctx || !this.preCompressorBus) return;
     const now = this.ctx.currentTime;
-    const power = Math.max(0.4, Math.min(1, intensity));
+    const power = Math.max(0.35, Math.min(1.0, intensity));
 
-    const osc = this.ctx.createOscillator();
-    const harm = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.type = 'sine';
-    harm.type = 'sawtooth';
-    osc.frequency.setValueAtTime(180, now);
-    osc.frequency.exponentialRampToValueAtTime(30, now + 0.38);
-    harm.frequency.setValueAtTime(90, now);
-    harm.frequency.exponentialRampToValueAtTime(30, now + 0.38);
+    const subPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.42,
+      intensity: power,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.44
+    });
+    const ventPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.20,
+      intensity: power,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.26
+    });
+    const latchPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.14,
+      intensity: power,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.18
+    });
 
-    const lpf = this.ctx.createBiquadFilter();
-    lpf.type = 'lowpass';
-    lpf.frequency.setValueAtTime(950, now);
-    lpf.frequency.exponentialRampToValueAtTime(140, now + 0.36);
-
-    gain.gain.setValueAtTime(0.52 * power, now);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.42);
-    osc.connect(lpf);
-    harm.connect(lpf);
-    lpf.connect(gain);
-    gain.connect(this.preCompressorBus);
-    osc.start(now);
-    harm.start(now);
-    osc.stop(now + 0.44);
-    harm.stop(now + 0.44);
-  }
-
-  public playSonarPing(): void {
-    if (!this.canPlaySfx() || !this.ctx || !this.preCompressorBus) return;
-    const now = this.ctx.currentTime;
-    [
-      { offset: 0, gainVal: 0.22 },
-      { offset: 0.24, gainVal: 0.075 }
-    ].forEach(({ offset, gainVal }) => {
-      if (!this.ctx || !this.preCompressorBus) return;
+    if (subPeak > 0.0005) {
       const osc = this.ctx.createOscillator();
-      const sub = this.ctx.createOscillator();
+      const harm = this.ctx.createOscillator();
+      const lpf = this.ctx.createBiquadFilter();
       const gain = this.ctx.createGain();
       osc.type = 'sine';
-      sub.type = 'triangle';
-      osc.frequency.setValueAtTime(1180, now + offset);
-      sub.frequency.setValueAtTime(590, now + offset);
-      gain.gain.setValueAtTime(0.0001, now + offset);
-      gain.gain.linearRampToValueAtTime(gainVal, now + offset + 0.008);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + 0.32);
-      osc.connect(gain);
-      sub.connect(gain);
+      harm.type = 'sawtooth';
+      osc.frequency.setValueAtTime(168, now);
+      osc.frequency.exponentialRampToValueAtTime(27, now + 0.42);
+      harm.frequency.setValueAtTime(84, now);
+      harm.frequency.exponentialRampToValueAtTime(27, now + 0.42);
+
+      lpf.type = 'lowpass';
+      lpf.frequency.setValueAtTime(920, now);
+      lpf.frequency.exponentialRampToValueAtTime(120, now + 0.40);
+
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(subPeak, now + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.44);
+      osc.connect(lpf);
+      harm.connect(lpf);
+      lpf.connect(gain);
       gain.connect(this.preCompressorBus);
-      osc.start(now + offset);
-      sub.start(now + offset);
-      osc.stop(now + offset + 0.34);
-      sub.stop(now + offset + 0.34);
+      osc.start(now);
+      harm.start(now);
+      osc.stop(now + 0.46);
+      harm.stop(now + 0.46);
+    }
+
+    if (this.turbineNoiseBuffer && ventPeak > 0.0005) {
+      const air = this.ctx.createBufferSource();
+      air.buffer = this.turbineNoiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.Q.value = 2.0;
+      bp.frequency.setValueAtTime(620, now);
+      bp.frequency.exponentialRampToValueAtTime(140, now + 0.26);
+
+      const nGain = this.ctx.createGain();
+      nGain.gain.setValueAtTime(0.0001, now);
+      nGain.gain.linearRampToValueAtTime(ventPeak, now + 0.015);
+      nGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.28);
+      air.connect(bp);
+      bp.connect(nGain);
+      nGain.connect(this.preCompressorBus);
+      air.start(now);
+      air.stop(now + 0.30);
+    }
+
+    if (latchPeak > 0.0005) {
+      const tLatch = now + 0.03;
+      const latchA = this.ctx.createOscillator();
+      const latchB = this.ctx.createOscillator();
+      const bp = this.ctx.createBiquadFilter();
+      const gain = this.ctx.createGain();
+      latchA.type = 'triangle';
+      latchB.type = 'sine';
+      latchA.frequency.setValueAtTime(760, tLatch);
+      latchA.frequency.exponentialRampToValueAtTime(310, tLatch + 0.065);
+      latchB.frequency.setValueAtTime(1240, tLatch);
+      latchB.frequency.exponentialRampToValueAtTime(620, tLatch + 0.065);
+
+      bp.type = 'bandpass';
+      bp.Q.value = 4.6;
+      bp.frequency.setValueAtTime(980, tLatch);
+
+      gain.gain.setValueAtTime(0.0001, tLatch);
+      gain.gain.linearRampToValueAtTime(latchPeak, tLatch + 0.004);
+      gain.gain.exponentialRampToValueAtTime(0.0001, tLatch + 0.075);
+
+      latchA.connect(bp);
+      latchB.connect(bp);
+      bp.connect(gain);
+      gain.connect(this.preCompressorBus);
+      latchA.start(tLatch);
+      latchB.start(tLatch);
+      latchA.stop(tLatch + 0.08);
+      latchB.stop(tLatch + 0.08);
+    }
+  }
+
+  /**
+   * Metallic titanium/brass vernier escapement ratchet ticks synced to Astrolabe flywheel speed.
+   */
+  public playCoreVernierRatchet(speedNorm: number, panX = 0): void {
+    const nowPerf = performance.now();
+    if (nowPerf - this.lastVernierRatchetPerf < 36) return;
+    this.lastVernierRatchetPerf = nowPerf;
+    if (!this.canPlaySfx() || !this.ctx || !this.preCompressorBus) return;
+
+    const norm = Math.max(0, Math.min(1, speedNorm));
+    const tickPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.065 + norm * 0.045,
+      intensity: 1.0,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.11
     });
+    if (tickPeak <= 0.0005) return;
+
+    const now = this.ctx.currentTime;
+    const dest = this.createStereoTarget(panX);
+    const jitter = 0.97 + Math.random() * 0.06;
+
+    const clickOsc = this.ctx.createOscillator();
+    const harmOsc = this.ctx.createOscillator();
+    const bp = this.ctx.createBiquadFilter();
+    const clickGain = this.ctx.createGain();
+    clickOsc.type = 'triangle';
+    harmOsc.type = 'sine';
+    clickOsc.frequency.setValueAtTime(1650 * jitter, now);
+    clickOsc.frequency.exponentialRampToValueAtTime(920 * jitter, now + 0.024);
+    harmOsc.frequency.setValueAtTime(2480 * jitter, now);
+    harmOsc.frequency.exponentialRampToValueAtTime(1820 * jitter, now + 0.024);
+
+    bp.type = 'bandpass';
+    bp.Q.value = 6.2;
+    bp.frequency.setValueAtTime(1550 * jitter, now);
+
+    clickGain.gain.setValueAtTime(0.0001, now);
+    clickGain.gain.linearRampToValueAtTime(tickPeak, now + 0.0025);
+    clickGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.028);
+
+    clickOsc.connect(bp);
+    harmOsc.connect(bp);
+    bp.connect(clickGain);
+    clickGain.connect(dest);
+    clickOsc.start(now);
+    harmOsc.start(now);
+    clickOsc.stop(now + 0.032);
+    harmOsc.stop(now + 0.032);
+
+    const detent = this.ctx.createOscillator();
+    const detentGain = this.ctx.createGain();
+    detent.type = 'triangle';
+    detent.frequency.setValueAtTime((195 + 85 * norm) * jitter, now);
+    detent.frequency.exponentialRampToValueAtTime(92, now + 0.034);
+    detentGain.gain.setValueAtTime(0.0001, now);
+    detentGain.gain.linearRampToValueAtTime(tickPeak * 0.65, now + 0.003);
+    detentGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.038);
+
+    detent.connect(detentGain);
+    detentGain.connect(dest);
+    detent.start(now);
+    detent.stop(now + 0.042);
+  }
+
+  /**
+   * Heavy Magnetic Brake arrest: sub-bass kinetic thud + solenoid clamp + iris lock detent.
+   */
+  public playCoreMagneticBrake(intensity = 1.0, panX = 0): void {
+    const nowPerf = performance.now();
+    if (nowPerf - this.lastBrakePerf < 160) return;
+    this.lastBrakePerf = nowPerf;
+    if (!this.canPlaySfx() || !this.ctx || !this.preCompressorBus) return;
+
+    const pwr = Math.max(0.3, Math.min(1.2, intensity));
+    const subPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.34,
+      intensity: pwr,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.42
+    });
+    const clampPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.22,
+      intensity: pwr,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.30
+    });
+    const latchPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.18,
+      intensity: pwr,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.24
+    });
+    if (subPeak <= 0.0005) return;
+
+    const now = this.ctx.currentTime;
+    const dest = this.createStereoTarget(panX);
+
+    const sub = this.ctx.createOscillator();
+    const subHarm = this.ctx.createOscillator();
+    const subGain = this.ctx.createGain();
+    sub.type = 'sine';
+    subHarm.type = 'triangle';
+    sub.frequency.setValueAtTime(124, now);
+    sub.frequency.exponentialRampToValueAtTime(28, now + 0.22);
+    subHarm.frequency.setValueAtTime(62, now);
+    subHarm.frequency.exponentialRampToValueAtTime(28, now + 0.22);
+    subGain.gain.setValueAtTime(0.0001, now);
+    subGain.gain.linearRampToValueAtTime(subPeak, now + 0.006);
+    subGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.24);
+    sub.connect(subGain);
+    subHarm.connect(subGain);
+    subGain.connect(dest);
+    sub.start(now);
+    subHarm.start(now);
+    sub.stop(now + 0.25);
+    subHarm.stop(now + 0.25);
+
+    const clampOsc = this.ctx.createOscillator();
+    const clampBp = this.ctx.createBiquadFilter();
+    const clampGain = this.ctx.createGain();
+    clampOsc.type = 'sawtooth';
+    clampOsc.frequency.setValueAtTime(540, now);
+    clampOsc.frequency.exponentialRampToValueAtTime(130, now + 0.14);
+    clampBp.type = 'bandpass';
+    clampBp.Q.value = 3.6;
+    clampBp.frequency.setValueAtTime(680, now);
+    clampBp.frequency.exponentialRampToValueAtTime(180, now + 0.14);
+    clampGain.gain.setValueAtTime(0.0001, now);
+    clampGain.gain.linearRampToValueAtTime(clampPeak, now + 0.005);
+    clampGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
+    clampOsc.connect(clampBp);
+    clampBp.connect(clampGain);
+    clampGain.connect(dest);
+    clampOsc.start(now);
+    clampOsc.stop(now + 0.17);
+
+    const tLatch = now + 0.022;
+    const latchA = this.ctx.createOscillator();
+    const latchB = this.ctx.createOscillator();
+    const latchBp = this.ctx.createBiquadFilter();
+    const latchGain = this.ctx.createGain();
+    latchA.type = 'triangle';
+    latchB.type = 'sine';
+    latchA.frequency.setValueAtTime(740, tLatch);
+    latchA.frequency.exponentialRampToValueAtTime(420, tLatch + 0.05);
+    latchB.frequency.setValueAtTime(1190, tLatch);
+    latchB.frequency.exponentialRampToValueAtTime(710, tLatch + 0.05);
+    latchBp.type = 'bandpass';
+    latchBp.Q.value = 5.0;
+    latchBp.frequency.setValueAtTime(920, tLatch);
+    latchGain.gain.setValueAtTime(0.0001, tLatch);
+    latchGain.gain.linearRampToValueAtTime(latchPeak, tLatch + 0.003);
+    latchGain.gain.exponentialRampToValueAtTime(0.0001, tLatch + 0.06);
+    latchA.connect(latchBp);
+    latchB.connect(latchBp);
+    latchBp.connect(latchGain);
+    latchGain.connect(dest);
+    latchA.start(tLatch);
+    latchB.start(tLatch);
+    latchA.stop(tLatch + 0.065);
+    latchB.stop(tLatch + 0.065);
+  }
+
+  /**
+   * Direct Core Calibration Pulse: deep servo micro-thump + twin iris aperture flutter resonant pings.
+   */
+  public playCoreResonanceTap(panX = 0): void {
+    const nowPerf = performance.now();
+    if (nowPerf - this.lastResonanceTapPerf < 120) return;
+    this.lastResonanceTapPerf = nowPerf;
+    if (!this.canPlaySfx() || !this.ctx || !this.preCompressorBus) return;
+
+    const thumpPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.22,
+      intensity: 1.0,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.28
+    });
+    const pingPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.11,
+      intensity: 1.0,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.15
+    });
+    if (thumpPeak <= 0.0005) return;
+
+    const now = this.ctx.currentTime;
+    const dest = this.createStereoTarget(panX);
+
+    const thump = this.ctx.createOscillator();
+    const thumpGain = this.ctx.createGain();
+    thump.type = 'sine';
+    thump.frequency.setValueAtTime(148, now);
+    thump.frequency.exponentialRampToValueAtTime(48, now + 0.085);
+    thumpGain.gain.setValueAtTime(0.0001, now);
+    thumpGain.gain.linearRampToValueAtTime(thumpPeak, now + 0.005);
+    thumpGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.095);
+    thump.connect(thumpGain);
+    thumpGain.connect(dest);
+    thump.start(now);
+    thump.stop(now + 0.10);
+
+    const fireIrisPing = (offsetSec: number, fStart: number, fEnd: number) => {
+      if (!this.ctx) return;
+      const t0 = now + offsetSec;
+      const osc = this.ctx.createOscillator();
+      const bp = this.ctx.createBiquadFilter();
+      const g = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(fStart, t0);
+      osc.frequency.exponentialRampToValueAtTime(fEnd, t0 + 0.055);
+      bp.type = 'bandpass';
+      bp.Q.value = 4.4;
+      bp.frequency.setValueAtTime((fStart + fEnd) * 0.55, t0);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(pingPeak, t0 + 0.004);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.068);
+      osc.connect(bp);
+      bp.connect(g);
+      g.connect(dest);
+      osc.start(t0);
+      osc.stop(t0 + 0.072);
+    };
+
+    fireIrisPing(0, 415, 622);
+    fireIrisPing(0.042, 588, 392);
+  }
+
+  /**
+   * Weighted Orbital Focus Lock: low-end iris servo sweep + machined lock detent clack.
+   */
+  public playOrbitalFocusLock(panX = 0, isCoreReturn = false): void {
+    const nowPerf = performance.now();
+    if (nowPerf - this.lastFocusLockPerf < 140) return;
+    this.lastFocusLockPerf = nowPerf;
+    if (!this.canPlaySfx() || !this.ctx || !this.preCompressorBus) return;
+
+    const servoPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.24,
+      intensity: 1.0,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.32
+    });
+    const clackPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.14,
+      intensity: 1.0,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.19
+    });
+    if (servoPeak <= 0.0005) return;
+
+    const now = this.ctx.currentTime;
+    const dest = this.createStereoTarget(panX);
+
+    const servo = this.ctx.createOscillator();
+    const sub = this.ctx.createOscillator();
+    const lpf = this.ctx.createBiquadFilter();
+    const gain = this.ctx.createGain();
+
+    servo.type = 'sawtooth';
+    sub.type = 'sine';
+    servo.frequency.setValueAtTime(isCoreReturn ? 210 : 120, now);
+    servo.frequency.exponentialRampToValueAtTime(isCoreReturn ? 82 : 240, now + 0.14);
+    sub.frequency.setValueAtTime(isCoreReturn ? 105 : 60, now);
+    sub.frequency.exponentialRampToValueAtTime(isCoreReturn ? 41 : 96, now + 0.16);
+
+    lpf.type = 'lowpass';
+    lpf.Q.value = 2.8;
+    lpf.frequency.setValueAtTime(isCoreReturn ? 680 : 320, now);
+    lpf.frequency.exponentialRampToValueAtTime(isCoreReturn ? 220 : 940, now + 0.15);
+
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(servoPeak, now + 0.014);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
+
+    servo.connect(lpf);
+    sub.connect(lpf);
+    lpf.connect(gain);
+    gain.connect(dest);
+    servo.start(now);
+    sub.start(now);
+    servo.stop(now + 0.19);
+    sub.stop(now + 0.19);
+
+    const tClack = now + 0.045;
+    const clack = this.ctx.createOscillator();
+    const clackBp = this.ctx.createBiquadFilter();
+    const clackGain = this.ctx.createGain();
+    clack.type = 'triangle';
+    clack.frequency.setValueAtTime(isCoreReturn ? 520 : 880, tClack);
+    clack.frequency.exponentialRampToValueAtTime(isCoreReturn ? 280 : 490, tClack + 0.048);
+    clackBp.type = 'bandpass';
+    clackBp.Q.value = 4.8;
+    clackBp.frequency.setValueAtTime(isCoreReturn ? 520 : 860, tClack);
+    clackGain.gain.setValueAtTime(0.0001, tClack);
+    clackGain.gain.linearRampToValueAtTime(clackPeak, tClack + 0.003);
+    clackGain.gain.exponentialRampToValueAtTime(0.0001, tClack + 0.056);
+    clack.connect(clackBp);
+    clackBp.connect(clackGain);
+    clackGain.connect(dest);
+    clack.start(tClack);
+    clack.stop(tClack + 0.06);
+  }
+
+  public playSonarPing(panX = 0): void {
+    const nowPerf = performance.now();
+    if (nowPerf - this.lastSonarPerf < 140) return;
+    this.lastSonarPerf = nowPerf;
+    if (!this.canPlaySfx() || !this.ctx || !this.preCompressorBus) return;
+
+    const subPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.26,
+      intensity: 1.0,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.34
+    });
+    const bellPeak = computeSpeechSafeSfxGain({
+      baseGain: 0.16,
+      intensity: 1.0,
+      ttsSpeaking: this.ttsSpeaking,
+      muted: this.muted,
+      maxGain: 0.22
+    });
+    if (subPeak <= 0.0005 && bellPeak <= 0.0005) return;
+
+    const now = this.ctx.currentTime;
+    const mainDest = this.createStereoTarget(panX);
+
+    // 1. Deep chamber sub-bass wave (92Hz -> 38Hz)
+    if (subPeak > 0.0005) {
+      const subWave = this.ctx.createOscillator();
+      const subGain = this.ctx.createGain();
+      subWave.type = 'sine';
+      subWave.frequency.setValueAtTime(92, now);
+      subWave.frequency.exponentialRampToValueAtTime(38, now + 0.46);
+      subGain.gain.setValueAtTime(0.0001, now);
+      subGain.gain.linearRampToValueAtTime(subPeak, now + 0.012);
+      subGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.48);
+      subWave.connect(subGain);
+      subGain.connect(mainDest);
+      subWave.start(now);
+      subWave.stop(now + 0.50);
+    }
+
+    // 2. Resonant Sovereign OS metallic sonar bell triad + distance-timed cavernous echoes
+    if (bellPeak > 0.0005) {
+      const bellFreqs = [528, 1058, 1586];
+      const echoes = [
+        { offset: 0, gainScale: 1.0, dur: 0.55, cutoff: 1900, pan: panX },
+        { offset: 0.36, gainScale: 0.42, dur: 0.44, cutoff: 1150, pan: -panX * 0.4 },
+        { offset: 0.70, gainScale: 0.20, dur: 0.38, cutoff: 780, pan: panX * 0.35 }
+      ];
+
+      for (const echo of echoes) {
+        const t0 = now + echo.offset;
+        const dest = this.createStereoTarget(echo.pan);
+        const bp = this.ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.Q.value = 5.5;
+        bp.frequency.setValueAtTime(920, t0);
+        bp.frequency.exponentialRampToValueAtTime(640, t0 + echo.dur);
+
+        const lpf = this.ctx.createBiquadFilter();
+        lpf.type = 'lowpass';
+        lpf.frequency.setValueAtTime(echo.cutoff, t0);
+
+        const gain = this.ctx.createGain();
+        gain.gain.setValueAtTime(0.0001, t0);
+        gain.gain.linearRampToValueAtTime(bellPeak * echo.gainScale, t0 + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + echo.dur);
+
+        bp.connect(lpf);
+        lpf.connect(gain);
+        gain.connect(dest);
+
+        bellFreqs.forEach((freq, idx) => {
+          if (!this.ctx) return;
+          const osc = this.ctx.createOscillator();
+          const mix = this.ctx.createGain();
+          osc.type = idx === 1 ? 'triangle' : 'sine';
+          osc.frequency.setValueAtTime(freq, t0);
+          mix.gain.value = idx === 0 ? 0.55 : idx === 1 ? 0.32 : 0.16;
+          osc.connect(mix);
+          mix.connect(bp);
+          osc.start(t0);
+          osc.stop(t0 + echo.dur + 0.02);
+        });
+      }
+    }
   }
 
   public playColdBoot(): void {
@@ -1517,11 +2493,14 @@ class AudioEngine {
   public sampleSpectrum(outBins: Uint8Array<ArrayBuffer>, timeSec: number): number {
     if (this.micAnalyser && this.voiceActive && !this.useSyntheticMicWave) {
       this.micAnalyser.getByteFrequencyData(outBins);
+      const lowBin = Math.max(1, Math.floor(outBins.length * 0.02));
+      const highBin = Math.min(outBins.length, Math.ceil(outBins.length * 0.45));
       let sum = 0;
-      for (let i = 0; i < outBins.length; i++) {
+      for (let i = lowBin; i < highBin; i++) {
         sum += outBins[i];
       }
-      return Math.min(1, sum / (outBins.length * 110));
+      const count = Math.max(1, highBin - lowBin);
+      return Math.min(1, sum / (count * 82));
     }
 
     if (this.voiceActive) {

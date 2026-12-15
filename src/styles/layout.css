@@ -1,3 +1,8 @@
+:root {
+  --accent-rgb: var(--accent-primary-rgb);
+  color-scheme: dark;
+}
+
 *,
 *::before,
 *::after {
@@ -11,6 +16,7 @@ body {
   width: 100%;
   height: 100vh;
   overflow: hidden;
+  overscroll-behavior: none;
   background-color: var(--bg-void);
   color: var(--text-readout);
   font-family: var(--font-sans);
@@ -68,6 +74,7 @@ body.phase-lock-recoil #visor-svg-layer {
   inset: 0;
   width: 100%;
   height: 100%;
+  will-change: transform;
 }
 
 .visor-hairline {
@@ -96,12 +103,15 @@ body.phase-lock-recoil #visor-svg-layer {
   width: 100%;
   height: 100%;
   opacity: 0.94;
-  filter: drop-shadow(0 0 6px rgba(var(--accent-primary-rgb), 0.35));
-  transition: transform 0.18s var(--ease-snap), filter 0.2s ease, opacity 0.2s ease;
+  transition: opacity 0.18s ease;
 }
 
 .cursor-reticle-host.is-target-lock .visor-reticle-svg {
-  filter: drop-shadow(0 0 12px rgba(var(--accent-primary-rgb), 0.72));
+  opacity: 1;
+}
+
+.cursor-reticle-host.is-text-dim .visor-reticle-svg {
+  opacity: 0.18;
 }
 
 .svg-degree-ring {
@@ -187,6 +197,7 @@ body[data-visor-state='ARMED_INPUT'] #svg-ring-inner {
   animation: ringSpinCCW 48s linear infinite;
 }
 
+body[data-visor-state='UPLINK_INIT'] #svg-ring-outer,
 body[data-visor-state='UPLINK_WAIT'] #svg-ring-outer {
   animation: ringSpinCW 6s linear infinite;
 }
@@ -400,6 +411,7 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   align-items: start;
   gap: 10px;
   pointer-events: none;
+  will-change: transform;
   z-index: 30;
 }
 
@@ -468,16 +480,19 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   min-width: 0;
   padding: 4px 8px;
   background: var(--bg-holo);
-  backdrop-filter: blur(8px);
-  border-bottom: 1px solid var(--border-hairline);
-  overflow: hidden;
+  border: 1px solid var(--border-hairline);
+  overflow: visible;
 }
 
 .timeline-nodes {
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 4px;
   overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
   scrollbar-width: none;
 }
 
@@ -485,89 +500,114 @@ body[data-visor-state='FAULT_RECOVERY'] .svg-arc-inner {
   display: none;
 }
 
-/* Layer 3: Dynamic 4-Zone Spatial Inspector Pod */
+/* Layer 3: Orbit-Tethered Spatial Inspector Pod (1/4 Header : 3/4 Content) */
 .orbital-inspector-pod {
   position: fixed;
-  top: 86px;
+  top: 0;
+  left: 0;
+  right: auto;
   bottom: auto;
-  right: 30px;
-  left: auto;
-  width: min(476px, 43vw);
-  height: clamp(340px, 54vh, 520px);
-  max-height: calc(100vh - 202px);
-  padding: 13px 15px;
+  width: clamp(332px, 31.5vw, 488px);
+  height: 280px;
+  min-height: 236px;
+  max-height: clamp(252px, 50vh, calc(100vh - 236px));
+  padding: 10px 14px;
   display: flex;
   flex-direction: column;
-  background: var(--bg-holo-strong);
-  backdrop-filter: blur(14px);
-  border-top: 1px solid rgba(var(--accent-primary-rgb), 0.42);
-  border-bottom: 1px solid rgba(var(--accent-primary-rgb), 0.42);
-  border-left: 1px solid rgba(var(--accent-primary-rgb), 0.16);
-  border-right: 1px solid rgba(var(--accent-primary-rgb), 0.16);
+  background: var(--bg-pod, rgba(4, 8, 14, 0.985));
+  border: 1px solid rgba(var(--accent-primary-rgb), 0.42);
   box-shadow:
-    0 24px 62px rgba(0, 0, 0, 0.72),
-    0 0 28px rgba(var(--accent-primary-rgb), 0.14);
-  perspective: 1200px;
+    0 24px 64px rgba(0, 0, 0, 0.92),
+    0 0 0 1px rgba(0, 0, 0, 0.78),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.04);
+  perspective: 1100px;
   pointer-events: none;
   opacity: 0;
   visibility: hidden;
   z-index: 42;
   contain: layout style;
-  overflow-x: hidden;
-  transform: perspective(1200px) rotateY(-8deg) scale(0.88) translate3d(24px, 0, 0);
-  transform-origin: center center;
+  overflow: hidden;
+  overscroll-behavior: contain;
+  will-change: transform, opacity;
+  transform-origin: left center;
   transition:
-    opacity 0.22s var(--ease-expo),
-    transform 0.28s var(--ease-expo),
-    border-color 0.22s ease,
-    box-shadow 0.22s ease,
-    visibility 0.22s linear;
+    width 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 310ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.22s ease;
 }
 
-.orbital-inspector-pod[data-zone='right-upper'] {
-  right: 30px;
-  left: auto;
-  top: 86px;
-  bottom: auto;
+.orbital-inspector-pod.is-height-snap {
+  transition: border-color 0.22s ease !important;
 }
 
-.orbital-inspector-pod[data-zone='right-lower'] {
-  right: 30px;
-  left: auto;
-  top: auto;
-  bottom: 112px;
+body.is-focus-mode .orbital-inspector-pod {
+  width: clamp(440px, 46vw, 720px);
+  max-height: clamp(320px, 66vh, calc(100vh - 188px));
+  padding: 13px 18px;
 }
 
-.orbital-inspector-pod[data-zone='left-upper'] {
-  left: 30px;
-  right: auto;
-  top: 86px;
-  bottom: auto;
-  transform: perspective(1200px) rotateY(8deg) scale(0.88) translate3d(-24px, 0, 0);
+body.is-focus-mode .azimuth-tape,
+body.is-focus-mode .pitch-ladder,
+body.is-focus-mode .visor-frame-arcs {
+  opacity: 0.18;
+  transition: opacity 0.28s ease;
 }
 
-.orbital-inspector-pod[data-zone='left-lower'] {
-  left: 30px;
-  right: auto;
-  top: auto;
-  bottom: 112px;
-  transform: perspective(1200px) rotateY(8deg) scale(0.88) translate3d(-24px, 0, 0);
+body.is-focus-mode .ambient-protocol-rail.is-active {
+  opacity: 0.45;
 }
 
-.orbital-inspector-pod[data-dock='left'] {
-  right: auto;
-  left: 30px;
+[data-theme='DOOMSDAY'] .azimuth-tick,
+[data-theme='DOOMSDAY'] .pitch-rung {
+  color: rgba(var(--accent-bronze-rgb), 0.78);
+}
+
+[data-theme='DOOMSDAY'] .visor-hairline {
+  stroke: rgba(var(--accent-bronze-rgb), 0.28);
+}
+
+[data-theme='DOOMSDAY'] .holo-bracket {
+  border-color: var(--accent-bronze);
+}
+
+[data-theme='CLASSROOM'] .ambient-protocol-rail {
+  display: none !important;
+}
+
+[data-theme='CLASSROOM'] .live-ticker,
+[data-theme='CLASSROOM'] #btn-wiretap-pod {
+  display: none;
+}
+
+[data-theme='CLASSROOM'] .azimuth-tape,
+[data-theme='CLASSROOM'] .pitch-ladder {
+  opacity: 0 !important;
+}
+
+[data-theme='CLASSROOM'] .command-crosshair {
+  width: min(640px, 90vw);
+}
+
+[data-theme='CLASSROOM'] .core-pulse-word {
+  font-size: clamp(16px, 1.75vw, 22px);
 }
 
 .orbital-inspector-pod.is-open {
-  opacity: 1;
   visibility: visible;
   pointer-events: auto;
-  transform: perspective(1200px) rotateY(-4deg) scale(1) translate3d(0, 0, 0);
 }
 
-.orbital-inspector-pod[data-dock='left'].is-open {
-  transform: perspective(1200px) rotateY(4deg) scale(1) translate3d(0, 0, 0);
+.orbital-inspector-pod.is-shell-exiting {
+  pointer-events: none !important;
+}
+
+.orbital-inspector-pod.is-sweeping {
+  pointer-events: none !important;
+}
+
+body.has-drawer-open .orbital-inspector-pod[data-dock='right'].is-open {
+  opacity: 0.22;
+  pointer-events: none;
 }
 
 .orbital-inspector-pod::after {
@@ -589,6 +629,21 @@ body.shock-pulse .orbital-inspector-pod::after {
   transition: opacity 0.04s linear;
 }
 
+@keyframes holoBracketLockPulse {
+  0% {
+    opacity: 0.72;
+    transform: scale3d(1, 1, 1);
+  }
+  42% {
+    opacity: 1;
+    transform: scale3d(1.25, 1.25, 1);
+  }
+  100% {
+    opacity: 0.94;
+    transform: scale3d(1, 1, 1);
+  }
+}
+
 .holo-bracket {
   position: absolute;
   width: 11px;
@@ -596,6 +651,11 @@ body.shock-pulse .orbital-inspector-pod::after {
   border-color: var(--accent-primary);
   border-style: solid;
   pointer-events: none;
+  will-change: transform, opacity;
+}
+
+.orbital-inspector-pod.is-bracket-pulse .holo-bracket {
+  animation: holoBracketLockPulse 230ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .holo-bracket--tl {
@@ -737,18 +797,66 @@ body.shock-pulse .orbital-inspector-pod::after {
   --pulse-text: #fca5a5;
 }
 
+/* Layer 4A: Bottom-Left 4-Line Ambient Protocol Rail (Zero Command-Bar Collision) */
+.ambient-protocol-rail {
+  position: fixed;
+  left: 20px;
+  bottom: 22px;
+  transform: translate3d(0, 0, 0);
+  width: min(440px, calc(50vw - 320px));
+  max-width: calc(50vw - 320px);
+  height: 60px;
+  max-height: 60px;
+  margin: 0;
+  padding: 0 0 0 7px;
+  background: transparent;
+  border: none;
+  border-left: 1px solid rgba(var(--accent-rgb), 0.18);
+  box-shadow: none;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  contain: layout style paint;
+  z-index: 24;
+  opacity: 0;
+  will-change: opacity;
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0.34) 0%,
+    rgba(0, 0, 0, 0.72) 32%,
+    #000 68%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0.34) 0%,
+    rgba(0, 0, 0, 0.72) 32%,
+    #000 68%
+  );
+  transition:
+    opacity 320ms var(--ease-snap),
+    border-color 0.25s ease;
+}
+
+.ambient-protocol-rail.is-active {
+  opacity: 0.88;
+}
+
+body.has-projection .ambient-protocol-rail {
+  width: min(440px, calc(50vw - 310px));
+  max-width: calc(50vw - 310px);
+}
+
 /* Layer 4: Floating Command Crosshair */
 .command-crosshair {
   position: fixed;
   left: 50%;
-  bottom: 20px;
+  bottom: 30px;
   transform: translate3d(-50%, 0, 0);
   width: min(560px, 88vw);
+  max-height: 152px;
   padding: 9px 12px;
   background: var(--bg-holo-strong);
-  backdrop-filter: blur(11px);
-  border-top: 1px solid rgba(var(--accent-primary-rgb), 0.25);
-  border-bottom: 1px solid rgba(var(--accent-primary-rgb), 0.25);
+  border: 1px solid rgba(var(--accent-primary-rgb), 0.32);
   pointer-events: auto;
   z-index: 35;
   display: flex;
@@ -757,16 +865,25 @@ body.shock-pulse .orbital-inspector-pod::after {
   transition:
     bottom 0.42s var(--ease-expo),
     width 0.42s var(--ease-expo),
-    box-shadow 0.25s ease;
+    border-color 0.22s ease;
 }
 
 body.has-projection .command-crosshair {
-  bottom: 14px;
+  bottom: 26px;
   width: min(540px, 86vw);
 }
 
 .command-crosshair:focus-within {
-  box-shadow: 0 0 26px rgba(var(--accent-primary-rgb), 0.16);
+  border-color: var(--accent-primary);
+}
+
+@media (max-width: 1240px) {
+  .ambient-protocol-rail,
+  body.has-projection .ambient-protocol-rail {
+    left: 14px;
+    width: min(380px, calc(50vw - 310px));
+    max-width: calc(50vw - 310px);
+  }
 }
 
 @media (max-width: 1180px) {
@@ -774,13 +891,11 @@ body.has-projection .command-crosshair {
     left: 12px;
     right: 12px;
   }
-  .orbital-inspector-pod {
-    right: 26px;
-    left: auto;
-    width: min(430px, 52vw);
-  }
-  .orbital-inspector-pod[data-dock='left'] {
-    left: 26px;
+}
+
+@media (max-width: 1080px), (max-height: 520px) {
+  .ambient-protocol-rail {
+    display: none;
   }
 }
 
@@ -790,22 +905,29 @@ body.has-projection .command-crosshair {
     display: none;
   }
   .orbital-inspector-pod,
+  body.is-focus-mode .orbital-inspector-pod,
   .orbital-inspector-pod[data-dock='left'],
   .orbital-inspector-pod[data-zone='left-upper'],
   .orbital-inspector-pod[data-zone='left-lower'],
   .orbital-inspector-pod[data-zone='right-upper'],
   .orbital-inspector-pod[data-zone='right-lower'] {
-    left: 14px;
-    right: 14px;
-    width: auto;
-    height: auto;
-    top: 76px;
-    bottom: 112px;
-    transform: scale(0.95);
+    top: 0;
+    left: 0;
+    right: auto;
+    bottom: auto;
+    width: calc(100vw - 28px);
+    height: 280px;
+    min-height: 220px;
+    max-height: clamp(240px, 54vh, calc(100vh - 196px));
+    overscroll-behavior: contain;
   }
-  .orbital-inspector-pod.is-open,
-  .orbital-inspector-pod[data-dock='left'].is-open {
-    transform: none;
+  .hud-drawer {
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-width: none;
+    max-height: calc(100vh - 148px);
+    min-height: 0;
   }
   .timeline-rail {
     display: none;
@@ -813,18 +935,34 @@ body.has-projection .command-crosshair {
 }
 
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 4px;
+  height: 4px;
 }
 
-::-webkit-scrollbar-track {
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
   background: transparent;
 }
 
-::-webkit-scrollbar-thumb {
-  background: rgba(var(--accent-primary-rgb), 0.28);
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(var(--accent-primary-rgb), 0.58);
+::-webkit-scrollbar-thumb {
+  background: rgba(var(--accent-rgb), 0.14);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover,
+::-webkit-scrollbar-thumb:active {
+  background: rgba(var(--accent-rgb), 0.48);
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(var(--accent-rgb), 0.24) transparent;
+  }
 }
