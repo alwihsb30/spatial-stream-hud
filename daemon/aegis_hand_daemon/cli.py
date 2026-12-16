@@ -10,7 +10,7 @@ from pathlib import Path
 from .model_manager import ensure_hand_model
 from .protocol import DEFAULT_HOST, DEFAULT_PORT, HEALTH_PATH, STREAM_PATH, is_loopback_host
 from .server import SpatialDaemonServer
-from .vision import VisionConfig, VisionPipeline
+from .vision import VisionConfig, VisionDependencyError, VisionPipeline, load_vision_dependencies
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -60,6 +60,12 @@ def main(argv: list[str] | None = None) -> int:
     if not is_loopback_host(args.host):
         print(f"[AEGIS DAEMON] ERROR: --host must be a loopback address, got {args.host!r}", file=sys.stderr)
         return 2
+
+    try:
+        load_vision_dependencies()
+    except VisionDependencyError as exc:
+        print(f"[AEGIS DAEMON] ERROR: {exc}", file=sys.stderr)
+        return 1
 
     vision_cfg = VisionConfig(
         camera_index=args.camera,

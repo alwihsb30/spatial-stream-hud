@@ -17,3 +17,6 @@ daemon/uv.lock
 daemon/**/__pycache__/
 daemon/.pytest_cache/
 *.pyc
+__pycache__/
+.venv/
+venv/

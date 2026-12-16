@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import collections
+import importlib
 import statistics
 import sys
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from .model_manager import ensure_hand_model
 from .protocol import build_hand_frame_message
@@ -17,6 +18,62 @@ from .spatial_math import SpatialHandProcessor
 
 FrameCallback = Callable[[dict], None]
 StatusCallback = Callable[[str, float, float, str], None]
+
+_SHARED_LIB_ERROR_MARKERS = (
+    "cannot open shared object file",
+    "libstdc++.so",
+    "libz.so",
+    "libglib-",
+    "libgl.so",
+    "libgcc_s.so",
+)
+
+
+class VisionDependencyError(RuntimeError):
+    """Raised when native vision dependencies (cv2 / mediapipe / numpy) fail to load."""
+
+
+def _is_shared_library_load_error(exc: BaseException) -> bool:
+    parts: list[str] = []
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        parts.append(str(cur).lower())
+        cur = cur.__cause__ or cur.__context__
+    combined = " ".join(parts)
+    return any(marker in combined for marker in _SHARED_LIB_ERROR_MARKERS)
+
+
+def load_vision_dependencies() -> tuple[Any, Any, Any, Any]:
+    """Import and return (cv2, mediapipe, mp.tasks.python, mp.tasks.python.vision) or raise VisionDependencyError."""
+    modules: list[Any] = []
+    for mod_name in (
+        "cv2",
+        "mediapipe",
+        "mediapipe.tasks.python",
+        "mediapipe.tasks.python.vision",
+    ):
+        try:
+            modules.append(importlib.import_module(mod_name))
+        except (ImportError, OSError) as exc:
+            if _is_shared_library_load_error(exc):
+                hint = (
+                    "Missing native shared library (common on NixOS with PyPI manylinux wheels).\n"
+                    "  - Run inside the repository dev shell: `nix develop` then `npm run daemon`\n"
+                    "  - Or enable `programs.nix-ld` with `stdenv.cc.cc.lib`, `zlib`, `glib`, `libglvnd`, "
+                    "`libxcb`, `libx11`, `libxext`, `libsm`, and `libice`."
+                )
+            else:
+                hint = (
+                    "Ensure daemon dependencies are installed with `npm run daemon:setup` "
+                    "(or `uv sync --directory daemon`)."
+                )
+            raise VisionDependencyError(
+                f"Failed to import vision dependency '{mod_name}': {exc}\n{hint}"
+            ) from exc
+
+    return (modules[0], modules[1], modules[2], modules[3])
 
 
 @dataclass
@@ -163,10 +220,12 @@ class VisionPipeline:
         return mp_vision.HandLandmarker.create_from_options(options)
 
     def _run_loop(self) -> None:
-        import cv2
-        import mediapipe as mp
-        from mediapipe.tasks import python as mp_python
-        from mediapipe.tasks.python import vision as mp_vision
+        try:
+            cv2, mp, mp_python, mp_vision = load_vision_dependencies()
+        except VisionDependencyError as exc:
+            print(f"[AEGIS DAEMON] ERROR: {exc}", file=sys.stderr, flush=True)
+            self._set_status("DEPENDENCY_ERROR", "ERROR", force=True)
+            return
 
         model_path = ensure_hand_model(self.config.model_path)
         cap = None
