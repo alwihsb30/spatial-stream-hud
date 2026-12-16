@@ -3,12 +3,25 @@ export type SystemState =
   | 'VAULT_LOCKED'
   | 'STANDBY'
   | 'ARMED_INPUT'
+  | 'UPLINK_INIT'
   | 'UPLINK_WAIT'
   | 'COGNITION_STREAM'
   | 'SYNTHESIS_STREAM'
   | 'FAULT_RECOVERY';
 
-export type ThemeId = 'OBSIDIAN_ARC' | 'STARK_TITANIUM' | 'PHOSPHOR_BLACKOPS';
+export type ThemeId =
+  | 'OBSIDIAN_ARC'
+  | 'STARK_TITANIUM'
+  | 'PHOSPHOR_BLACKOPS'
+  | 'DOOMSDAY'
+  | 'CLASSROOM';
+
+export type ProviderMode = 'GEMINI' | 'LOCAL_OPENAI' | 'SANDBOX';
+
+export interface LocalProviderConfig {
+  baseUrl: string;
+  model: string;
+}
 
 export type GfxMode = 'OVERDRIVE' | 'ECO';
 
@@ -100,7 +113,123 @@ export type AgentToolName =
   | 'execute_visor_command'
   | 'deploy_orbital_artifact'
   | 'inspect_system_telemetry'
-  | 'activate_optical_link';
+  | 'activate_optical_link'
+  | 'morph_hologram';
+
+export type HologramMode = 'primitives' | 'svg' | 'parametric' | 'preset' | 'reset';
+
+export type HologramPresetId =
+  | 'dna'
+  | 'mobius'
+  | 'latveria_crest'
+  | 'shield'
+  | 'atom'
+  | 'torus_knot';
+
+export type HologramPrimitiveKind =
+  | 'sphere'
+  | 'box'
+  | 'torus'
+  | 'cylinder'
+  | 'cone'
+  | 'octahedron'
+  | 'icosahedron'
+  | 'ring';
+
+export interface HologramPrimitiveSpec {
+  kind: HologramPrimitiveKind;
+  position?: [number, number, number];
+  rotation?: [number, number, number];
+  scale?: [number, number, number] | number;
+  radius?: number;
+  tube?: number;
+  height?: number;
+  weight?: number;
+  layer?: number;
+}
+
+export interface HologramParametricSpec {
+  x: string;
+  y: string;
+  z: string;
+  uRange?: [number, number];
+  vRange?: [number, number];
+  t?: number;
+  scale?: number;
+}
+
+export interface HologramSvgSpec {
+  svg: string;
+  depth?: number;
+  layers?: number;
+}
+
+export interface MorphHologramRequest {
+  mode: HologramMode;
+  label?: string;
+  preset?: HologramPresetId | string;
+  primitives?: HologramPrimitiveSpec[];
+  svg?: string;
+  depth?: number;
+  layers?: number;
+  parametric?: HologramParametricSpec;
+  x?: string;
+  y?: string;
+  z?: string;
+  uRange?: [number, number];
+  vRange?: [number, number];
+  t?: number;
+  scale?: number;
+}
+
+export interface HologramDiagnosticsSnapshot {
+  active: boolean;
+  mode: HologramMode | 'idle';
+  label: string;
+  particleCount: number;
+  morphProgress: number;
+}
+
+export type HandControlStatus = 'OFF' | 'INIT' | 'NO_HAND' | 'TRACKING' | 'LOCKED' | 'FALLBACK';
+
+export type HandGestureKind =
+  | 'NONE'
+  | 'PINCH'
+  | 'SPREAD'
+  | 'SWIPE_LEFT'
+  | 'SWIPE_RIGHT'
+  | 'FIST';
+
+export type HandPointingZone = 'NONE' | 'LEFT' | 'CENTER' | 'RIGHT' | 'UPPER' | 'LOWER';
+
+export interface HandPerfTelemetrySummary {
+  activeDelegate: 'GPU' | 'CPU' | null;
+  numHands: 1 | 2;
+  inferenceMsP50: number;
+  inferenceMsP95: number;
+  workerHz: number;
+  rafDtP95: number;
+  rejectCount: number;
+}
+
+export type HandTrackingTransport = 'NATIVE_WS' | 'BROWSER_WASM';
+
+export interface HandControlDiagnosticsSnapshot {
+  enabled: boolean;
+  status: HandControlStatus;
+  fpsCap: number;
+  resolution: string;
+  activeGesture: HandGestureKind;
+  viewLocked: boolean;
+  dwellProgress: number;
+  fallbackReason: string | null;
+  numHands?: 1 | 2;
+  activeDelegate?: 'GPU' | 'CPU' | null;
+  perf?: HandPerfTelemetrySummary;
+  transport?: HandTrackingTransport;
+  wsConnected?: boolean;
+  wsRttMs?: number | null;
+}
 
 export interface OrbitalArtifact {
   id: string;
@@ -117,7 +246,7 @@ export interface OrbitalArtifact {
 export interface AgentStepTrace {
   id: string;
   step: number;
-  toolName: AgentToolName;
+  toolName: AgentToolName | (string & {});
   args: Record<string, unknown>;
   result?: Record<string, unknown>;
   status: 'RUNNING' | 'DONE' | 'ERR';
@@ -344,6 +473,102 @@ export const THEME_PALETTES: Record<ThemeId, ThemePalette> = {
         pulseTextHex: '#FFEDD5'
       }
     }
+  },
+  DOOMSDAY: {
+    id: 'DOOMSDAY',
+    label: 'DOOMSDAY',
+    bgHex: '#030806',
+    primaryHex: '#00FF88',
+    cognitionHex: '#10B981',
+    okHex: '#34D399',
+    faultHex: '#F43F5E',
+    pulseTextHex: '#D1FAE5',
+    moodHarmonics: {
+      CALM: {
+        primaryHex: '#00FF88',
+        cognitionHex: '#10B981',
+        okHex: '#34D399',
+        pulseTextHex: '#D1FAE5'
+      },
+      ANALYTICAL: {
+        primaryHex: '#10B981',
+        cognitionHex: '#2DD4BF',
+        okHex: '#00FF88',
+        pulseTextHex: '#ECFDF5'
+      },
+      EMPATHETIC: {
+        primaryHex: '#34D399',
+        cognitionHex: '#10B981',
+        okHex: '#6EE7B7',
+        pulseTextHex: '#ECFDF5'
+      },
+      TACTICAL_ALERT: {
+        primaryHex: '#00FF88',
+        cognitionHex: '#D4A853',
+        okHex: '#10B981',
+        pulseTextHex: '#ECFDF5'
+      },
+      CREATIVE: {
+        primaryHex: '#2DD4BF',
+        cognitionHex: '#00FF88',
+        okHex: '#5EEAD4',
+        pulseTextHex: '#CCFBF1'
+      },
+      RESOLUTE: {
+        primaryHex: '#059669',
+        cognitionHex: '#10B981',
+        okHex: '#D4A853',
+        pulseTextHex: '#D1FAE5'
+      }
+    }
+  },
+  CLASSROOM: {
+    id: 'CLASSROOM',
+    label: 'CLASSROOM',
+    bgHex: '#0B1322',
+    primaryHex: '#38BDF8',
+    cognitionHex: '#FACC15',
+    okHex: '#4ADE80',
+    faultHex: '#FB7185',
+    pulseTextHex: '#FFFFFF',
+    moodHarmonics: {
+      CALM: {
+        primaryHex: '#38BDF8',
+        cognitionHex: '#FACC15',
+        okHex: '#4ADE80',
+        pulseTextHex: '#FFFFFF'
+      },
+      ANALYTICAL: {
+        primaryHex: '#60A5FA',
+        cognitionHex: '#FDE047',
+        okHex: '#4ADE80',
+        pulseTextHex: '#FFFFFF'
+      },
+      EMPATHETIC: {
+        primaryHex: '#4ADE80',
+        cognitionHex: '#38BDF8',
+        okHex: '#86EFAC',
+        pulseTextHex: '#FFFFFF'
+      },
+      TACTICAL_ALERT: {
+        primaryHex: '#FACC15',
+        cognitionHex: '#FB923C',
+        okHex: '#38BDF8',
+        pulseTextHex: '#FEF9C3'
+      },
+      CREATIVE: {
+        primaryHex: '#7DD3FC',
+        cognitionHex: '#FDE047',
+        okHex: '#4ADE80',
+        pulseTextHex: '#FFFFFF'
+      },
+      RESOLUTE: {
+        primaryHex: '#38BDF8',
+        cognitionHex: '#4ADE80',
+        okHex: '#FACC15',
+        pulseTextHex: '#FFFFFF'
+      }
+    }
   }
 };
 
@@ -483,6 +708,9 @@ export interface StreamRequestConfig {
   thinkingMode: ThinkingMode;
   thinkingLevel: ThinkingLevel;
   thinkingBudget: number;
+  providerMode?: Exclude<ProviderMode, 'SANDBOX'>;
+  localBaseUrl?: string;
+  localModel?: string;
 }
 
 export type WorkerInMessage =
@@ -520,14 +748,16 @@ export type WorkerOutMessage =
       phase: 'COGNITION' | 'SYNTHESIS';
       thoughtDelta: string;
       answerDelta: string;
+      hasNativeThought?: boolean;
       thoughtSignature?: string;
-      committedBlockHtmls: string[];
-      tailHtml: string;
+      committedBlockHtmls?: string[];
+      tailHtml?: string;
       tokPerSec: number;
       ttfbMs: number;
       metrics: Partial<TurnMetrics>;
     }
   | { type: 'WIRETAP_PACKET'; requestId: string; packet: WiretapPacket }
+  | { type: 'WIRETAP_BATCH'; requestId: string; packets: WiretapPacket[] }
   | {
       type: 'PROTOCOL_FALLBACK';
       requestId: string;

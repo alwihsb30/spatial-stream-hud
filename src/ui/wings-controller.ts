@@ -1,5 +1,6 @@
 import { audioEngine } from '../services/audio-engine';
 import { kineticText } from './kinetic-text';
+import { SmartAutoFollow } from './smart-scroll';
 import {
   PERSONA_PRESETS,
   SessionRecord,
@@ -10,6 +11,7 @@ import {
   TurnRecord,
   WiretapPacket
 } from '../types/protocol';
+import { getThemeShortCode } from '../utils/theme-workspace';
 import { createEncoderSlider, EncoderHandle } from './tactile-hud';
 
 export interface KernelValues {
@@ -84,7 +86,8 @@ export class WingsController {
   private wiretapInspectorEl = document.getElementById('wiretap-inspector')!;
 
   private wiretapPackets: WiretapPacket[] = [];
-  private selectedPacketId: number | null = null;
+  private selectedWiretapRowEl: HTMLElement | null = null;
+  private wiretapAutoScroll!: SmartAutoFollow;
   private ledFlashTimer: number | null = null;
   private lastTickerMorphPerf = 0;
   private pendingTickerTimer: number | null = null;
@@ -103,6 +106,7 @@ export class WingsController {
     this.kernel = { ...initialKernel };
     this.callbacks = callbacks;
 
+    this.wiretapAutoScroll = new SmartAutoFollow(this.wiretapListEl, 28);
     this.initEncoders();
     this.renderPersonaGrid();
     this.bindEvents();
@@ -229,12 +233,13 @@ export class WingsController {
       const pid = Number(row.dataset.packetId);
       const pkt = this.wiretapPackets.find((p) => p.id === pid);
       if (!pkt) return;
-      this.selectedPacketId = pid;
       audioEngine.playClickPulse();
       this.wiretapInspectorEl.textContent = pkt.rawJson;
-      this.wiretapListEl.querySelectorAll('.wiretap-row').forEach((el) => {
-        el.classList.toggle('is-selected', Number((el as HTMLElement).dataset.packetId) === pid);
-      });
+      if (this.selectedWiretapRowEl && this.selectedWiretapRowEl !== row) {
+        this.selectedWiretapRowEl.classList.remove('is-selected');
+      }
+      row.classList.add('is-selected');
+      this.selectedWiretapRowEl = row;
     });
 
     this.memoryListEl.addEventListener('click', (e) => {
@@ -283,6 +288,7 @@ export class WingsController {
     this.wiretapDrawer.classList.toggle('is-open', wOpen);
     this.btnKernelPod.classList.toggle('is-active', kOpen);
     this.btnWiretapPod.classList.toggle('is-active', wOpen);
+    document.body.classList.toggle('has-drawer-open', kOpen || wOpen);
   }
 
   public isAnyDrawerOpen(): boolean {
@@ -321,8 +327,7 @@ export class WingsController {
         : `${this.kernel.thinkingBudget}`;
     const p = PERSONA_PRESETS.find((x) => x.id === this.kernel.personaId);
     this.radPersonaVal.textContent = p ? p.id.toUpperCase().slice(0, 5) : 'ARCH';
-    this.radThemeVal.textContent =
-      theme === 'OBSIDIAN_ARC' ? 'ARC' : theme === 'STARK_TITANIUM' ? 'TITAN' : 'OPS';
+    this.radThemeVal.textContent = getThemeShortCode(theme);
   }
 
   private renderPersonaGrid(): void {
@@ -429,6 +434,7 @@ export class WingsController {
     this.lastTps = 0;
     this.lastThoughtTokens = 0;
     this.lastTtfb = 0;
+    this.wiretapAutoScroll.resume(false);
     this.renderLiveTicker();
   }
 
@@ -439,14 +445,17 @@ export class WingsController {
 
     const now = performance.now();
     const elapsed = now - this.lastTickerMorphPerf;
-    if (urgent || elapsed >= 280) {
+    if (urgent || elapsed >= 120) {
       this.lastTickerMorphPerf = now;
       this.pendingTickerText = null;
       if (this.pendingTickerTimer !== null) {
         window.clearTimeout(this.pendingTickerTimer);
         this.pendingTickerTimer = null;
       }
-      kineticText.morphLabel(this.liveTickerEl, text);
+      kineticText.clearElement(this.liveTickerEl);
+      if (this.liveTickerEl.textContent !== text) {
+        this.liveTickerEl.textContent = text;
+      }
     } else {
       this.pendingTickerText = text;
       if (this.pendingTickerTimer === null) {
@@ -456,9 +465,12 @@ export class WingsController {
             const next = this.pendingTickerText;
             this.pendingTickerText = null;
             this.lastTickerMorphPerf = performance.now();
-            kineticText.morphLabel(this.liveTickerEl, next);
+            kineticText.clearElement(this.liveTickerEl);
+            if (this.liveTickerEl.textContent !== next) {
+              this.liveTickerEl.textContent = next;
+            }
           }
-        }, Math.max(40, 280 - elapsed));
+        }, Math.max(30, 120 - elapsed));
       }
     }
   }
@@ -467,15 +479,26 @@ export class WingsController {
     if (m.status !== undefined) {
       const httpStr =
         m.status === -1 ? 'PENDING' : m.status === 0 ? 'NET_ERR' : `HTTP ${m.status}`;
-      kineticText.morphLabel(this.metricHttpEl, httpStr);
+      kineticText.clearElement(this.metricHttpEl);
+      if (this.metricHttpEl.textContent !== httpStr) {
+        this.metricHttpEl.textContent = httpStr;
+      }
     }
     if (m.ttfbMs !== undefined) {
       this.lastTtfb = m.ttfbMs;
-      kineticText.morphLabel(this.metricTtfbEl, `${m.ttfbMs} ms`);
+      const ttfbText = m.ttfbMs > 0 ? `${m.ttfbMs} ms` : '-- ms';
+      kineticText.clearElement(this.metricTtfbEl);
+      if (this.metricTtfbEl.textContent !== ttfbText) {
+        this.metricTtfbEl.textContent = ttfbText;
+      }
     }
     if (m.tokPerSec !== undefined) {
       this.lastTps = m.tokPerSec;
-      kineticText.morphLabel(this.metricTpsEl, `${m.tokPerSec.toFixed(1)} tok/s`);
+      const tpsText = `${m.tokPerSec.toFixed(1)} tok/s`;
+      kineticText.clearElement(this.metricTpsEl);
+      if (this.metricTpsEl.textContent !== tpsText) {
+        this.metricTpsEl.textContent = tpsText;
+      }
     }
     if (m.protocolUsed) {
       kineticText.morphLabel(this.metricProtoEl, m.protocolUsed);
@@ -501,7 +524,7 @@ export class WingsController {
       this.gaugeOutBar.style.width = `${Math.min(100, (out / scaleMax) * 100)}%`;
     }
 
-    this.renderLiveTicker(m.status === -1);
+    this.renderLiveTicker(m.status === -1 || m.finishReason !== undefined);
   }
 
   public renderSessions(sessions: SessionRecord[], activeId: string): void {
@@ -561,14 +584,12 @@ export class WingsController {
     this.wiretapCountEl.textContent = `PACKETS: ${this.wiretapPackets.length} / ${MAX_WIRETAP_PACKETS}`;
     this.renderLiveTicker();
 
-    // Blink Wiretap LED on each packet
-    this.wiretapLed.classList.remove('is-flashing');
-    void this.wiretapLed.offsetWidth;
+    // Blink Wiretap LED without forced reflow
     this.wiretapLed.classList.add('is-flashing');
     if (this.ledFlashTimer !== null) window.clearTimeout(this.ledFlashTimer);
     this.ledFlashTimer = window.setTimeout(() => {
       this.wiretapLed.classList.remove('is-flashing');
-    }, 260);
+    }, 240);
 
     const row = document.createElement('div');
     row.className = 'wiretap-row';
@@ -579,34 +600,54 @@ export class WingsController {
     `;
     this.wiretapListEl.appendChild(row);
     while (this.wiretapListEl.childElementCount > MAX_WIRETAP_PACKETS) {
-      this.wiretapListEl.firstElementChild?.remove();
+      const removed = this.wiretapListEl.firstElementChild;
+      if (removed === this.selectedWiretapRowEl) {
+        this.selectedWiretapRowEl = null;
+      }
+      removed?.remove();
     }
 
-    // Smooth auto-scroll on JSON Wiretap list
-    this.wiretapListEl.scrollTo({
-      top: this.wiretapListEl.scrollHeight,
-      behavior: 'smooth'
-    });
+    // Batched RAF auto-follow on JSON Wiretap list (pauses when user scrolls up)
+    this.wiretapAutoScroll.scheduleScroll();
 
     if (pkt.dir === 'TX' || pkt.kind === 'ERR') {
-      this.selectedPacketId = pkt.id;
       this.wiretapInspectorEl.textContent = pkt.rawJson;
+      if (this.selectedWiretapRowEl && this.selectedWiretapRowEl !== row) {
+        this.selectedWiretapRowEl.classList.remove('is-selected');
+      }
+      row.classList.add('is-selected');
+      this.selectedWiretapRowEl = row;
     }
-    this.wiretapListEl.querySelectorAll('.wiretap-row').forEach((el) => {
-      el.classList.toggle(
-        'is-selected',
-        Number((el as HTMLElement).dataset.packetId) === this.selectedPacketId
-      );
-    });
   }
 
   public clearWiretap(): void {
     this.wiretapPackets = [];
-    this.selectedPacketId = null;
+    this.selectedWiretapRowEl = null;
     this.wiretapListEl.replaceChildren();
+    this.wiretapAutoScroll.resume(false);
     this.wiretapChipCount.textContent = '0';
     this.wiretapCountEl.textContent = `PACKETS: 0 / ${MAX_WIRETAP_PACKETS}`;
     this.wiretapInspectorEl.textContent =
       '// Buffer cleared. Select a TX/RX packet to inspect masked JSON payload.';
+  }
+
+  public selectLatestWiretapPacket(): void {
+    if (this.selectedWiretapRowEl?.isConnected) return;
+
+    const latest = this.wiretapPackets[this.wiretapPackets.length - 1];
+    if (!latest) {
+      this.wiretapInspectorEl.textContent = '// No Wiretap packets captured for this turn yet.';
+      return;
+    }
+
+    const row = Array.from(
+      this.wiretapListEl.querySelectorAll<HTMLElement>('[data-packet-id]')
+    ).find((candidate) => Number(candidate.dataset.packetId) === latest.id);
+    if (!row) return;
+
+    this.selectedWiretapRowEl?.classList.remove('is-selected');
+    row.classList.add('is-selected');
+    this.selectedWiretapRowEl = row;
+    this.wiretapInspectorEl.textContent = latest.rawJson;
   }
 }

@@ -34,7 +34,7 @@ export class PostPipeline {
 
     this.bloomPass = new UnrealBloomPass(
       new THREE.Vector2(Math.max(1, Math.floor(width / 2)), Math.max(1, Math.floor(height / 2))),
-      0.28,
+      0.24,
       0.42,
       0.68
     );
@@ -47,6 +47,7 @@ export class PostPipeline {
         uWaveProgress: { value: 0.0 },
         uWaveStrength: { value: 0.0 },
         uImpactBurst: { value: 0.0 },
+        uSpeakTransition: { value: 0.0 },
         uFaultIntensity: { value: 0.0 },
         uTime: { value: 0.0 }
       },
@@ -69,6 +70,7 @@ export class PostPipeline {
     waveProgress: number;
     waveStrength: number;
     impactBurst: number;
+    speakTransition: number;
     faultIntensity: number;
   }): void {
     this.bloomPass.strength = params.bloomStrength;
@@ -78,6 +80,7 @@ export class PostPipeline {
     (u.uWaveProgress.value as number) = params.waveProgress;
     (u.uWaveStrength.value as number) = params.waveStrength;
     (u.uImpactBurst.value as number) = params.impactBurst;
+    (u.uSpeakTransition.value as number) = params.speakTransition;
     (u.uFaultIntensity.value as number) = params.faultIntensity;
   }
 
